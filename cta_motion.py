@@ -1,0 +1,587 @@
+"""Smooth ETA-guided train motion controller with strict station-gate holding.
+
+Physically interpolates active CTA 'L' trains smoothly along ``LINE_TRACKS``
+between real-time API polls without jumping or accelerating instantaneously:
+
+- Uses ETA (``arrT`` vs ``prdt``) to estimate inter-station position and pace
+  cruising speed between stops.
+- Never passes an unverified station: if a train reaches its next station (or
+  ETA expires) before a live report confirms it has passed, it decelerates
+  linearly to a complete stop at that station and holds until verified.
+- Always accelerates and decelerates at a smooth linear rate
+  (``MAX_ACCEL_MPH_PER_SEC``), using top speed (up to ``MAX_TOP_SPEED_MPH``) to
+  close gaps or gentle cruising (down to ``MIN_CRUISE_MPH``) to pad timing.
+- Leaves the CTA API rate limiter completely untouched — polling cadence stays
+  strictly capped at <= 30 tx/min.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import math
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from cta_api import TrainPosition
+from cta_geometry import bearing_degrees, haversine_miles, match_train_to_real_segment
+from cta_network import LINE_TRACKS, STATION_BY_ID
+
+# ---------------------------------------------------------------------------
+# Physical Kinematics Constants (real-world miles & seconds)
+# ---------------------------------------------------------------------------
+_MPH_TO_MPS = 1.0 / 3600.0
+
+MAX_ACCEL_MPH_PER_SEC = 2.8       # Linear accel / decel ramp (~0->28 mph in 10s)
+MAX_ACCEL_MPS2 = MAX_ACCEL_MPH_PER_SEC * _MPH_TO_MPS
+
+NORMAL_CRUISE_MPH = 32.0          # Typical CTA 'L' cruising speed
+MAX_TOP_SPEED_MPH = 55.0          # CTA top speed for closing gaps between stops
+MIN_CRUISE_MPH = 12.0             # Minimum gentle cruise speed when padding ETA
+
+STATION_STOP_EPS_MILES = 0.0002   # ~1 ft snap tolerance when holding at a gate
+MAX_DT_SECONDS = 0.25             # Clamp frame delta so pauses never jump trains
+HARD_RESET_GAP_MILES = 3.5        # Re-anchor only on true teleport / new run
+
+
+# ---------------------------------------------------------------------------
+# Precomputed Arc-Length Track Geometry
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class TrackSegmentGeometry:
+    """Cumulative real-world distance table for one ``LINE_TRACKS`` segment."""
+
+    route_code: str
+    seg_idx: int
+    station_ids: Tuple[str, ...]
+    station_s: Tuple[float, ...]      # Cumulative miles at each station index
+    edge_bearings: Tuple[float, ...]  # Forward bearing (deg) of each edge
+    total_miles: float
+
+    def edge_and_t(self, s_miles: float, dir_sign: int) -> Tuple[int, float, float]:
+        """Convert arc-length ``s_miles`` to ``(edge_idx, t, heading_deg)``."""
+        n_edges = len(self.station_ids) - 1
+        if n_edges <= 0:
+            return 0, 0.0, 0.0
+        clamped = max(0.0, min(self.total_miles, s_miles))
+
+        # Locate edge containing clamped arc length (segments are <= 33 stops).
+        edge_idx = n_edges - 1
+        for i in range(n_edges):
+            if clamped <= self.station_s[i + 1] or i == n_edges - 1:
+                edge_idx = i
+                break
+
+        s0 = self.station_s[edge_idx]
+        s1 = self.station_s[edge_idx + 1]
+        span = s1 - s0
+        t = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (clamped - s0) / span))
+        brng = self.edge_bearings[edge_idx]
+        heading = brng if dir_sign >= 0 else (brng + 180.0) % 360.0
+        return edge_idx, t, heading
+
+    def find_forward_station_index(
+        self,
+        station_id: str,
+        ref_edge_idx: int,
+        dir_sign: int,
+    ) -> Optional[int]:
+        """Return the closest index of ``station_id`` at or ahead of ``ref_edge_idx``.
+
+        Handles Loop routes (Brown/Orange/Purple/Pink) where a hub station ID
+        appears twice in ``station_ids``.
+        """
+        if not station_id:
+            return None
+        matches = [idx for idx, sid in enumerate(self.station_ids) if sid == station_id]
+        if not matches:
+            return None
+
+        if dir_sign >= 0:
+            ahead = [idx for idx in matches if idx >= ref_edge_idx]
+            if ahead:
+                # Prefer the first strictly ahead of ref_edge_idx when on the edge.
+                strict = [idx for idx in ahead if idx > ref_edge_idx]
+                return strict[0] if strict else ahead[0]
+            return None
+
+        # dir_sign < 0: moving toward lower indices from edge (ref_edge_idx -> ref_edge_idx+1)
+        ahead = [idx for idx in matches if idx <= ref_edge_idx + 1]
+        if ahead:
+            strict = [idx for idx in ahead if idx <= ref_edge_idx]
+            return strict[-1] if strict else ahead[-1]
+        return None
+
+
+def _build_track_geometries() -> Dict[Tuple[str, int], TrackSegmentGeometry]:
+    geoms: Dict[Tuple[str, int], TrackSegmentGeometry] = {}
+    for code, segments in LINE_TRACKS.items():
+        for seg_idx, seq in enumerate(segments):
+            cum = [0.0]
+            bearings: List[float] = []
+            for i in range(len(seq) - 1):
+                a = STATION_BY_ID[seq[i]]
+                b = STATION_BY_ID[seq[i + 1]]
+                dist = max(0.01, haversine_miles(a.lat, a.lon, b.lat, b.lon))
+                cum.append(cum[-1] + dist)
+                bearings.append(bearing_degrees(a.lat, a.lon, b.lat, b.lon))
+            geoms[(code, seg_idx)] = TrackSegmentGeometry(
+                route_code=code,
+                seg_idx=seg_idx,
+                station_ids=seq,
+                station_s=tuple(cum),
+                edge_bearings=tuple(bearings),
+                total_miles=cum[-1],
+            )
+    return geoms
+
+
+TRACK_GEOMETRIES: Dict[Tuple[str, int], TrackSegmentGeometry] = _build_track_geometries()
+
+
+# ---------------------------------------------------------------------------
+# Pure ETA & Direction Helpers
+# ---------------------------------------------------------------------------
+def estimate_eta_position(
+    verified_s: float,
+    gate_s: float,
+    prediction_time: Optional[datetime],
+    arrival_time: Optional[datetime],
+    now: datetime,
+    dir_sign: int,
+) -> float:
+    """Estimate a train's position between ``verified_s`` and ``gate_s`` from ETA.
+
+    Clamped strictly between ``verified_s`` and ``gate_s`` so ETA alone never
+    pushes a train past its unverified next station.
+    """
+    span = (gate_s - verified_s) * dir_sign
+    if span <= 0.0:
+        return gate_s
+
+    if arrival_time is None:
+        return verified_s
+
+    remaining_sec = (arrival_time - now).total_seconds()
+    if remaining_sec <= 0.0:
+        return gate_s
+
+    if prediction_time is not None:
+        total_sec = (arrival_time - prediction_time).total_seconds()
+        if total_sec > 1.0:
+            elapsed_sec = (now - prediction_time).total_seconds()
+            frac = max(0.0, min(1.0, elapsed_sec / total_sec))
+            return verified_s + (gate_s - verified_s) * frac
+
+    return verified_s
+
+
+def _infer_direction_sign(
+    geom: TrackSegmentGeometry,
+    edge_idx: int,
+    aligned_heading: float,
+    next_station_id: str,
+) -> int:
+    """Infer travel direction (+1 or -1) along ``geom``."""
+    # Prefer heading alignment against the current edge bearing first.
+    if 0 <= edge_idx < len(geom.edge_bearings):
+        fwd = geom.edge_bearings[edge_idx]
+        diff = abs(((fwd - aligned_heading + 180.0) % 360.0) - 180.0)
+        dir_from_hdg = 1 if diff <= 90.0 else -1
+    else:
+        dir_from_hdg = 1
+
+    # Cross-check with next_station_id if unambiguous along this segment.
+    if next_station_id:
+        fwd_idx = geom.find_forward_station_index(next_station_id, edge_idx, +1)
+        bwd_idx = geom.find_forward_station_index(next_station_id, edge_idx, -1)
+        if fwd_idx is not None and bwd_idx is None:
+            return 1
+        if bwd_idx is not None and fwd_idx is None:
+            return -1
+
+    return dir_from_hdg
+
+
+def _resolve_gate_station(
+    geom: TrackSegmentGeometry,
+    edge_idx: int,
+    verified_s: float,
+    dir_sign: int,
+    next_station_id: str,
+    max_station_skip: int = 4,
+) -> Tuple[int, float, str]:
+    """Return ``(gate_idx, gate_s_miles, gate_station_id)`` ahead of ``verified_s``."""
+    last_idx = len(geom.station_ids) - 1
+
+    # Use API's next_station_id when it matches a nearby station at or ahead of
+    # the train (bounded by max_station_skip so repeated Loop hub IDs can never
+    # unlock the entire Loop in one step).
+    if next_station_id:
+        cand_idx = geom.find_forward_station_index(next_station_id, edge_idx, dir_sign)
+        if cand_idx is not None:
+            ref_next = min(last_idx, edge_idx + 1) if dir_sign >= 0 else max(0, edge_idx)
+            if abs(cand_idx - ref_next) <= max_station_skip:
+                cand_s = geom.station_s[cand_idx]
+                if (cand_s - verified_s) * dir_sign >= -STATION_STOP_EPS_MILES:
+                    return cand_idx, cand_s, geom.station_ids[cand_idx]
+
+    # Fallback: immediate next station ahead along travel direction.
+    if dir_sign >= 0:
+        idx = min(last_idx, edge_idx + 1)
+    else:
+        idx = max(0, edge_idx)
+    return idx, geom.station_s[idx], geom.station_ids[idx]
+
+
+# ---------------------------------------------------------------------------
+# State & Controller
+# ---------------------------------------------------------------------------
+@dataclass
+class SmoothTrainState:
+    """Persistent physical motion state for one active train."""
+
+    key: str
+    route_code: str
+    seg_idx: int
+    dir_sign: int
+    s_miles: float                      # Current smoothed position along segment
+    speed_mps: float                    # Current linear speed (>= 0, miles/sec)
+    verified_s_miles: float             # Latest real-time GPS position along segment
+    gate_idx: int                       # Station index train may NOT pass unverified
+    gate_s_miles: float                 # Arc length of gate station
+    gate_station_id: str                # Station ID of gate station
+    prediction_time: Optional[datetime]
+    arrival_time: Optional[datetime]
+    is_approaching: bool
+    is_delayed: bool
+    holding_at_station_id: Optional[str] = None
+    phase: str = "Cruising"             # Accelerating | Cruising | Braking | Catching up | Holding | Padding
+    target_speed_mph: float = NORMAL_CRUISE_MPH
+
+
+@dataclass(frozen=True)
+class SmoothMotionResult:
+    """Frame snapshot passed straight to ``project_train_to_screen_lane``."""
+
+    seg_idx: int
+    edge_idx: int
+    t: float
+    heading_deg: float
+    speed_mph: float
+    phase: str
+    holding_station_id: Optional[str]
+    holding_station_name: Optional[str]
+    offset_from_true_miles: float = 0.0
+
+    @property
+    def cached_match(self) -> Tuple[int, int, float, float]:
+        return (self.seg_idx, self.edge_idx, self.t, self.heading_deg)
+
+
+def format_smooth_offset(offset_miles: float) -> str:
+    """Format signed distance between smooth position and last true GPS report.
+
+    Positive (``+``) means ahead of last true position along travel direction;
+    negative (``-``) means behind last true position (catching up).
+    """
+    if abs(offset_miles) < 0.0005:
+        return "+0.00 mi"
+    return f"{offset_miles:+.2f} mi"
+
+
+def _train_key(tr: TrainPosition) -> str:
+    return f"{tr.route_code}:{tr.run_number}"
+
+
+class SmoothMotionController:
+    """Manages smooth ETA-guided kinematics for all active CTA trains."""
+
+    def __init__(self) -> None:
+        self._states: Dict[str, SmoothTrainState] = {}
+        self._results: Dict[str, SmoothMotionResult] = {}
+
+    def reset(self) -> None:
+        self._states.clear()
+        self._results.clear()
+
+    def get_state(self, key: str) -> Optional[SmoothTrainState]:
+        return self._states.get(key)
+
+    def get_result(self, key: str) -> Optional[SmoothMotionResult]:
+        return self._results.get(key)
+
+    def sync_trains(
+        self,
+        trains: Sequence[TrainPosition],
+        now: datetime,
+        initialize_at_eta: bool = False,
+    ) -> None:
+        """Ingest a fresh real-time poll (or initialize Smooth Mode).
+
+        Updates each train's verified position, ETA, and station gate WITHOUT
+        causing sudden position jumps or velocity discontinuities.
+        """
+        active_keys = set()
+
+        for tr in trains:
+            key = _train_key(tr)
+            active_keys.add(key)
+
+            seg_idx, edge_idx, edge_t, aligned_hdg = match_train_to_real_segment(
+                tr.lat, tr.lon, tr.route_code, tr.heading
+            )
+            geom = TRACK_GEOMETRIES.get((tr.route_code, seg_idx))
+            if geom is None:
+                continue
+
+            s0 = geom.station_s[edge_idx]
+            s1 = geom.station_s[edge_idx + 1]
+            verified_s = s0 + edge_t * (s1 - s0)
+            dir_sign = _infer_direction_sign(geom, edge_idx, aligned_hdg, tr.next_station_id)
+            gate_idx, gate_s, gate_sid = _resolve_gate_station(
+                geom, edge_idx, verified_s, dir_sign, tr.next_station_id
+            )
+
+            existing = self._states.get(key)
+            can_keep = (
+                existing is not None
+                and existing.route_code == tr.route_code
+                and existing.seg_idx == seg_idx
+                and existing.dir_sign == dir_sign
+                and abs(verified_s - existing.s_miles) <= HARD_RESET_GAP_MILES
+            )
+
+            if not can_keep:
+                start_s = verified_s
+                if initialize_at_eta:
+                    start_s = estimate_eta_position(
+                        verified_s=verified_s,
+                        gate_s=gate_s,
+                        prediction_time=tr.prediction_time,
+                        arrival_time=tr.arrival_time,
+                        now=now,
+                        dir_sign=dir_sign,
+                    )
+                rem_to_gate = (gate_s - start_s) * dir_sign
+                holding_sid = gate_sid if rem_to_gate <= STATION_STOP_EPS_MILES else None
+                if holding_sid is not None:
+                    start_s = gate_s
+                    init_speed_mps = 0.0
+                    init_phase = "Holding"
+                else:
+                    # Start smoothly moving (or stationary if delayed/approaching)
+                    init_speed_mps = (
+                        0.0
+                        if (tr.is_delayed or tr.is_approaching)
+                        else min(NORMAL_CRUISE_MPH * _MPH_TO_MPS, math.sqrt(2.0 * MAX_ACCEL_MPS2 * max(0.0, rem_to_gate))) * 0.6
+                    )
+                    init_phase = "Cruising" if init_speed_mps > 0.0 else "Accelerating"
+
+                state = SmoothTrainState(
+                    key=key,
+                    route_code=tr.route_code,
+                    seg_idx=seg_idx,
+                    dir_sign=dir_sign,
+                    s_miles=start_s,
+                    speed_mps=init_speed_mps,
+                    verified_s_miles=verified_s,
+                    gate_idx=gate_idx,
+                    gate_s_miles=gate_s,
+                    gate_station_id=gate_sid,
+                    prediction_time=tr.prediction_time,
+                    arrival_time=tr.arrival_time,
+                    is_approaching=tr.is_approaching,
+                    is_delayed=tr.is_delayed,
+                    holding_at_station_id=holding_sid,
+                    phase=init_phase,
+                )
+                self._states[key] = state
+            else:
+                # Preserve smoothed position & velocity (zero jumps!) and advance gate
+                # only when the live report actually verifies progress.
+                assert existing is not None
+                existing.prediction_time = tr.prediction_time
+                existing.arrival_time = tr.arrival_time
+                existing.is_approaching = tr.is_approaching
+                existing.is_delayed = tr.is_delayed
+
+                # Keep verified_s monotonic along travel direction (never jerk backward).
+                if (verified_s - existing.verified_s_miles) * dir_sign > 0.0:
+                    existing.verified_s_miles = verified_s
+
+                # Advance gate ONLY if the new live gate is strictly ahead of the old gate.
+                gate_advanced = (gate_s - existing.gate_s_miles) * dir_sign > STATION_STOP_EPS_MILES
+                if gate_advanced:
+                    existing.gate_idx = gate_idx
+                    existing.gate_s_miles = gate_s
+                    existing.gate_station_id = gate_sid
+                    if existing.holding_at_station_id is not None:
+                        existing.holding_at_station_id = None
+                        existing.phase = "Accelerating"
+
+            self._store_result(self._states[key], geom)
+
+        # Drop trains no longer reported by the feed.
+        for stale_key in [k for k in self._states if k not in active_keys]:
+            self._states.pop(stale_key, None)
+            self._results.pop(stale_key, None)
+
+    def _compute_target_cruise_mps(self, state: SmoothTrainState, now: datetime) -> Tuple[float, str]:
+        """Choose desired cruise speed (mph->mps) to actively drive delta -> 0.
+
+        Uses proportional speed trimming in BOTH directions:
+        - Behind true GPS (delta < 0): ramp up toward MAX_TOP_SPEED_MPH to catch up.
+        - Ahead of true GPS (delta > 0): smoothly trim speed down to let true GPS
+          catch back up toward 0.00 mi delta.
+        """
+        remaining = (state.gate_s_miles - state.s_miles) * state.dir_sign
+        if remaining <= STATION_STOP_EPS_MILES:
+            return 0.0, "Holding"
+
+        base_mph = NORMAL_CRUISE_MPH * (0.45 if state.is_delayed else 1.0)
+        min_floor = MIN_CRUISE_MPH * (0.55 if state.is_delayed else 1.0)
+        desired_mph = base_mph
+        reason = "Cruising"
+
+        # Signed delta from last true live GPS position along travel direction.
+        #   delta < 0 => smooth is BEHIND true (must speed up to close gap)
+        #   delta > 0 => smooth is AHEAD of true (must slow down toward 0 delta)
+        delta_miles = (state.s_miles - state.verified_s_miles) * state.dir_sign
+
+        # 1. ETA pacing baseline (gives nominal speed between stations).
+        eta_sec: Optional[float] = None
+        if state.arrival_time is not None:
+            eta_sec = (state.arrival_time - now).total_seconds()
+            if eta_sec <= 0.0:
+                if delta_miles <= 0.05:
+                    # Behind/near true & ETA expired: move briskly up to top speed to hold at gate.
+                    desired_mph = MAX_TOP_SPEED_MPH if not state.is_delayed else max(base_mph, 24.0)
+                    reason = "Catching up"
+                else:
+                    # ETA expired while ahead of stale true GPS: cruise gently to the gate
+                    # station, brake linearly, and HOLD there until live verification arrives.
+                    desired_mph = base_mph
+                    reason = "Cruising"
+            else:
+                effective_time = max(1.0, eta_sec)
+                eta_needed_mph = (remaining / effective_time) * 3600.0 * 1.15
+                if eta_needed_mph > base_mph + 2.0 and delta_miles <= 0.12:
+                    desired_mph = max(desired_mph, min(MAX_TOP_SPEED_MPH, eta_needed_mph))
+                    reason = "Catching up"
+                elif eta_needed_mph < base_mph - 2.0:
+                    desired_mph = max(min_floor, min(desired_mph, eta_needed_mph))
+                    reason = "Padding"
+
+        # 2. Active delta-to-zero proportional speed trim (BOTH behind and ahead!).
+        if delta_miles < -0.005:
+            # Behind true GPS: close the gap quickly using up to MAX_TOP_SPEED_MPH.
+            lag = -delta_miles
+            catchup_mph = base_mph + (lag / 8.0) * 3600.0
+            desired_mph = min(MAX_TOP_SPEED_MPH, max(desired_mph, catchup_mph))
+            reason = "Catching up"
+        elif delta_miles > 0.005 and (eta_sec is None or eta_sec > 0.0):
+            # Ahead of true GPS while ETA is still active: smoothly pull cruise speed
+            # down toward 0 delta. When far ahead (> 0.25 mi), drop to a gentle creep
+            # (6 mph) so true position catches back up cleanly without freezing mid-track.
+            lead = delta_miles
+            pull_mph = (lead / 10.0) * 3600.0
+            trim_target = desired_mph - pull_mph
+            if lead > 0.12:
+                soft_floor = min_floor * (0.5 if lead > 0.25 else 0.75)
+                desired_mph = max(soft_floor, min(base_mph - pull_mph, trim_target))
+                reason = "Padding"
+            elif eta_sec is None or eta_sec > 45.0:
+                desired_mph = max(min_floor, trim_target)
+                if desired_mph < base_mph - 1.5:
+                    reason = "Padding"
+
+        hard_floor = min_floor * 0.5 if (delta_miles > 0.25 and (eta_sec is None or eta_sec > 0.0)) else min_floor
+        desired_mph = max(hard_floor, min(MAX_TOP_SPEED_MPH, desired_mph))
+        return desired_mph * _MPH_TO_MPS, reason
+
+    def step_all(self, dt_seconds: float, now: datetime) -> Dict[str, SmoothMotionResult]:
+        """Advance every tracked train by ``dt_seconds`` with linear kinematics."""
+        dt = max(0.0, min(MAX_DT_SECONDS, dt_seconds))
+        if dt <= 0.0:
+            return self._results
+
+        for state in self._states.values():
+            geom = TRACK_GEOMETRIES.get((state.route_code, state.seg_idx))
+            if geom is None:
+                continue
+
+            remaining = (state.gate_s_miles - state.s_miles) * state.dir_sign
+
+            # Gate hold: NEVER pass an unverified station!
+            if remaining <= STATION_STOP_EPS_MILES and state.speed_mps <= MAX_ACCEL_MPS2 * dt * 1.5:
+                state.s_miles = state.gate_s_miles
+                state.speed_mps = 0.0
+                state.holding_at_station_id = state.gate_station_id
+                state.phase = "Holding"
+                state.target_speed_mph = 0.0
+                self._store_result(state, geom)
+                continue
+
+            state.holding_at_station_id = None
+            cruise_mps, cruise_reason = self._compute_target_cruise_mps(state, now)
+            state.target_speed_mph = cruise_mps / _MPH_TO_MPS
+
+            # Kinematic linear braking envelope (0.88 safety margin guarantees smooth
+            # deceleration all the way down to 0 mph right at gate_s without snapping).
+            brake_dist = max(0.0, remaining)
+            v_brake_cap = math.sqrt(2.0 * (MAX_ACCEL_MPS2 * 0.88) * brake_dist)
+            v_desired = min(cruise_mps, v_brake_cap)
+
+            # Smooth linear acceleration / deceleration (no sudden speed jumps).
+            v0 = state.speed_mps
+            if v0 < v_desired:
+                v1 = min(v_desired, v0 + MAX_ACCEL_MPS2 * dt)
+            elif v0 > v_desired:
+                v1 = max(v_desired, v0 - MAX_ACCEL_MPS2 * dt)
+            else:
+                v1 = v0
+
+            # Trapezoidal integration matches constant linear accel exactly.
+            ds = 0.5 * (v0 + v1) * dt
+            if ds >= remaining - STATION_STOP_EPS_MILES * 0.5:
+                state.s_miles = state.gate_s_miles
+                # Clamp velocity step linearly rather than dropping instantaneously.
+                state.speed_mps = max(0.0, v0 - MAX_ACCEL_MPS2 * dt)
+                if state.speed_mps <= 0.05 * _MPH_TO_MPS:
+                    state.speed_mps = 0.0
+                    state.holding_at_station_id = state.gate_station_id
+                    state.phase = "Holding"
+                else:
+                    state.phase = "Braking"
+            else:
+                state.s_miles += ds * state.dir_sign
+                state.speed_mps = v1
+                if v_brake_cap < cruise_mps - 0.15 * _MPH_TO_MPS and v1 <= v0 + 1e-9:
+                    state.phase = "Braking"
+                elif v1 > v0 + 0.05 * _MPH_TO_MPS:
+                    state.phase = "Accelerating"
+                elif v1 < v0 - 0.05 * _MPH_TO_MPS:
+                    state.phase = "Braking"
+                else:
+                    state.phase = cruise_reason
+
+            self._store_result(state, geom)
+
+        return self._results
+
+    def _store_result(self, state: SmoothTrainState, geom: TrackSegmentGeometry) -> None:
+        edge_idx, t, heading = geom.edge_and_t(state.s_miles, state.dir_sign)
+        hold_sid = state.holding_at_station_id
+        hold_name = STATION_BY_ID[hold_sid].name if (hold_sid and hold_sid in STATION_BY_ID) else None
+        offset_miles = (state.s_miles - state.verified_s_miles) * state.dir_sign
+        self._results[state.key] = SmoothMotionResult(
+            seg_idx=state.seg_idx,
+            edge_idx=edge_idx,
+            t=t,
+            heading_deg=heading,
+            speed_mph=state.speed_mps / _MPH_TO_MPS,
+            phase=state.phase,
+            holding_station_id=hold_sid,
+            holding_station_name=hold_name,
+            offset_from_true_miles=offset_miles,
+        )

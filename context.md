@@ -1,0 +1,138 @@
+# Chicago CTA 'L' Active Train Map — Long-Term Project Context
+
+*Last updated: 2026-12-29*
+
+---
+
+## 1. Environment & Tooling
+
+- **Local Machine Paths:** Stored separately in `local_env.md` (gitignored) so tracked files contain no personal usernames or local filesystem paths. Read `local_env.md` when running terminal commands on this machine (e.g., if `python` on `PATH` points to the Windows Store stub).
+- **Python Runtime:** **Python 3.15.3** with **Tk 9.0.5** (standard library only — `tkinter`, `urllib`, `json`, `threading`, `math`, `unittest`, etc.; no third-party packages required or installed).
+- **Standard validation commands** (substitute the local Python executable from `local_env.md` if `python` is not on `PATH`):
+  ```powershell
+  python -m py_compile cta_rate_limiter.py cta_network.py cta_geometry.py cta_data.py cta_api.py cta_simulator.py cta_labels.py cta_motion.py cta_widgets.py cta_map_app.py test_cta_app.py credentials.example.py
+  python -m unittest -v test_cta_app.py
+  ```
+- **Running the app:**
+  - Simulation mode (no key needed): `python cta_map_app.py --simulate`
+  - Live CTA API mode (uses local `credentials.py`): `python cta_map_app.py`
+
+---
+
+## 2. Hard Rules & Non-Negotiable Constraints
+
+1. **Strict API Rate Limits — NEVER Exceed Under Any Circumstances:**
+   - **Per-minute hard cap:** **≤ 30 transactions / 60 seconds** (enforced via monotonic sliding window in `cta_rate_limiter.py` so wall-clock adjustments cannot bypass it).
+   - **Daily hard cap:** **≤ 50,000 transactions / UTC day** (CTA base quota, persisted to `.cta_rate_state.json`).
+   - All 8 CTA rail lines (`red,blue,brn,g,org,p,pink,y`) are queried in **1 transaction per poll** via `ttpositions.aspx?outputType=JSON`. Default polling cadence is `10s` (`6 tx/min`, `8,640 tx/day`).
+   - Failed HTTP calls still consume quota slots; missing credentials fail **before** acquiring a slot; no silent retries may bypass `RateLimiter`.
+2. **Credentials & Local Privacy:**
+   - The user maintains their real API key locally in `credentials.py` (gitignored; template is `credentials.example.py`).
+   - Machine-specific paths and local environment notes live in `local_env.md` (gitignored); keep all tracked files free of usernames, personal paths, and identifiable machine info.
+   - **NEVER read, print, log, modify, or commit `credentials.py`.**
+   - **NEVER hit the live CTA API from automated tests** — always use fake transports / `CTATrainSimulator`.
+3. **Test & Production Parity:**
+   - Production code and `test_cta_app.py` **must always be updated together** in the same change and validated with `unittest -v test_cta_app.py`.
+   - `RATE_LIMIT_SPEC_VERSION` (`"1.0.0"`) and `API_SPEC_VERSION` (`"1.1.0"`) are guarded by parity assertions in `test_cta_app.py`.
+4. **Live-Only Train Data:**
+   - Scheduled trains (`isSch="1"` or `"sched"` in `flags`) are **strictly excluded** from display and live results.
+5. **Visual Style Preference (Do Not Revert):**
+   - Keep the **clean white-background map** (`#FFFFFF`) with subtle grid, Lake Michigan (`#EAF4FB`), and Chicago River (`#D5EAF7`). An earlier experiment restyling the app to match the beige official CTA printed system diagram was explicitly **reverted by the user** — do not reintroduce it.
+6. **Zero Third-Party Dependencies:**
+   - Keep all code 100% Python 3.15 stdlib + `tkinter` unless the user explicitly asks to add packages.
+
+---
+
+## 3. Codebase Architecture & File Inventory
+
+| File | Lines | Responsibility |
+|---|---:|---|
+| `cta_map_app.py` | 1,779 | Main Tkinter desktop GUI: smooth drag pan (`canvas.move`), zoom, line filters, two-pass seamless Y-merge rounded tracks, one-way Loop direction chevrons, Loop interior transfer links, station nodes/labels, active trains, Smooth Mode 60 fps loop, obstacle-free callouts, collapsible sortable Active Trains sidebar, rate-limit telemetry. |
+| `cta_labels.py` | 682 | Pure Tk-independent label & callout solver: anti-bunching station layout, 45° rotated E/W labels, 64 px viewport spatial grid, `≤ 42 px` leader cap, progressive `Auto` zoom tiers, `choose_callout_box()` for highlighted train ID cards. |
+| `cta_network.py` | 746 | Static CTA 'L' network data: official line colors/codes, stations, `STATIONS_BY_ROUTE`, `LINE_TRACKS`, octilinear `DISPLAY_COORDS`, `VIRTUAL_NODES`, `DISPLAY_TRACK_SEQUENCES`, `Y_MERGE_DRAW_SLICE`, `LOOP_ONE_WAY_ARROWS`, `LOOP_LABEL_SIDE`, compact station name aliases, Lake/River outlines, `GEO_LABELS`. |
+| `cta_motion.py` | 587 | Pure ETA-guided Smooth Mode kinematics: `TrackSegmentGeometry` arc lengths, linear accel/decel (`2.8 mph/s`), strict unverified station-gate holding, Loop hub skip guard, top-speed catch-up (`55 mph`), ETA padding (`12 mph`), active bidirectional 0-delta trim, signed `+/-` offset formatting. |
+| `cta_api.py` | 521 | CTA Train Tracker API v1.0 client (`ttpositions.aspx`), dynamic `credentials.py` loader, JSON parser (normalizing `pnk -> pink`, handling single-dict `train`, excluding scheduled trains), countdown/age formatters. |
+| `cta_geometry.py` | 760 | Pure corridor lane solver (`compute_corridor_lanes`), concentric circular-arc corner tessellator (`round_polyline_corners`, `RoundedPolyline`), fixed non-shifting parallel trunk columns, zero-jog Y-merge alignment, cached train-to-segment matching (`match_train_to_real_segment`, `project_train_to_screen_lane`), Haversine distance, bearings, compass & direction labels. |
+| `cta_rate_limiter.py` | 300 | Thread-safe hard rate limiter (`≤ 30 tx/min`, `≤ 50,000 tx/day`, monotonic clock, JSON daily persistence). |
+| `cta_simulator.py` | 233 | Realistic CTA-format JSON train simulator across all 8 lines for Simulation Mode and tests. |
+| `cta_widgets.py` | 126 | Shared status color constants (`Fresh`, `Aging`, `Stale`, `Delayed`, `Due`, `Holding`) and Map Key bar / Sidebar Key table builders. |
+| `cta_data.py` | 99 | Backwards-compatible re-export facade over `cta_network.py` and `cta_geometry.py`. |
+| `test_cta_app.py` | 1,682 | Synchronized validation suite (**35 tests**, all passing): rate-limit stress/burst/multithreaded/clock-rollback tests, credentials, parser, geometry/Y-merges/rounded corners/Loop arrows/transfer links, zero-overlap labels, GUI interactions, Smooth Mode physics, callout avoidance. |
+| `README.md` | 55 | User-facing setup, run commands, and file overview. |
+| `credentials.example.py` | 9 | Template showing `CTA_API_KEY` format. |
+
+---
+
+## 4. Chronological Operations & Change Log (with Model & Thinking Effort)
+
+### Phase 1 — Core App, Visuals, Controls & Modular Refactor
+*Performed by: **Gemini Neon (High thinking effort)***
+
+1. **Initial Application & Rate Limiter:** Built `cta_rate_limiter.py`, `cta_api.py`, `cta_data.py`, `cta_simulator.py`, `cta_map_app.py`, `credentials.example.py`, `.gitignore`, `README.md`, and synchronized `test_cta_app.py` enforcing `≤ 30 tx/min` and `≤ 50,000 tx/day` with dynamic `credentials.py` loading.
+2. **Python 3.15.3 / Tk 9.0.5 Validation:** Adapted to Python 3.15.3 and Tk 9.0.5 (handling Tk 9 color objects via `str(...)`, cancelling `after()` loops cleanly in `destroy()`, and enabling Windows high-DPI awareness).
+3. **Track Normalization & Corridor Lanes:** Straightened schematic tracks while keeping stations near true GPS; added non-crossing parallel corridor lanes (`+10%` parallel lane gap); uniform integer line width across all 8 lines (including Yellow outer border); ordered south-of-Loop Roosevelt corridor cleanly as `(O, R, G)`; offset Red North/Clybourn east collinearly between Clark/Division and Fullerton; single-line centered circle nodes and multi-line white oval transfer capsules.
+4. **Station Labeling Rules:** Implemented axis-aware station placement (E/W above/below, N/S left/right), strict Loop outside-edge rules (west=left, east=right, north=above, south=below), vertical stacking with color-coded dots for close disjoint stations, and zero overlap against neighboring labels and tracks.
+5. **Train Visuals & Live Filtering:**
+   - Strictly excluded scheduled trains (`isSch="1"` / `"sched"` flags).
+   - Scaled train dots `+25%` (`TRAIN_SIZE_SCALE = 1.25`), removed always-on floating train labels (highlight-only rich callout card with `[dir]` compass designator), added zoom-gated centered age-seconds counter (`zoom >= 2.2`).
+   - Rendered overlapping same-line trains as **`1.5×` larger right-side half-circles** (`HALF_CIRCLE_SIZE_SCALE = 1.5`, `create_arc(..., style=tk.CHORD, extent=-180)`).
+6. **Interactive Controls, Legends & Sorting:**
+   - `Stations = Off` interactive hover + click-to-pin station names (remembered across `Off ↔ Auto ↔ All`) + `Clear Pins` button.
+   - Added Map Key bar, Sidebar Active Trains Key table, and collapsible right-edge `▶/◀ Trains` tab.
+   - Added 6-column Active Trains Treeview sorting (`▲`/`▼`) and updated status colors: **Fresh = Green (`#15803D`)**, **Aging = Yellow (`#CA8A04`)**, **Stale = Red (`#DC2626`)**, **Delayed = Purple (`#7E22CE`)**, **Due = Cyan (`#0891B2`)**.
+   - *(Note: Briefly styled app after CTA's printed beige diagram, then cleanly reverted at user's request.)*
+7. **Full Refactor, Optimization & Anti-Bunching Labels:**
+   - Split `cta_data.py` → `cta_network.py` + `cta_geometry.py` (keeping `cta_data.py` facade); extracted `cta_labels.py` and `cta_widgets.py`; removed dead `choose_best_label_placement()`; unified train drawing into `_draw_train_marker()`; configured Treeview tag colors once at startup.
+   - Added anti-bunching labels: compact on-map names (`compact_station_name()`), native Tk 9.0 `45°` rotated E/W corridor labels, tight leader-line cap (`MAX_LEADER_REACH_PX = 42.0`) with toolbar `Showing X/Y stops — zoom in for more` hint, progressive `Auto` zoom tiers, tighter disjoint clustering (`16/14/12 px`), and a viewport-clamped **64 px spatial grid**.
+   - Performance wins: smooth drag panning via `canvas.move("all", dx, dy)` (`0.59 ms/frame`), `Default/All` redraw cut from `71.4 ms → 20.3 ms` (**3.5× faster**) and leader lines cut from `73` (up to ~290 px) → `28` (`≤ 35.7 px`), cached real-segment matching (`_train_seg_cache`), `STATIONS_BY_ROUTE` lookup, and collapsed-sidebar skip (`27/27` tests passing).
+
+### Phase 2 — Smooth Mode, Obstacle-Free Callouts & 60 fps Animation
+*Performed by: **Gemini Helium (High thinking effort)***
+
+8. **Smooth Mode Motion Engine (`cta_motion.py` + UI toggle):**
+   - Added `Smooth: Off` / `Smooth: On` toolbar toggle (defaults to `Off`, leaving static behavior and API polling completely unchanged).
+   - Built `SmoothMotionController` with real-world `TrackSegmentGeometry` arc lengths, ETA-guided inter-station interpolation (`estimate_eta_position()`), linear acceleration/deceleration (`MAX_ACCEL_MPH_PER_SEC = 2.8 mph/s`), strict station-gate holding until live confirmation (with amber dashed holding ring `COLOR_HOLDING = "#D97706"` added to Map Key), Loop hub repeated-ID guard (`max_station_skip = 4`), and fixed early braking-snap tolerance (`STATION_STOP_EPS_MILES = 0.0002 mi` with `0.88` braking safety margin).
+   - Added top-speed catch-up (`55 mph`) and timing padding (`12 mph`), then refined `_compute_target_cruise_mps()` to actively drive signed delta toward **`0.00 mi`** in **both** directions (accelerating when behind true GPS, smoothly trimming speed down when ahead of true GPS while ETA is active, and cruising to hold at the gate if ETA expired).
+   - Added signed `+/-` distance between smooth position and last true GPS report (`offset_from_true_miles`, `format_smooth_offset()`, displayed as `Δ ±X.XX mi vs true` in both hover callout and sidebar detail card).
+9. **Same-Color Obstacle-Free Train ID Callouts:**
+   - Added `choose_callout_box()` in `cta_labels.py` and cached `_static_visual_boxes` + per-route `_static_track_segs_by_route` in `cta_map_app.py`.
+   - Highlighted/clicked train ID boxes avoid covering station nodes, station/geo labels, pinned station callouts, **same-color track lines**, and **same-color trains** (while allowed to cover different-color lines and trains so the box stays nearby), connected by a thin dashed leader line in the train's line color.
+10. **Higher Smooth Mode Frame Rate (`~60 fps`):**
+    - Upgraded Smooth Mode scheduling from `40 ms` (~25 fps) to a drift-compensated **`16 ms` target (`~60 fps`)** while keeping telemetry/sidebar updates throttled at `1 Hz` and API polling untouched (`34/34` tests passing; `0.17 ms` physics / `1.05 ms` total frame cost for 50 trains).
+
+### Phase 3 — Long-Term Context Documentation
+*Performed by: **Gemini Neon (High thinking effort)***
+
+11. Created this `context.md` project reference summarizing environment setup, constraints, architecture, chronological changes with model/thinking attributions, and known caveats.
+
+### Phase 4 — Loop & Full-Network Octilinear Layout Redesign
+*Performed by: **Gemini Neon (High thinking effort)***
+
+12. **Loop Topology, Line Ordering & Interior Subways (Mockups v1–v4 → Production):**
+    - Iterated through interactive HTML/SVG mockups before modifying production code, matching the user's reference Loop topology and station ordering while preserving the clean white-background visual style (`#FFFFFF`).
+    - Reordered the elevated Loop concentrically inner → outer as `LOOP_ORDER_INNER_TO_OUTER = ("pink", "org", "g", "p", "brn")` (outer → inner: Brown, Purple, Green, Orange, Pink) and updated `GLOBAL_LANE_ORDER = ("y", "brn", "pink", "p", "red", "org", "g", "blue")`.
+    - Moved `State/Lake` (`40260`) off the NE corner onto the North edge (`LOOP_LABEL_SIDE["40260"] = "above"`) aligned vertically with `Harold Washington Library` (`40850`) just west of Red; kept modern CTA East Loop stations (`Washington/Wabash` and `Adams/Wabash`, reflecting CTA's 2017 Randolph+Madison consolidation).
+    - Widened the Loop interior cleanly for Dearborn (Blue) and State (Red), extended Blue's NW diagonal past Green & Pink to run straight parallel directly beneath Pink into a 6-line vertical `Clark/Lake` pill, kept straight-west Eisenhower Blue (`LaSalle → Clinton → Forest Park` at `41.8712`), and added subtle Loop interior transfer links (solid `Jackson` tunnel bar + dotted `Lake ↔ Washington` Pedway curve, tagged `loop_transfer_link`).
+13. **Full-Network Octilinear Corridors, Concentric Rounded Corners & Seamless Y-Merges:**
+    - Extended octilinear straight corridors and concentric circular-arc rounded corners (`round_polyline_corners()`, `RoundedPolyline`) across all 8 lines / 144 stations (every station within `≤ 0.0102°` of real WGS84 GPS, well under the `0.015°` guardrail), with denser uniform parallel lane spacing (`line_width + 1.5 / 2.1 px`).
+    - Locked **North Main** (`Armitage → Fullerton → Diversey → Wellington → Belmont → Wilson → Granville`, `NORTH_MAIN_NODE_IDS`) to fixed non-shifting vertical columns (`Brown = -1`, `Purple = 0`, `Red = +1`) with level horizontal pills and routed **Brown** straight west out of `Belmont` directly to `Southport → Paulina` (zero overlap).
+    - Locked **Roosevelt** (`ROOS_TRUNK_NODE_IDS`) to dead-straight vertical `(Red = 0, Orange = +1, Green = +2)` through `Harrison`, `Roosevelt`, `Cermak-McCormick`, and `35th-IIT`, and forced east-facing normals on `(_SE_BEND, _ROOS_N)` so Orange & Green never cross south of Harrison.
+    - Eliminated `1.5×` doubled stems at every Y-intersection (`Brown NW`, `Purple NW`, `Pink NW` matching Orange's SE Y-merge, `Orange SE`, and `Green 63rd T-split`) via pixel-exact stem alignment, `Y_MERGE_DRAW_SLICE` draw trimming, low-zoom anti-foldback clamping, and two-pass per-route rendering (all white halos before colored strokes).
+14. **One-Way Loop Direction Arrows & Synchronized Test Parity:**
+    - Added zoom-gated (`zoom >= 2.8`) crisp white one-way directional chevrons (`LOOP_ONE_WAY_ARROWS`, tagged `loop_direction_arrow`) along all 4 Loop sides for **Brown (counter-clockwise)** and **Purple, Orange, and Pink (clockwise)**, leaving two-way **Green, Red, and Blue** unmarked.
+    - Updated `cta_data.py` exports, `cta_labels.py` axis detection on `RoundedPolyline.raw_points`, and `test_cta_app.py` (including new `test_loop_arrows_transfer_links_y_merges_and_rounded_corridors`, **35/35** tests passing).
+
+---
+
+## 5. Technical Gotchas & Helpful Long-Term Notes
+
+- **Windows Timer Granularity:** Tkinter `after(16, ...)` on Windows is subject to the OS ~15.6 ms timer tick, yielding ~50–60 fps in Smooth Mode (and zero noticeable CPU load since each frame takes ~1 ms).
+- **Tk 9.0 Quirks:**
+  - `canvas.create_text(..., angle=45)` works natively and matches `rotated_45_label_bbox()` in `cta_labels.py` within ~1 px.
+  - `Treeview.tag_configure(..., "foreground")` returns a Tcl color object in Tk 9.0 — coerce with `str(...)` when comparing in tests.
+  - `Treeview.move(key, "", idx)` requires maintaining a parallel `current_order` list during column sorts so ordering stays exact.
+- **Loop Repeated Station IDs:** Brown (`40460`), Purple (`40460`), Orange (`41400`), and Pink (`41160`) each visit their Loop entry/exit hub station twice in `LINE_TRACKS`. Both `project_train_to_screen_lane()` and `cta_motion._resolve_gate_station()` handle this explicitly — preserve `max_station_skip` when editing track logic.
+- **`RoundedPolyline`, Y-Merge Draw Trimming & Fixed Trunk Columns:**
+  - `compute_corridor_lanes()` returns `RoundedPolyline` (a `list` subclass) carrying `.node_indices` (for 1:1 `project_train_to_screen_lane()` projection along rounded arcs), `.raw_points` (for `determine_station_axis()` and Loop chevron placement), and `.drawable_points()` (`Y_MERGE_DRAW_SLICE` stops canvas drawing at `_WELLS_JOIN`, `_SE_JOIN`, `_PINK_STEP_E`, and starts Green seg 1 at `_G_63_JOIN` so Y-stems stay strictly `1.0×` width while full sequences remain intact for train projection).
+  - Preserve the explicit east-facing normal override on `(_SE_BEND, _ROOS_N)` in `_canonical_screen_normal()` and the fixed column sets (`NORTH_MAIN_NODE_IDS`, `ROOS_TRUNK_NODE_IDS`, `WELLS_STEM_NODE_IDS`, `SE_STEM_NODE_IDS`, `LAKE_WEST_NODE_IDS`) when editing corridor geometry so diagonal connectors and parallel trunks stay non-crossing and level.
+- **Current Test Status:** **35 / 35 tests pass** in `test_cta_app.py` (~13.6s runtime, zero warnings, zero live network calls).

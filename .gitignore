@@ -1,0 +1,12 @@
+# Local secrets, machine config & runtime state
+credentials.py
+credentials.json
+local_env.md
+.cta_rate_state.json
+*.tmp
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
