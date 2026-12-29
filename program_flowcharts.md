@@ -170,7 +170,7 @@ flowchart TD
 flowchart TD
     subgraph Import["Module Import Precomputation (cta_geometry.py)"]
         A1["Load LINE_TRACKS, DISPLAY_COORDS, VIRTUAL_NODES, DISPLAY_TRACK_SEQUENCES"] --> A2["Build _REAL_TRACK_EDGES, _REAL_EDGE_BEARINGS, _REAL_EDGE_MILES (AT_STATION_MILES=0.02, MOVEMENT_EPS_DEG=1e-5)"]
-        A2 --> A3["Build _REAL_TO_DISPLAY_SLICE monotonic map for Loop-safe O(1) lookup"]
+        A2 --> A3["Build _REAL_TO_DISPLAY_SLICE monotonic map + infer_track_direction_sign() (trDr + one-way Loop)"]
         A3 --> A4["validate_map_data() guards topology, Y-merges, and arrow definitions"]
     end
 
@@ -206,7 +206,7 @@ Runs purely client-side at `~60 fps` with zero extra API calls. Trains never tel
 flowchart TD
     subgraph Sync["sync_trains() (on poll arrival or Smooth toggle)"]
         A1["Match each train via match_train_to_real_segment() -> verified_s"] --> A2["Lookup TrackSegmentGeometry (precomputed cumulative miles)"]
-        A2 --> A3["_infer_direction_sign(+1 or -1) from heading + unambiguous next_station_id"]
+        A2 --> A3["_infer_direction_sign(+1 or -1) via shared infer_track_direction_sign() (one-way Loop > trDr > next_sid > heading)"]
         A3 --> A4["_resolve_gate_station(): symmetric +/-0.02 mi at-station check on both edge ends"]
         A4 --> A5{"Existing state on same route/seg/dir within 3.5 mi?"}
         A5 -- "No (new or hard reset)" --> A6{"initialize_at_eta and gate ahead?"}
@@ -325,7 +325,7 @@ flowchart TD
     end
 
     subgraph Bunching["Real-GPS Bunching State Machine (_update_bunching_state)"]
-        K1["On poll arrival: match real (lat, lon, heading) ignoring Smooth Mode"] --> K2["find_bunched_edge_details(): +/-0.02 mi node adjacency; suppress same-node departing double-count"]
+        K1["On poll arrival: match real (lat, lon, trDr, next_sid) ignoring Smooth Mode"] --> K2["find_bunched_edge_details(): infer_track_direction_sign(), +/-0.02 mi adjacency, no reverse Loop, no same-node double-count"]
         K2 --> K3{"Directed edge already in _active_bunched_edges?"}
         K3 -- "No (novel event)" --> K4["Raise flag; increment _edge_bunching_counts[dir_edge]"]
         K4 --> K5["Order trains forward->rear; increment _train_pair_bunching_counts[(fwd, rear)]"]

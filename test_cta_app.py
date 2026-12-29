@@ -2252,14 +2252,36 @@ class TestSmoothModeMotion(unittest.TestCase):
             self.assertGreaterEqual(len(app.canvas.find_withtag("bunching_highlight")), 4)
             self.assertEqual(len(app.canvas.find_withtag("bunching_arrow")), 1)
 
-            # Flip second train to opposite direction -> flag clears & highlight disappears
+            # Flip second train to opposite direction (tr_dr="1", northbound) -> flag clears & highlight disappears
+            # Even if both trains report heading=0.0 (stale/stopped in subway) or identical GPS at a station,
+            # opposite operational directions (tr_dr="1" vs "5") must NEVER trigger or maintain bunching!
             from dataclasses import replace as _replace
-            app.trains = [t_a, _replace(t_b, heading=0.0)]
+            t_b_north_zero_hdg = _replace(t_b, tr_dr="1", next_station_id="40190", heading=0.0)
+            t_a_south_zero_hdg = _replace(t_a, tr_dr="5", next_station_id="41230", heading=0.0)
+            app.trains = [t_a_south_zero_hdg, t_b_north_zero_hdg]
             app._update_bunching_state(app.trains)
             app._redraw_map()
             self.assertEqual(len(app.canvas.find_withtag("bunching_highlight")), 0)
             self.assertEqual(len(app.canvas.find_withtag("bunching_arrow")), 0)
             self.assertNotIn(dir_edge, app._active_bunched_edges)
+
+            # Even at identical station coordinates with identical heading=0.0, opposite tr_dr never bunches!
+            t_s_same_pos = _replace(t_a, lat=s_sox.lat, lon=s_sox.lon, tr_dr="5", heading=0.0)
+            t_n_same_pos = _replace(t_b, lat=s_sox.lat, lon=s_sox.lon, tr_dr="1", next_station_id="41000", heading=0.0)
+            app.trains = [t_s_same_pos, t_n_same_pos]
+            app._update_bunching_state(app.trains)
+            self.assertEqual(app._active_bunched_edges, {})
+            self.assertEqual(app._edge_bunching_counts[dir_edge], 1)
+
+            # Also verify opposite-direction Orange/Pink trains (trDr 1=Loop vs 5=Midway/54th) never bunch
+            from cta_data import infer_track_direction_sign
+            self.assertEqual(infer_track_direction_sign("org", 0, 2, 0.0, tr_dr="1"), 1)
+            self.assertEqual(infer_track_direction_sign("org", 0, 2, 0.0, tr_dr="5"), -1)
+            self.assertEqual(infer_track_direction_sign("pink", 0, 2, 0.0, tr_dr="1"), 1)
+            self.assertEqual(infer_track_direction_sign("pink", 0, 2, 0.0, tr_dr="5"), -1)
+            # One-way Loop edge on Brown is always +1 regardless of trDr
+            self.assertEqual(infer_track_direction_sign("brn", 0, 20, 0.0, tr_dr="1"), 1)
+            self.assertEqual(infer_track_direction_sign("brn", 0, 20, 0.0, tr_dr="5"), 1)
 
             # Retrigger after clearing -> counts increment to 2!
             app.trains = [t_a, t_b]

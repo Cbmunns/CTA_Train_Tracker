@@ -37,6 +37,22 @@ AT_STATION_MILES = 0.02
 # Coordinate delta (~1 m) above which a train's reported GPS is treated as moved.
 MOVEMENT_EPS_DEG = 1e-5
 
+# Routes that traverse the elevated Loop in a single one-way direction (+1 in LINE_TRACKS).
+_ONE_WAY_LOOP_ROUTES = frozenset({"brn", "org", "p", "pink"})
+
+# Official CTA Train Tracker API (Appendix C) operational trDr -> LINE_TRACKS index direction
+# on all two-way track segments (outside the one-way Loop).
+_TRDR_TO_DIR_SIGN: Dict[str, Dict[str, int]] = {
+    "red":  {"1": -1, "5": 1},  # 1=Howard, 5=95th/Dan Ryan
+    "blue": {"1": -1, "5": 1},  # 1=O'Hare, 5=Forest Park
+    "brn":  {"1": -1, "5": 1},  # 1=Kimball, 5=Loop
+    "g":    {"1": -1, "5": 1},  # 1=Harlem/Lake, 5=Ashland-63rd/Cottage Grove
+    "org":  {"1": 1, "5": -1},  # 1=Loop, 5=Midway
+    "p":    {"1": -1, "5": 1},  # 1=Linden, 5=Howard/Loop
+    "pink": {"1": 1, "5": -1},  # 1=Loop, 5=54th/Cermak
+    "y":    {"1": -1, "5": 1},  # 1=Dempster-Skokie, 5=Howard
+}
+
 
 def get_display_latlon(node_id: str) -> Tuple[float, float]:
     """Return normalized schematic (lat, lon) for drawing tracks & nodes."""
@@ -925,6 +941,61 @@ def get_real_edge_bearing(route_code: str, seg_idx: int, edge_idx: int) -> Optio
 def get_real_edge_miles(route_code: str, seg_idx: int, edge_idx: int) -> Optional[float]:
     """Return real-world length (statute miles) of a precomputed real-track edge."""
     return _REAL_EDGE_MILES.get((route_code, seg_idx, edge_idx))
+
+
+def is_one_way_loop_edge(route_code: str, a_id: str, b_id: str) -> bool:
+    """Return True if ``(a_id, b_id)`` is a one-way elevated Loop edge on ``route_code``."""
+    return route_code in _ONE_WAY_LOOP_ROUTES and (
+        a_id in LOOP_NODE_IDS or b_id in LOOP_NODE_IDS
+    )
+
+
+def infer_track_direction_sign(
+    route_code: str,
+    seg_idx: int,
+    edge_idx: int,
+    heading_deg: float,
+    tr_dr: str = "",
+    next_station_id: str = "",
+) -> int:
+    """Return authoritative travel direction (``+1`` or ``-1``) along ``LINE_TRACKS``.
+
+    Priority:
+    1. One-way Loop edges (Brown CCW, Orange/Purple/Pink CW) are always ``+1``.
+    2. Official CTA ``tr_dr`` (``"1"`` vs ``"5"``) on all two-way segments —
+       immune to stale/zero headings or 90-degree track curves.
+    3. Unambiguous ``next_station_id`` ahead/behind ``edge_idx``.
+    4. Compass alignment of ``heading_deg`` against the edge's forward bearing.
+    """
+    segs = LINE_TRACKS.get(route_code)
+    if segs and 0 <= seg_idx < len(segs):
+        seq = segs[seg_idx]
+        if 0 <= edge_idx < len(seq) - 1:
+            if is_one_way_loop_edge(route_code, seq[edge_idx], seq[edge_idx + 1]):
+                return 1
+
+    tr_dr_clean = (tr_dr or "").strip()
+    if tr_dr_clean:
+        dr_sign = _TRDR_TO_DIR_SIGN.get(route_code, {}).get(tr_dr_clean)
+        if dr_sign is not None:
+            return dr_sign
+
+    if next_station_id and segs and 0 <= seg_idx < len(segs):
+        seq = segs[seg_idx]
+        matches = [i for i, sid in enumerate(seq) if sid == next_station_id]
+        if matches:
+            all_fwd = all(i > edge_idx for i in matches)
+            all_bwd = all(i <= edge_idx for i in matches)
+            if all_fwd and not all_bwd:
+                return 1
+            if all_bwd and not all_fwd:
+                return -1
+
+    fwd_brng = get_real_edge_bearing(route_code, seg_idx, edge_idx)
+    if fwd_brng is None:
+        return 1
+    diff = abs(((fwd_brng - heading_deg + 180.0) % 360.0) - 180.0)
+    return 1 if diff <= 90.0 else -1
 
 
 def get_real_edge_display_points(

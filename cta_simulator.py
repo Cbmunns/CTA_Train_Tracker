@@ -45,6 +45,18 @@ _RUN_START_BY_LINE: Dict[str, int] = {
     "y": 901,
 }
 
+# Official CTA Appendix C trDr when moving forward (+1) vs reverse (-1) along LINE_TRACKS.
+_FORWARD_TRDR_BY_LINE: Dict[str, Tuple[str, str]] = {
+    "red": ("5", "1"),
+    "blue": ("5", "1"),
+    "brn": ("5", "1"),
+    "g": ("5", "1"),
+    "org": ("1", "5"),
+    "p": ("5", "1"),
+    "pink": ("1", "5"),
+    "y": ("5", "1"),
+}
+
 # Precomputed (a_sta, b_sta, seg_miles, fwd_bearing, rev_bearing) per LINE_TRACKS segment.
 _SIM_EDGES: Dict[Tuple[str, int], Tuple[Tuple[CTAStation, CTAStation, float, float, float], ...]] = {
     (code, seg_idx): tuple(
@@ -203,16 +215,17 @@ class CTATrainSimulator:
             lat = a_sta.lat + (b_sta.lat - a_sta.lat) * tr.progress
             lon = a_sta.lon + (b_sta.lon - a_sta.lon) * tr.progress
 
+            fwd_dr, rev_dr = _FORWARD_TRDR_BY_LINE.get(tr.route_code, ("5", "1"))
             if tr.direction == 1:
                 next_sta = b_sta
                 dest_sta = edges[-1][1]
-                tr_dr = "5"
+                tr_dr = fwd_dr
                 heading = fwd_bearing
                 rem_miles = seg_miles * (1.0 - tr.progress)
             else:
                 next_sta = a_sta
                 dest_sta = edges[0][0]
-                tr_dr = "1"
+                tr_dr = rev_dr
                 heading = rev_bearing
                 rem_miles = seg_miles * tr.progress
 

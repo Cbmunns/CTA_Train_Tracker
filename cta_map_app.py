@@ -68,6 +68,8 @@ from cta_data import (
     get_real_edge_bearing,
     get_real_edge_display_points,
     get_real_edge_miles,
+    infer_track_direction_sign,
+    is_one_way_loop_edge,
     match_train_to_real_segment,
     project_train_to_screen_lane,
 )
@@ -149,17 +151,23 @@ def find_overlapping_same_line_indices(
 
 def find_bunched_edge_details(
     matches: List[Tuple[str, str, int, int, float, float]],
+    directions: Optional[Dict[str, Tuple[str, str]]] = None,
 ) -> Dict[Tuple[str, str, str], Tuple[Tuple[str, int, int], Set[str]]]:
     """Return active bunched directed edges mapped to ``(draw_ref, train_keys)``.
 
     Each input tuple is ``(train_key, route_code, seg_idx, edge_idx, t, aligned_heading)``.
-    Bunching occurs when 2+ trains on the same line heading the same direction
-    are both at or between the same station nodes. A train is considered **at**
-    a station when within ``±AT_STATION_MILES`` (0.02 mi) of that station node,
-    counting toward both edges meeting that node. When all trains on a departing
-    edge ``(u, v)`` are still confined to the shared start node ``u`` and are
-    already bunched on the incoming edge ``(prev, u)``, ``(u, v)`` is suppressed
-    to prevent double-highlighting and double-counting at a single station.
+    Optional ``directions`` maps ``train_key -> (tr_dr, next_station_id)`` so
+    authoritative CTA operational direction (``trDr``) is used instead of raw
+    compass heading alone (preventing opposite-direction trains from falsely
+    bunching on curves, stations, or zero-heading reports).
+
+    Bunching occurs ONLY when 2+ trains on the same line heading the **same
+    direction** are both at or between the same station nodes. A train is
+    considered **at** a station when within ``±AT_STATION_MILES`` (0.02 mi) of
+    that station node, counting toward both compatible edges meeting that node.
+    When all trains on a departing edge ``(u, v)`` are still confined to the
+    shared start node ``u`` and are already bunched on the incoming edge
+    ``(prev, u)``, ``(u, v)`` is suppressed to prevent double-counting.
     """
     edge_trains: Dict[Tuple[str, str, str], Set[str]] = {}
     edge_past_start: Dict[Tuple[str, str, str], bool] = {}
@@ -175,12 +183,11 @@ def find_bunched_edge_details(
         if edge_idx < 0 or edge_idx >= n_edges:
             continue
 
-        fwd_brng = get_real_edge_bearing(code, seg_idx, edge_idx)
-        if fwd_brng is None:
-            dir_sign = 1
-        else:
-            diff = abs(((fwd_brng - aligned_hdg + 180.0) % 360.0) - 180.0)
-            dir_sign = 1 if diff <= 90.0 else -1
+        tr_dr, next_sid = directions.get(t_key, ("", "")) if directions is not None else ("", "")
+        dir_sign = infer_track_direction_sign(
+            code, seg_idx, edge_idx, aligned_hdg,
+            tr_dr=tr_dr, next_station_id=next_sid,
+        )
 
         edge_miles = get_real_edge_miles(code, seg_idx, edge_idx)
         dist_start = (t * edge_miles) if edge_miles is not None else float("inf")
@@ -193,20 +200,26 @@ def find_bunched_edge_details(
         if edge_miles is not None:
             if dist_start <= AT_STATION_MILES and edge_idx > 0:
                 # At node seq[edge_idx]: end of edge_idx - 1 (past start if fwd, at start if rev)
-                edges_here.append((edge_idx - 1, dir_sign >= 0))
+                adj_a, adj_b = seq[edge_idx - 1], seq[edge_idx]
+                if dir_sign >= 0 or not is_one_way_loop_edge(code, adj_a, adj_b):
+                    edges_here.append((edge_idx - 1, dir_sign >= 0))
             if dist_end <= AT_STATION_MILES and edge_idx + 1 < n_edges:
                 # At node seq[edge_idx + 1]: start of edge_idx + 1 (at start if fwd, past start if rev)
-                edges_here.append((edge_idx + 1, dir_sign < 0))
+                adj_a, adj_b = seq[edge_idx + 1], seq[edge_idx + 2]
+                if dir_sign >= 0 or not is_one_way_loop_edge(code, adj_a, adj_b):
+                    edges_here.append((edge_idx + 1, dir_sign < 0))
 
         for e_idx, past_start in edges_here:
             a_id, b_id = seq[e_idx], seq[e_idx + 1]
-            if dir_sign >= 0:
+            # Never emit a reverse direction on a one-way Loop edge.
+            e_dir = 1 if is_one_way_loop_edge(code, a_id, b_id) else dir_sign
+            if e_dir >= 0:
                 dir_edge = (code, a_id, b_id)
                 if e_idx > 0:
                     incoming_edge.setdefault(dir_edge, (code, seq[e_idx - 1], a_id))
             else:
                 dir_edge = (code, b_id, a_id)
-                if e_idx + 1 < n_edges:
+                if e_idx + 1 < n_edges and not is_one_way_loop_edge(code, seq[e_idx + 1], seq[e_idx + 2]):
                     incoming_edge.setdefault(dir_edge, (code, seq[e_idx + 2], b_id))
             edge_trains.setdefault(dir_edge, set()).add(t_key)
             if past_start:
@@ -292,7 +305,7 @@ class CTAMapApp(tk.Tk):
 
         # Train state, cached real-segment matches, movement tracking & bunching state
         self.trains: List[TrainPosition] = []
-        self._train_seg_cache: Dict[Tuple[str, float, float, float], Tuple[int, int, float, float]] = {}
+        self._train_seg_cache: Dict[Tuple[str, float, float, float, str, str], Tuple[int, int, float, float]] = {}
         self._train_movement: Dict[str, Tuple[float, float, datetime]] = {}
         self._active_bunched_edges: Dict[Tuple[str, str, str], Tuple[str, int, int]] = {}
         self._edge_bunching_counts: Dict[Tuple[str, str, str], int] = {}
@@ -414,10 +427,20 @@ class CTAMapApp(tk.Tk):
         return None
 
     def _get_cached_seg_match(self, tr: TrainPosition) -> Tuple[int, int, float, float]:
-        cache_k = (tr.route_code, tr.lat, tr.lon, tr.heading)
+        cache_k = (tr.route_code, tr.lat, tr.lon, tr.heading, tr.tr_dr, tr.next_station_id)
         seg_match = self._train_seg_cache.get(cache_k)
         if seg_match is None:
-            seg_match = match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
+            seg_idx, edge_idx, t, aligned_hdg = match_train_to_real_segment(
+                tr.lat, tr.lon, tr.route_code, tr.heading
+            )
+            dir_sign = infer_track_direction_sign(
+                tr.route_code, seg_idx, edge_idx, aligned_hdg,
+                tr_dr=tr.tr_dr, next_station_id=tr.next_station_id,
+            )
+            fwd_brng = get_real_edge_bearing(tr.route_code, seg_idx, edge_idx)
+            if fwd_brng is not None:
+                aligned_hdg = fwd_brng if dir_sign >= 0 else (fwd_brng + 180.0) % 360.0
+            seg_match = (seg_idx, edge_idx, t, aligned_hdg)
             self._train_seg_cache[cache_k] = seg_match
         return seg_match
 
@@ -781,13 +804,15 @@ class CTAMapApp(tk.Tk):
         """
         real_matches: List[Tuple[str, str, int, int, float, float]] = []
         trains_by_key: Dict[str, TrainPosition] = {}
+        train_dirs: Dict[str, Tuple[str, str]] = {}
         for tr in trains:
             t_key = train_key(tr)
             trains_by_key[t_key] = tr
+            train_dirs[t_key] = (tr.tr_dr, tr.next_station_id)
             seg_idx, edge_idx, t, aligned_hdg = self._get_cached_seg_match(tr)
             real_matches.append((t_key, tr.route_code, seg_idx, edge_idx, t, aligned_hdg))
 
-        details = find_bunched_edge_details(real_matches)
+        details = find_bunched_edge_details(real_matches, directions=train_dirs)
         new_active: Dict[Tuple[str, str, str], Tuple[str, int, int]] = {}
         for dir_edge, (draw_ref, t_keys) in details.items():
             new_active[dir_edge] = draw_ref

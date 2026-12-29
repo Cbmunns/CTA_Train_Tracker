@@ -29,6 +29,7 @@ from cta_geometry import (
     MOVEMENT_EPS_DEG,
     bearing_degrees,
     haversine_miles,
+    infer_track_direction_sign,
     match_train_to_real_segment,
 )
 from cta_network import LINE_TRACKS, STATION_BY_ID
@@ -192,26 +193,17 @@ def _infer_direction_sign(
     edge_idx: int,
     aligned_heading: float,
     next_station_id: str,
+    tr_dr: str = "",
 ) -> int:
-    """Infer travel direction (+1 or -1) along ``geom``."""
-    # Prefer heading alignment against the current edge bearing first.
-    if 0 <= edge_idx < len(geom.edge_bearings):
-        fwd = geom.edge_bearings[edge_idx]
-        diff = abs(((fwd - aligned_heading + 180.0) % 360.0) - 180.0)
-        dir_from_hdg = 1 if diff <= 90.0 else -1
-    else:
-        dir_from_hdg = 1
-
-    # Cross-check with next_station_id if unambiguous along this segment.
-    if next_station_id:
-        fwd_idx = geom.find_forward_station_index(next_station_id, edge_idx, +1)
-        bwd_idx = geom.find_forward_station_index(next_station_id, edge_idx, -1)
-        if fwd_idx is not None and bwd_idx is None:
-            return 1
-        if bwd_idx is not None and fwd_idx is None:
-            return -1
-
-    return dir_from_hdg
+    """Infer travel direction (+1 or -1) along ``geom`` using shared CTA rules."""
+    return infer_track_direction_sign(
+        route_code=geom.route_code,
+        seg_idx=geom.seg_idx,
+        edge_idx=edge_idx,
+        heading_deg=aligned_heading,
+        tr_dr=tr_dr,
+        next_station_id=next_station_id,
+    )
 
 
 def _resolve_gate_station(
@@ -366,7 +358,9 @@ class SmoothMotionController:
             s0 = geom.station_s[edge_idx]
             s1 = geom.station_s[edge_idx + 1]
             verified_s = s0 + edge_t * (s1 - s0)
-            dir_sign = _infer_direction_sign(geom, edge_idx, aligned_hdg, tr.next_station_id)
+            dir_sign = _infer_direction_sign(
+                geom, edge_idx, aligned_hdg, tr.next_station_id, tr_dr=tr.tr_dr,
+            )
             gate_idx, gate_s, gate_sid = _resolve_gate_station(
                 geom, edge_idx, verified_s, dir_sign, tr.next_station_id
             )
