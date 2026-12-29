@@ -25,6 +25,7 @@ import threading
 import unittest
 from typing import List
 
+import cta_config
 from cta_api import (
     API_SPEC_VERSION,
     CTAAPIError,
@@ -875,8 +876,16 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
         for sid, (d_lat, d_lon) in DISPLAY_COORDS.items():
             self.assertIn(sid, STATION_BY_ID)
             real = STATION_BY_ID[sid]
-            self.assertLess(abs(d_lat - real.lat), 0.015, f"{real.name} lat drift too large")
-            self.assertLess(abs(d_lon - real.lon), 0.015, f"{real.name} lon drift too large")
+            self.assertLess(
+                abs(d_lat - real.lat),
+                cta_config.MAX_DISPLAY_COORD_DRIFT_DEG,
+                f"{real.name} lat drift too large",
+            )
+            self.assertLess(
+                abs(d_lon - real.lon),
+                cta_config.MAX_DISPLAY_COORD_DRIFT_DEG,
+                f"{real.name} lon drift too large",
+            )
 
         # Verify key corridors are normalized perfectly straight (N-S or E-W)
         state_st_lons = {get_display_latlon(sid)[1] for sid in ("41450", "40330", "41660", "41090", "40560", "41490", "41400")}
@@ -2339,6 +2348,121 @@ class TestSmoothModeMotion(unittest.TestCase):
             self.assertIn(dir_edge, app._active_bunched_edges)
         finally:
             app.destroy()
+
+
+class TestCentralizedConfigAndRules(unittest.TestCase):
+    """Validates single-source-of-truth config parity and hard API/key isolation."""
+
+    def test_config_excludes_api_key_and_hard_api_transaction_mechanics(self) -> None:
+        forbidden_attrs = (
+            "CTA_API_KEY",
+            "DEFAULT_CREDENTIALS_PATH",
+            "PLACEHOLDER_KEYS",
+            "CTA_POSITIONS_URL",
+            "MAX_TX_PER_MINUTE",
+            "MAX_TX_PER_DAY",
+            "WINDOW_SECONDS",
+            "RATE_LIMIT_SPEC_VERSION",
+            "API_SPEC_VERSION",
+            "MIN_SAFE_POLL_INTERVAL_SECONDS",
+            "DEFAULT_HTTP_TIMEOUT_SECONDS",
+            "DEFAULT_STATE_FILE",
+            "urlopen",
+            "Request",
+        )
+        for attr in forbidden_attrs:
+            self.assertFalse(
+                hasattr(cta_config, attr),
+                f"cta_config.py must NOT expose API/quota symbol {attr!r}",
+            )
+
+        # Ensure cta_config.py has zero imports of urllib, credentials, cta_api, or cta_rate_limiter.
+        import ast
+
+        cfg_src = Path(cta_config.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(cfg_src)
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_modules.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+        for forbidden_mod in ("urllib", "credentials", "cta_api", "cta_rate_limiter"):
+            self.assertNotIn(forbidden_mod, imported_modules)
+
+        # Hard rate limiter itself must remain completely decoupled from tweakable cta_config.
+        rl_src = (Path(__file__).resolve().parent / "cta_rate_limiter.py").read_text(encoding="utf-8")
+        self.assertNotIn("cta_config", rl_src)
+
+    def test_all_modules_reference_centralized_config_values(self) -> None:
+        import cta_geometry
+        import cta_labels
+        import cta_map_app
+        import cta_motion
+        import cta_network
+        import cta_simulator
+        import cta_widgets
+
+        # Spatial & map bounds parity
+        self.assertEqual(cta_geometry.AT_STATION_MILES, cta_config.AT_STATION_MILES)
+        self.assertEqual(cta_geometry.MOVEMENT_EPS_DEG, cta_config.MOVEMENT_EPS_DEG)
+        self.assertEqual(cta_geometry._CHICAGO_COS_LAT, cta_config.CHICAGO_COS_LAT)
+        self.assertEqual(cta_map_app._CHICAGO_COS_LAT, cta_config.CHICAGO_COS_LAT)
+        self.assertEqual(cta_network.MAP_LAT_MIN, cta_config.MAP_LAT_MIN)
+        self.assertEqual(cta_network.MAP_LAT_MAX, cta_config.MAP_LAT_MAX)
+        self.assertEqual(cta_network.MAP_LON_MIN, cta_config.MAP_LON_MIN)
+        self.assertEqual(cta_network.MAP_LON_MAX, cta_config.MAP_LON_MAX)
+        self.assertEqual(cta_network.LOOP_CENTER_LAT, cta_config.LOOP_CENTER_LAT)
+        self.assertEqual(cta_network.LOOP_CENTER_LON, cta_config.LOOP_CENTER_LON)
+        self.assertIs(cta_network.LINE_LABEL_TEXT_COLOR, cta_config.LINE_LABEL_TEXT_COLOR)
+        for code, (fill_col, txt_col) in cta_config.LINE_BRAND_COLORS.items():
+            self.assertEqual(cta_network.CTA_LINES[code].color, fill_col)
+            self.assertEqual(cta_network.CTA_LINES[code].text_color, txt_col)
+
+        # Status colors & thresholds parity
+        for color_name in (
+            "COLOR_FRESH",
+            "COLOR_AGING",
+            "COLOR_STALE",
+            "COLOR_DELAYED",
+            "COLOR_HOLDING",
+            "COLOR_BUNCHING",
+        ):
+            self.assertEqual(getattr(cta_widgets, color_name), getattr(cta_config, color_name))
+            self.assertEqual(getattr(cta_map_app, color_name), getattr(cta_config, color_name))
+
+        # Train sizing, labels, kinematics & simulator parity
+        self.assertEqual(cta_map_app.TRAIN_COUNTER_MIN_ZOOM, cta_config.TRAIN_COUNTER_MIN_ZOOM)
+        self.assertEqual(cta_map_app.TRAIN_SIZE_SCALE, cta_config.TRAIN_SIZE_SCALE)
+        self.assertEqual(cta_map_app.HALF_CIRCLE_SIZE_SCALE, cta_config.HALF_CIRCLE_SIZE_SCALE)
+        self.assertEqual(cta_map_app.ARROW_SIZE_SCALE, cta_config.ARROW_SIZE_SCALE)
+        self.assertEqual(cta_labels.MAX_LEADER_REACH_PX, cta_config.MAX_LEADER_REACH_PX)
+        self.assertEqual(cta_labels.LEADER_MIN_DISP_PX, cta_config.LEADER_MIN_DISP_PX)
+        self.assertEqual(cta_motion.MAX_ACCEL_MPH_PER_SEC, cta_config.MAX_ACCEL_MPH_PER_SEC)
+        self.assertEqual(cta_motion.NORMAL_CRUISE_MPH, cta_config.NORMAL_CRUISE_MPH)
+        self.assertEqual(cta_motion.MAX_TOP_SPEED_MPH, cta_config.MAX_TOP_SPEED_MPH)
+        self.assertEqual(cta_motion.MIN_CRUISE_MPH, cta_config.MIN_CRUISE_MPH)
+        self.assertEqual(cta_motion.LEAD_PASS_BUFFER_MILES, cta_config.LEAD_PASS_BUFFER_MILES)
+        self.assertEqual(cta_motion.MOVE_WINDOW_SECONDS, cta_config.MOVE_WINDOW_SECONDS)
+        self.assertIs(cta_simulator._DEFAULT_TRAINS_PER_LINE, cta_config.SIM_DEFAULT_TRAINS_PER_LINE)
+        self.assertIs(cta_simulator._RUN_START_BY_LINE, cta_config.SIM_RUN_START_BY_LINE)
+
+    def test_rules_and_definitions_doc_covers_all_core_functions(self) -> None:
+        rules_path = Path(__file__).resolve().parent / "rules_and_definitions.md"
+        self.assertTrue(rules_path.exists(), "rules_and_definitions.md must exist")
+        text = rules_path.read_text(encoding="utf-8")
+        for section in (
+            "## 1. API Access, Credentials & Hard Rate Limiting",
+            "## 2. Data Ingestion, Live Filtering & Movement Tracking",
+            "## 3. Network Topology, Corridor Geometry & Projection",
+            "## 4. Smooth Mode Kinematics Engine",
+            "## 5. Real-GPS Bunching Detection & Event Logging",
+            "## 6. Station Labeling & Obstacle-Free Train Callouts",
+            "## 7. Train Visuals, Sidebar Classification & UI Rendering",
+            "## 8. Configuration Governance, Privacy & Test Parity",
+        ):
+            self.assertIn(section, text)
 
 
 if __name__ == "__main__":

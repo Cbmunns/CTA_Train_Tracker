@@ -14,6 +14,27 @@ import json
 import random
 from typing import Dict, List, Optional, Tuple
 
+from cta_config import (
+    SIM_APPROACHING_ETA_SECONDS,
+    SIM_DEFAULT_SEED,
+    SIM_DEFAULT_TRAINS_PER_LINE,
+    SIM_DELAYED_ETA_SPEED_FACTOR,
+    SIM_DELAYED_SPEED_FACTOR,
+    SIM_INIT_PROGRESS_MAX,
+    SIM_INIT_PROGRESS_MIN,
+    SIM_INIT_REFRESH_MAX_SEC,
+    SIM_INIT_REFRESH_MIN_SEC,
+    SIM_INIT_STALE_MAX_SEC,
+    SIM_INIT_STALE_MIN_SEC,
+    SIM_MIN_EDGE_MILES,
+    SIM_MIN_ETA_SECONDS,
+    SIM_MIN_ETA_SPEED_MPH,
+    SIM_NEXT_REFRESH_MAX_SEC,
+    SIM_NEXT_REFRESH_MIN_SEC,
+    SIM_RUN_START_BY_LINE,
+    SIM_SPEED_MPH_MAX,
+    SIM_SPEED_MPH_MIN,
+)
 from cta_data import (
     ALL_ROUTE_CODES,
     CTAStation,
@@ -23,27 +44,8 @@ from cta_data import (
     haversine_miles,
 )
 
-_DEFAULT_TRAINS_PER_LINE: Dict[str, int] = {
-    "red": 10,
-    "blue": 10,
-    "brn": 6,
-    "g": 7,
-    "org": 5,
-    "p": 5,
-    "pink": 5,
-    "y": 2,
-}
-
-_RUN_START_BY_LINE: Dict[str, int] = {
-    "red": 801,
-    "blue": 101,
-    "brn": 401,
-    "g": 601,
-    "org": 701,
-    "p": 501,
-    "pink": 301,
-    "y": 901,
-}
+_DEFAULT_TRAINS_PER_LINE = SIM_DEFAULT_TRAINS_PER_LINE
+_RUN_START_BY_LINE = SIM_RUN_START_BY_LINE
 
 # Official CTA Appendix C trDr when moving forward (+1) vs reverse (-1) along LINE_TRACKS.
 _FORWARD_TRDR_BY_LINE: Dict[str, Tuple[str, str]] = {
@@ -64,7 +66,7 @@ _SIM_EDGES: Dict[Tuple[str, int], Tuple[Tuple[CTAStation, CTAStation, float, flo
             STATION_BY_ID[seq[i]],
             STATION_BY_ID[seq[i + 1]],
             max(
-                0.05,
+                SIM_MIN_EDGE_MILES,
                 haversine_miles(
                     STATION_BY_ID[seq[i]].lat,
                     STATION_BY_ID[seq[i]].lon,
@@ -111,7 +113,7 @@ class CTATrainSimulator:
 
     def __init__(
         self,
-        seed: int = 42,
+        seed: int = SIM_DEFAULT_SEED,
         trains_per_line: Optional[Dict[str, int]] = None,
         base_time: Optional[datetime] = None,
     ) -> None:
@@ -133,7 +135,7 @@ class CTATrainSimulator:
                 if direction == -1 and station_idx == 0:
                     station_idx = max_edge - 1
 
-                stale_offset = self._rng.randint(3, 35)
+                stale_offset = self._rng.randint(SIM_INIT_STALE_MIN_SEC, SIM_INIT_STALE_MAX_SEC)
                 rn = str(_RUN_START_BY_LINE[code] + i * 2)
                 self._trains.append(
                     _SimTrain(
@@ -142,11 +144,13 @@ class CTATrainSimulator:
                         segment_index=seg_idx,
                         station_idx=station_idx,
                         direction=direction,
-                        progress=self._rng.uniform(0.05, 0.9),
-                        speed_mph=self._rng.uniform(22.0, 34.0),
+                        progress=self._rng.uniform(SIM_INIT_PROGRESS_MIN, SIM_INIT_PROGRESS_MAX),
+                        speed_mph=self._rng.uniform(SIM_SPEED_MPH_MIN, SIM_SPEED_MPH_MAX),
                         is_delayed=(i == 0 and code == "blue"),
                         last_prdt=self._now - timedelta(seconds=stale_offset),
-                        refresh_period_sec=self._rng.uniform(11.0, 26.0),
+                        refresh_period_sec=self._rng.uniform(
+                            SIM_INIT_REFRESH_MIN_SEC, SIM_INIT_REFRESH_MAX_SEC
+                        ),
                     )
                 )
 
@@ -161,7 +165,7 @@ class CTATrainSimulator:
             if n_edges == 0:
                 continue
 
-            effective_speed = tr.speed_mph * (0.25 if tr.is_delayed else 1.0)
+            effective_speed = tr.speed_mph * (SIM_DELAYED_SPEED_FACTOR if tr.is_delayed else 1.0)
             miles_to_travel = effective_speed * dt_hours
 
             guard = 0
@@ -201,7 +205,9 @@ class CTATrainSimulator:
             # Staggered prediction timestamp refresh mimics real CTA feed cadence.
             if (self._now - tr.last_prdt).total_seconds() >= tr.refresh_period_sec:
                 tr.last_prdt = self._now
-                tr.refresh_period_sec = self._rng.uniform(12.0, 28.0)
+                tr.refresh_period_sec = self._rng.uniform(
+                    SIM_NEXT_REFRESH_MIN_SEC, SIM_NEXT_REFRESH_MAX_SEC
+                )
 
     def build_ctatt_payload(self, now: Optional[datetime] = None) -> Dict[str, object]:
         """Build a CTA Train Tracker ``ttpositions.aspx`` JSON dictionary."""
@@ -229,10 +235,13 @@ class CTATrainSimulator:
                 heading = rev_bearing
                 rem_miles = seg_miles * tr.progress
 
-            eff_speed = max(5.0, tr.speed_mph * (0.45 if tr.is_delayed else 1.0))
-            eta_seconds = max(10, int((rem_miles / eff_speed) * 3600.0))
+            eff_speed = max(
+                SIM_MIN_ETA_SPEED_MPH,
+                tr.speed_mph * (SIM_DELAYED_ETA_SPEED_FACTOR if tr.is_delayed else 1.0),
+            )
+            eta_seconds = max(SIM_MIN_ETA_SECONDS, int((rem_miles / eff_speed) * 3600.0))
             arr_t = current + timedelta(seconds=eta_seconds)
-            is_app = "1" if eta_seconds <= 35 else "0"
+            is_app = "1" if eta_seconds <= SIM_APPROACHING_ETA_SECONDS else "0"
 
             grouped[tr.route_code].append(
                 {

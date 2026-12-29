@@ -45,6 +45,130 @@ from cta_api import (
     format_arrival_countdown,
     train_key,
 )
+from cta_config import (
+    AGE_AGING_SECONDS,
+    AGE_STALE_SECONDS,
+    APP_TITLE,
+    ARROW_SIZE_SCALE,
+    BUNCHING_ARROW_FILL_WIDTH_PX,
+    BUNCHING_ARROW_LENGTH_PX,
+    BUNCHING_ARROW_OUTLINE_WIDTH_PX,
+    BUNCHING_ARROW_TIP_OFFSET_PX,
+    BUNCHING_FILL_EXTRA_WIDTH_PX,
+    BUNCHING_FOCUS_MIN_ZOOM,
+    BUNCHING_FOCUS_TARGET_ZOOM,
+    BUNCHING_HALO_EXTRA_WIDTH_PX,
+    BUNCHING_LOG_GEOMETRY,
+    BUNCHING_RIM_EXTRA_WIDTH_PX,
+    CALLOUT_LEADER_MIN_DIST_PX,
+    CALLOUT_TRAIN_OBSTACLE_PAD_PX,
+    CANVAS_DEFAULT_HEIGHT,
+    CANVAS_DEFAULT_WIDTH,
+    CANVAS_MIN_WIDTH,
+    CENTER_COUNTER_MAX_SECONDS,
+    CHICAGO_COS_LAT,
+    COLOR_BORDER,
+    COLOR_BTN_BG,
+    COLOR_BTN_PRIMARY_ACTIVE_BG,
+    COLOR_BTN_PRIMARY_BG,
+    COLOR_BUNCHING_ACTIVE_BG,
+    COLOR_GEO_LABEL_LAKE,
+    COLOR_GEO_LABEL_LAND,
+    COLOR_GRID_LINE,
+    COLOR_HEADER_BG,
+    COLOR_HEADER_FG,
+    COLOR_LAKE_FILL,
+    COLOR_LAKE_OUTLINE,
+    COLOR_LEADER_LINE,
+    COLOR_MAP_BG,
+    COLOR_MODE_LIVE_BADGE_BG,
+    COLOR_MODE_LIVE_BTN_BG,
+    COLOR_MODE_SIM_BADGE_BG,
+    COLOR_MODE_SIM_BTN_BG,
+    COLOR_NEAREST_STATION_RING,
+    COLOR_NEXT_STATION_RING,
+    COLOR_RIVER_LINE,
+    COLOR_SASH,
+    COLOR_SMOOTH_ON_ACTIVE_BG,
+    COLOR_SMOOTH_ON_BG,
+    COLOR_STATUS_ERROR_BG,
+    COLOR_STATUS_ERROR_FG,
+    COLOR_TELEMETRY_FG,
+    COLOR_TEXT_LABEL,
+    COLOR_TEXT_MUTED,
+    COLOR_TEXT_PRIMARY,
+    COLOR_TEXT_SECONDARY,
+    COLOR_TEXT_SUBTLE,
+    COLOR_TRANSFER_PEDWAY,
+    COLOR_UI_BG,
+    COLOR_YELLOW_SWATCH_OUTLINE,
+    COLOR_YELLOW_TRACK_OUTLINE,
+    CORNER_RADIUS_BASE_PX,
+    CORNER_RADIUS_MAX_PX,
+    CORNER_RADIUS_MIN_PX,
+    CORNER_RADIUS_ZOOM_SLOPE,
+    DRAG_CLICK_TOLERANCE_PX,
+    DUE_THRESHOLD_SECONDS,
+    GRID_STEP_DEG,
+    HALF_CIRCLE_SIZE_SCALE,
+    INITIAL_FIT_DELAY_MS,
+    INITIAL_POLL_DELAY_SEC,
+    INITIAL_TICK_DELAY_MS,
+    LANE_GAP_HIGH_ZOOM_PAD_PX,
+    LANE_GAP_LOW_ZOOM_PAD_PX,
+    LANE_GAP_ZOOM_THRESHOLD,
+    LINE_WIDTH_BASE,
+    LINE_WIDTH_MAX,
+    LINE_WIDTH_MIN,
+    LINE_WIDTH_ZOOM_CAP,
+    LINE_WIDTH_ZOOM_SLOPE,
+    LOOP_ARROWS_MIN_ZOOM,
+    LOOP_ARROW_DOUBLE_SEG_LEN_PX,
+    LOOP_ARROW_MIN_SEG_LEN_PX,
+    LOOP_FOCUS_LAT,
+    LOOP_FOCUS_LON,
+    LOOP_FOCUS_ZOOM,
+    MAP_FIT_PAD_X_PX,
+    MAP_FIT_PAD_Y_PX,
+    SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MIN_WIDTH,
+    SIDEBAR_TREE_COLUMNS,
+    SMOOTH_FRAME_TARGET_MS,
+    STATIC_TICK_INTERVAL_MS,
+    STATION_HIT_PAD_PX,
+    STATION_NODE_RADIUS_LW_MULT,
+    STATION_NODE_RADIUS_MAX_PX,
+    STATION_NODE_RADIUS_MIN_PX,
+    TELEMETRY_FONT_FAMILY,
+    TERMINAL_NODE_RADIUS_BONUS_PX,
+    TRACK_CLEARANCE_LW_MULT,
+    TRACK_CLEARANCE_MIN_PX,
+    TRACK_CLEARANCE_OFFSET_PX,
+    TRACK_DRAW_ORDER,
+    TRAIN_BASE_RADIUS_LW_MULT,
+    TRAIN_BASE_RADIUS_MAX_PX,
+    TRAIN_BASE_RADIUS_MIN_PX,
+    TRAIN_BASE_RADIUS_OFFSET_PX,
+    TRAIN_COUNTER_MIN_ZOOM,
+    TRAIN_HIGHLIGHT_RADIUS_BONUS_PX,
+    TRAIN_HIT_EXTRA_PAD_PX,
+    TRAIN_HIT_MIN_RADIUS_PX,
+    TRAIN_OVERLAP_TOUCH_MARGIN_PX,
+    TRAIN_SIZE_SCALE,
+    TREE_SELECT_MIN_ZOOM,
+    TREE_SELECT_TARGET_ZOOM,
+    UI_FONT_FAMILY,
+    UI_REFRESH_INTERVAL_SEC,
+    WINDOW_DEFAULT_GEOMETRY,
+    WINDOW_MIN_HEIGHT,
+    WINDOW_MIN_WIDTH,
+    ZOOM_BUTTON_IN_FACTOR,
+    ZOOM_BUTTON_OUT_FACTOR,
+    ZOOM_MAX,
+    ZOOM_MIN,
+    ZOOM_WHEEL_FACTOR,
+    ZOOM_WHEEL_LINUX_FACTOR,
+)
 from cta_data import (
     ALL_ROUTE_CODES,
     AT_STATION_MILES,
@@ -94,18 +218,17 @@ from cta_widgets import (
     build_sidebar_key_table,
 )
 
-# Train marker sizing & zoom threshold for centered seconds counter.
-TRAIN_COUNTER_MIN_ZOOM = 2.2
-TRAIN_SIZE_SCALE = 1.25
-HALF_CIRCLE_SIZE_SCALE = 1.50
-ARROW_SIZE_SCALE = 1.50
-_TRACK_DRAW_ORDER: Tuple[str, ...] = ("blue", "red", "y", "brn", "p", "g", "org", "pink")
-_CHICAGO_COS_LAT = math.cos(math.radians(41.88))
+# Local aliases for constants sourced from cta_config.py
+_TRACK_DRAW_ORDER: Tuple[str, ...] = TRACK_DRAW_ORDER
+_CHICAGO_COS_LAT = CHICAGO_COS_LAT
 
 
 def compute_train_radius(line_width: int) -> float:
-    """Return train circle radius scaled up 25% across all zoom levels."""
-    base_r = max(6.2, min(9.5, line_width * 1.42 + 1.8))
+    """Return train circle radius scaled by ``TRAIN_SIZE_SCALE`` across all zoom levels."""
+    base_r = max(
+        TRAIN_BASE_RADIUS_MIN_PX,
+        min(TRAIN_BASE_RADIUS_MAX_PX, line_width * TRAIN_BASE_RADIUS_LW_MULT + TRAIN_BASE_RADIUS_OFFSET_PX),
+    )
     return base_r * TRAIN_SIZE_SCALE
 
 
@@ -124,7 +247,7 @@ def right_half_circle_arc_start(heading_deg: float) -> float:
 
 def find_overlapping_same_line_indices(
     items: List[Tuple[str, float, float, float]],
-    touch_margin: float = 1.0,
+    touch_margin: float = TRAIN_OVERLAP_TOUCH_MARGIN_PX,
 ) -> Set[int]:
     """Return indices of trains visually touching/overlapping another train on the same line."""
     by_route: Dict[str, List[Tuple[int, float, float, float]]] = {}
@@ -260,7 +383,7 @@ def format_center_age_counter(age_seconds: int) -> str:
     """Format compact in-dot counter showing seconds since last observed movement."""
     if age_seconds < 0:
         return ""
-    if age_seconds < 1000:
+    if age_seconds < CENTER_COUNTER_MAX_SECONDS:
         return str(age_seconds)
     return f"{age_seconds // 60}m"
 
@@ -274,10 +397,10 @@ class CTAMapApp(tk.Tk):
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     ) -> None:
         super().__init__()
-        self.title("Chicago CTA 'L' Active Train Map")
-        self.geometry("1440x880")
-        self.minsize(1080, 680)
-        self.configure(bg="#F8FAFC")
+        self.title(APP_TITLE)
+        self.geometry(WINDOW_DEFAULT_GEOMETRY)
+        self.minsize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
+        self.configure(bg=COLOR_UI_BG)
 
         self.poll_interval = max(MIN_SAFE_POLL_INTERVAL_SECONDS, float(poll_interval_seconds))
         self.rate_limiter = RateLimiter(
@@ -299,7 +422,7 @@ class CTAMapApp(tk.Tk):
 
         self.simulation_mode = bool(start_simulated)
         self.polling_active = True
-        self.next_poll_at = time.monotonic() + 0.2
+        self.next_poll_at = time.monotonic() + INITIAL_POLL_DELAY_SEC
         self._fetch_in_flight = False
         self._result_queue: "queue.Queue[Tuple[str, object]]" = queue.Queue()
 
@@ -375,8 +498,8 @@ class CTAMapApp(tk.Tk):
 
         self._build_ui()
         self._bind_events()
-        self._fit_after_id = self.after(150, self._fit_map_to_network)
-        self._tick_after_id = self.after(200, self._tick_loop)
+        self._fit_after_id = self.after(INITIAL_FIT_DELAY_MS, self._fit_map_to_network)
+        self._tick_after_id = self.after(INITIAL_TICK_DELAY_MS, self._tick_loop)
 
     def destroy(self) -> None:
         if self._bunching_win is not None:
@@ -400,7 +523,7 @@ class CTAMapApp(tk.Tk):
         fnt = self._label_fonts.get(key)
         if fnt is None:
             fnt = tkfont.Font(
-                family="Segoe UI",
+                family=UI_FONT_FAMILY,
                 size=size,
                 weight="bold" if bold else "normal",
             )
@@ -453,179 +576,171 @@ class CTAMapApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("TFrame", background="#F8FAFC")
-        style.configure("TLabel", background="#F8FAFC", foreground="#0F172A")
+        style.configure("TFrame", background=COLOR_UI_BG)
+        style.configure("TLabel", background=COLOR_UI_BG, foreground=COLOR_TEXT_PRIMARY)
 
         # Top header bar
-        header = tk.Frame(self, bg="#0F172A", height=52)
+        header = tk.Frame(self, bg=COLOR_HEADER_BG, height=52)
         header.pack(side=tk.TOP, fill=tk.X)
         header.pack_propagate(False)
 
         tk.Label(
             header,
             text="CHICAGO CTA 'L' ACTIVE TRAINS",
-            bg="#0F172A",
-            fg="#FFFFFF",
-            font=("Segoe UI", 13, "bold"),
+            bg=COLOR_HEADER_BG,
+            fg=COLOR_HEADER_FG,
+            font=(UI_FONT_FAMILY, 13, "bold"),
             padx=14,
         ).pack(side=tk.LEFT)
 
-        self.mode_badge = tk.Label(header, text="", font=("Segoe UI", 9, "bold"), padx=10, pady=3)
+        self.mode_badge = tk.Label(header, text="", font=(UI_FONT_FAMILY, 9, "bold"), padx=10, pady=3)
         self.mode_badge.pack(side=tk.LEFT, padx=(4, 12))
 
         self.telemetry_lbl = tk.Label(
-            header, text="", bg="#0F172A", fg="#CBD5E1", font=("Consolas", 10), padx=12
+            header, text="", bg=COLOR_HEADER_BG, fg=COLOR_TELEMETRY_FG, font=(TELEMETRY_FONT_FAMILY, 10), padx=12
         )
         self.telemetry_lbl.pack(side=tk.RIGHT)
 
         # Controls toolbar
-        toolbar = tk.Frame(self, bg="#FFFFFF", highlightbackground="#E2E8F0", highlightthickness=1)
+        toolbar = tk.Frame(self, bg=COLOR_MAP_BG, highlightbackground=COLOR_BORDER, highlightthickness=1)
         toolbar.pack(side=tk.TOP, fill=tk.X)
 
         self.mode_btn = tk.Button(
             toolbar,
             text="Switch Mode",
             command=self._toggle_mode,
-            bg="#1D4ED8",
-            fg="#FFFFFF",
-            activebackground="#1E40AF",
-            activeforeground="#FFFFFF",
+            bg=COLOR_BTN_PRIMARY_BG,
+            fg=COLOR_HEADER_FG,
+            activebackground=COLOR_BTN_PRIMARY_ACTIVE_BG,
+            activeforeground=COLOR_HEADER_FG,
             relief=tk.FLAT,
             padx=10,
             pady=4,
-            font=("Segoe UI", 9, "bold"),
+            font=(UI_FONT_FAMILY, 9, "bold"),
             cursor="hand2",
         )
         self.mode_btn.pack(side=tk.LEFT, padx=(10, 6), pady=6)
 
         self.refresh_btn = tk.Button(
             toolbar, text="Refresh Now", command=self._manual_refresh,
-            bg="#F1F5F9", fg="#0F172A", relief=tk.GROOVE, padx=9, pady=3, font=("Segoe UI", 9), cursor="hand2",
+            bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY, relief=tk.GROOVE, padx=9, pady=3, font=(UI_FONT_FAMILY, 9), cursor="hand2",
         )
         self.refresh_btn.pack(side=tk.LEFT, padx=3, pady=6)
 
         self.pause_btn = tk.Button(
             toolbar, text="Pause", command=self._toggle_polling,
-            bg="#F1F5F9", fg="#0F172A", relief=tk.GROOVE, padx=9, pady=3, font=("Segoe UI", 9), cursor="hand2",
+            bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY, relief=tk.GROOVE, padx=9, pady=3, font=(UI_FONT_FAMILY, 9), cursor="hand2",
         )
         self.pause_btn.pack(side=tk.LEFT, padx=3, pady=6)
 
         self.smooth_btn = tk.Button(
             toolbar, text="Smooth: Off", command=self._toggle_smooth_mode,
-            bg="#F1F5F9", fg="#0F172A", relief=tk.GROOVE, padx=9, pady=3, font=("Segoe UI", 9, "bold"), cursor="hand2",
+            bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY, relief=tk.GROOVE, padx=9, pady=3, font=(UI_FONT_FAMILY, 9, "bold"), cursor="hand2",
         )
         self.smooth_btn.pack(side=tk.LEFT, padx=3, pady=6)
 
         self.bunching_btn = tk.Button(
             toolbar, text="Bunching: On", command=self._toggle_bunching,
-            bg=COLOR_BUNCHING, fg="#0F172A",
-            activebackground="#D9EB00", activeforeground="#0F172A",
-            relief=tk.GROOVE, padx=9, pady=3, font=("Segoe UI", 9, "bold"), cursor="hand2",
+            bg=COLOR_BUNCHING, fg=COLOR_TEXT_PRIMARY,
+            activebackground=COLOR_BUNCHING_ACTIVE_BG, activeforeground=COLOR_TEXT_PRIMARY,
+            relief=tk.GROOVE, padx=9, pady=3, font=(UI_FONT_FAMILY, 9, "bold"), cursor="hand2",
         )
         self.bunching_btn.pack(side=tk.LEFT, padx=3, pady=6)
 
         self.bunching_log_btn = tk.Button(
             toolbar, text="Bunching Log (0)", command=self._open_bunching_log,
-            bg="#F1F5F9", fg="#0F172A", relief=tk.GROOVE, padx=8, pady=3,
-            font=("Segoe UI", 9), cursor="hand2",
+            bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY, relief=tk.GROOVE, padx=8, pady=3,
+            font=(UI_FONT_FAMILY, 9), cursor="hand2",
         )
         self.bunching_log_btn.pack(side=tk.LEFT, padx=3, pady=6)
 
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8, pady=6)
 
         for label, cmd in (
-            ("Zoom +", lambda: self._zoom_by(1.25)),
-            ("Zoom -", lambda: self._zoom_by(0.8)),
+            ("Zoom +", lambda: self._zoom_by(ZOOM_BUTTON_IN_FACTOR)),
+            ("Zoom -", lambda: self._zoom_by(ZOOM_BUTTON_OUT_FACTOR)),
             ("Loop", self._focus_loop),
             ("Reset View", self._fit_map_to_network),
         ):
-            tk.Button(toolbar, text=label, command=cmd, relief=tk.GROOVE, bg="#FFFFFF", padx=7, pady=2).pack(side=tk.LEFT, padx=2)
+            tk.Button(toolbar, text=label, command=cmd, relief=tk.GROOVE, bg=COLOR_MAP_BG, padx=7, pady=2).pack(side=tk.LEFT, padx=2)
 
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8, pady=6)
 
-        tk.Label(toolbar, text="Stations:", bg="#FFFFFF", fg="#475569", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(2, 2))
+        tk.Label(toolbar, text="Stations:", bg=COLOR_MAP_BG, fg=COLOR_TEXT_SUBTLE, font=(UI_FONT_FAMILY, 9)).pack(side=tk.LEFT, padx=(2, 2))
         sta_menu = ttk.Combobox(toolbar, textvariable=self.station_label_mode, values=("Auto", "All", "Off"), width=5, state="readonly")
         sta_menu.pack(side=tk.LEFT, padx=(0, 4))
         sta_menu.bind("<<ComboboxSelected>>", self._on_station_mode_changed)
 
         self.clear_pins_btn = tk.Button(
             toolbar, text="Clear Pins", command=self._clear_pinned_stations,
-            bg="#F1F5F9", fg="#0F172A", relief=tk.GROOVE, padx=7, pady=2,
-            font=("Segoe UI", 8), state=tk.DISABLED, cursor="hand2",
+            bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY, relief=tk.GROOVE, padx=7, pady=2,
+            font=(UI_FONT_FAMILY, 8), state=tk.DISABLED, cursor="hand2",
         )
         self.clear_pins_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.hint_lbl = tk.Label(
             toolbar, text="Hover/click train for details",
-            bg="#FFFFFF", fg="#64748B", font=("Segoe UI", 8, "italic"),
+            bg=COLOR_MAP_BG, fg=COLOR_TEXT_MUTED, font=(UI_FONT_FAMILY, 8, "italic"),
         )
         self.hint_lbl.pack(side=tk.LEFT, padx=(2, 8))
 
         # Line filter bar
-        filter_bar = tk.Frame(self, bg="#F8FAFC", highlightbackground="#E2E8F0", highlightthickness=1)
+        filter_bar = tk.Frame(self, bg=COLOR_UI_BG, highlightbackground=COLOR_BORDER, highlightthickness=1)
         filter_bar.pack(side=tk.TOP, fill=tk.X)
-        tk.Label(filter_bar, text="Lines:", bg="#F8FAFC", fg="#334155", font=("Segoe UI", 9, "bold"), padx=10).pack(side=tk.LEFT)
+        tk.Label(filter_bar, text="Lines:", bg=COLOR_UI_BG, fg=COLOR_TEXT_SECONDARY, font=(UI_FONT_FAMILY, 9, "bold"), padx=10).pack(side=tk.LEFT)
         for code in ALL_ROUTE_CODES:
             line = CTA_LINES[code]
             tk.Frame(filter_bar, bg=line.color, width=10, height=10).pack(side=tk.LEFT, padx=(8, 2), pady=5)
             tk.Checkbutton(
                 filter_bar, text=line.name.replace(" Line", ""), variable=self.visible_lines[code],
-                command=self._on_filter_changed, bg="#F8FAFC", activebackground="#F8FAFC",
-                fg="#0F172A", font=("Segoe UI", 9), cursor="hand2",
+                command=self._on_filter_changed, bg=COLOR_UI_BG, activebackground=COLOR_UI_BG,
+                fg=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 9), cursor="hand2",
             ).pack(side=tk.LEFT, padx=(0, 2))
 
-        tk.Button(filter_bar, text="All", command=lambda: self._set_all_lines(True), bg="#FFFFFF", relief=tk.GROOVE, font=("Segoe UI", 8), padx=6).pack(side=tk.LEFT, padx=(10, 2))
-        tk.Button(filter_bar, text="None", command=lambda: self._set_all_lines(False), bg="#FFFFFF", relief=tk.GROOVE, font=("Segoe UI", 8), padx=6).pack(side=tk.LEFT, padx=2)
+        tk.Button(filter_bar, text="All", command=lambda: self._set_all_lines(True), bg=COLOR_MAP_BG, relief=tk.GROOVE, font=(UI_FONT_FAMILY, 8), padx=6).pack(side=tk.LEFT, padx=(10, 2))
+        tk.Button(filter_bar, text="None", command=lambda: self._set_all_lines(False), bg=COLOR_MAP_BG, relief=tk.GROOVE, font=(UI_FONT_FAMILY, 8), padx=6).pack(side=tk.LEFT, padx=2)
 
         # Main split area: Map section + Collapse Tab + Active Trains sidebar
-        body = tk.Frame(self, bg="#F8FAFC")
+        body = tk.Frame(self, bg=COLOR_UI_BG)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        self.paned = tk.PanedWindow(body, orient=tk.HORIZONTAL, bg="#CBD5E1", sashwidth=4, sashrelief=tk.FLAT)
+        self.paned = tk.PanedWindow(body, orient=tk.HORIZONTAL, bg=COLOR_SASH, sashwidth=4, sashrelief=tk.FLAT)
         self.paned.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        self.map_container = tk.Frame(self.paned, bg="#FFFFFF")
+        self.map_container = tk.Frame(self.paned, bg=COLOR_MAP_BG)
         self.canvas = tk.Canvas(
-            self.map_container, bg="#FFFFFF", width=860, height=680, highlightthickness=0, cursor="fleur",
+            self.map_container, bg=COLOR_MAP_BG, width=CANVAS_DEFAULT_WIDTH, height=CANVAS_DEFAULT_HEIGHT, highlightthickness=0, cursor="fleur",
         )
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         build_map_key_bar(self.map_container)
-        self.paned.add(self.map_container, minsize=620, stretch="always")
+        self.paned.add(self.map_container, minsize=CANVAS_MIN_WIDTH, stretch="always")
 
         self.sidebar_tab_btn = tk.Button(
             body, text="\u25B6\nT\nr\na\ni\nn\ns", command=self._toggle_sidebar,
-            bg="#E2E8F0", fg="#0F172A", activebackground="#CBD5E1", activeforeground="#0F172A",
-            relief=tk.FLAT, bd=0, width=3, padx=1, pady=8, font=("Segoe UI", 8, "bold"), cursor="hand2",
+            bg=COLOR_BORDER, fg=COLOR_TEXT_PRIMARY, activebackground=COLOR_SASH, activeforeground=COLOR_TEXT_PRIMARY,
+            relief=tk.FLAT, bd=0, width=3, padx=1, pady=8, font=(UI_FONT_FAMILY, 8, "bold"), cursor="hand2",
         )
         self.sidebar_tab_btn.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.sidebar = tk.Frame(self.paned, bg="#F8FAFC", width=520)
-        self.paned.add(self.sidebar, minsize=400, width=520)
+        self.sidebar = tk.Frame(self.paned, bg=COLOR_UI_BG, width=SIDEBAR_DEFAULT_WIDTH)
+        self.paned.add(self.sidebar, minsize=SIDEBAR_MIN_WIDTH, width=SIDEBAR_DEFAULT_WIDTH)
 
-        sb_header = tk.Frame(self.sidebar, bg="#F8FAFC", padx=10, pady=8)
+        sb_header = tk.Frame(self.sidebar, bg=COLOR_UI_BG, padx=10, pady=8)
         sb_header.pack(fill=tk.X)
-        self.train_count_lbl = tk.Label(sb_header, text="Active Trains (0)", bg="#F8FAFC", fg="#0F172A", font=("Segoe UI", 10, "bold"))
+        self.train_count_lbl = tk.Label(sb_header, text="Active Trains (0)", bg=COLOR_UI_BG, fg=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 10, "bold"))
         self.train_count_lbl.pack(side=tk.LEFT)
 
         ttk.Entry(sb_header, textvariable=self.search_var, width=18).pack(side=tk.RIGHT)
         self.search_var.trace_add("write", lambda *_: self._refresh_sidebar())
-        tk.Label(sb_header, text="Filter:", bg="#F8FAFC", fg="#64748B", font=("Segoe UI", 9)).pack(side=tk.RIGHT, padx=(0, 4))
+        tk.Label(sb_header, text="Filter:", bg=COLOR_UI_BG, fg=COLOR_TEXT_MUTED, font=(UI_FONT_FAMILY, 9)).pack(side=tk.RIGHT, padx=(0, 4))
 
         # Sortable Active Trains Treeview
-        table_frame = tk.Frame(self.sidebar, bg="#FFFFFF", highlightbackground="#E2E8F0", highlightthickness=1)
+        table_frame = tk.Frame(self.sidebar, bg=COLOR_MAP_BG, highlightbackground=COLOR_BORDER, highlightthickness=1)
         table_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
 
-        columns = ("run", "line", "dir", "nearest", "next_arr", "due", "age")
+        columns = tuple(SIDEBAR_TREE_COLUMNS.keys())
         self.train_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        self._tree_headings: Dict[str, Tuple[str, int]] = {
-            "run": ("Run", 46),
-            "line": ("Line", 50),
-            "dir": ("Direction / Dest", 100),
-            "nearest": ("Nearest Sta", 90),
-            "next_arr": ("Next Sta & ETA", 132),
-            "due": ("Due", 42),
-            "age": ("Age", 60),
-        }
+        self._tree_headings: Dict[str, Tuple[str, int]] = dict(SIDEBAR_TREE_COLUMNS)
         for col, (label, width) in self._tree_headings.items():
             self.train_tree.heading(col, text=label, command=lambda c=col: self._sort_by_column(c))
             self.train_tree.column(
@@ -650,23 +765,23 @@ class CTAMapApp(tk.Tk):
         # Selected train detail card + key table
         self.detail_card = tk.LabelFrame(
             self.sidebar, text=" Selected Train Details ",
-            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), padx=10, pady=8,
+            bg=COLOR_MAP_BG, fg=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 9, "bold"), padx=10, pady=8,
         )
         self.detail_card.pack(fill=tk.X, padx=10, pady=(0, 6))
         self.detail_text = tk.Label(
             self.detail_card, text="Click any train circle on the map or row above to inspect.",
-            bg="#FFFFFF", fg="#334155", font=("Segoe UI", 9), justify=tk.LEFT, anchor=tk.W, wraplength=390,
+            bg=COLOR_MAP_BG, fg=COLOR_TEXT_SECONDARY, font=(UI_FONT_FAMILY, 9), justify=tk.LEFT, anchor=tk.W, wraplength=390,
         )
         self.detail_text.pack(fill=tk.X)
         build_sidebar_key_table(self.sidebar)
 
         # Status bar
-        status_bar = tk.Frame(self, bg="#E2E8F0", height=26)
+        status_bar = tk.Frame(self, bg=COLOR_BORDER, height=26)
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
         status_bar.pack_propagate(False)
         self.status_lbl = tk.Label(
-            status_bar, text=self.status_message, bg="#E2E8F0", fg="#1E293B",
-            font=("Segoe UI", 9), anchor=tk.W, padx=10,
+            status_bar, text=self.status_message, bg=COLOR_BORDER, fg=COLOR_TEXT_LABEL,
+            font=(UI_FONT_FAMILY, 9), anchor=tk.W, padx=10,
         )
         self.status_lbl.pack(fill=tk.BOTH, expand=True)
 
@@ -679,8 +794,8 @@ class CTAMapApp(tk.Tk):
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.canvas.bind("<Motion>", self._on_mouse_move)
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
-        self.canvas.bind("<Button-4>", lambda e: self._on_mouse_wheel_linux(e, 1.15))
-        self.canvas.bind("<Button-5>", lambda e: self._on_mouse_wheel_linux(e, 1 / 1.15))
+        self.canvas.bind("<Button-4>", lambda e: self._on_mouse_wheel_linux(e, ZOOM_WHEEL_LINUX_FACTOR))
+        self.canvas.bind("<Button-5>", lambda e: self._on_mouse_wheel_linux(e, 1.0 / ZOOM_WHEEL_LINUX_FACTOR))
         self.train_tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
     # ------------------------------------------------------------------
@@ -692,7 +807,7 @@ class CTAMapApp(tk.Tk):
             self.sidebar_visible = False
             self.sidebar_tab_btn.configure(text="\u25C0\nT\nr\na\ni\nn\ns")
         else:
-            self.paned.add(self.sidebar, minsize=400, width=520)
+            self.paned.add(self.sidebar, minsize=SIDEBAR_MIN_WIDTH, width=SIDEBAR_DEFAULT_WIDTH)
             self.sidebar_visible = True
             self.sidebar_tab_btn.configure(text="\u25B6\nT\nr\na\ni\nn\ns")
             self._refresh_sidebar()
@@ -701,11 +816,11 @@ class CTAMapApp(tk.Tk):
 
     def _update_mode_badge(self) -> None:
         if self.simulation_mode:
-            self.mode_badge.configure(text="SIMULATION MODE", bg="#F59E0B", fg="#0F172A")
-            self.mode_btn.configure(text="Switch to Live API", bg="#059669")
+            self.mode_badge.configure(text="SIMULATION MODE", bg=COLOR_MODE_SIM_BADGE_BG, fg=COLOR_TEXT_PRIMARY)
+            self.mode_btn.configure(text="Switch to Live API", bg=COLOR_MODE_SIM_BTN_BG)
         else:
-            self.mode_badge.configure(text="LIVE CTA API", bg="#16A34A", fg="#FFFFFF")
-            self.mode_btn.configure(text="Switch to Simulation", bg="#D97706")
+            self.mode_badge.configure(text="LIVE CTA API", bg=COLOR_MODE_LIVE_BADGE_BG, fg=COLOR_HEADER_FG)
+            self.mode_btn.configure(text="Switch to Simulation", bg=COLOR_MODE_LIVE_BTN_BG)
 
     def _toggle_mode(self) -> None:
         self.simulation_mode = not self.simulation_mode
@@ -742,13 +857,13 @@ class CTAMapApp(tk.Tk):
         self.show_bunching = not self.show_bunching
         if self.show_bunching:
             self.bunching_btn.configure(
-                text="Bunching: On", bg=COLOR_BUNCHING, fg="#0F172A",
-                activebackground="#D9EB00", activeforeground="#0F172A",
+                text="Bunching: On", bg=COLOR_BUNCHING, fg=COLOR_TEXT_PRIMARY,
+                activebackground=COLOR_BUNCHING_ACTIVE_BG, activeforeground=COLOR_TEXT_PRIMARY,
             )
         else:
             self.bunching_btn.configure(
-                text="Bunching: Off", bg="#F1F5F9", fg="#0F172A",
-                activebackground="#E2E8F0", activeforeground="#0F172A",
+                text="Bunching: Off", bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY,
+                activebackground=COLOR_BORDER, activeforeground=COLOR_TEXT_PRIMARY,
             )
         self._redraw_map()
 
@@ -863,8 +978,8 @@ class CTAMapApp(tk.Tk):
             self.center_lon = (lon_a + lon_b) * 0.5
         elif from_id in STATION_BY_ID:
             self.center_lat, self.center_lon = get_display_latlon(from_id)
-        if self.zoom < 4.5:
-            self.zoom = 5.0
+        if self.zoom < BUNCHING_FOCUS_MIN_ZOOM:
+            self.zoom = BUNCHING_FOCUS_TARGET_ZOOM
         self._redraw_map(force_static=True)
         if filter_changed and self.sidebar_visible:
             self._refresh_sidebar()
@@ -888,8 +1003,8 @@ class CTAMapApp(tk.Tk):
             if filter_changed and self.sidebar_visible:
                 self._refresh_sidebar()
             self._sync_tree_selection(fwd_key)
-            if self.zoom < 4.5:
-                self.zoom = 5.0
+            if self.zoom < BUNCHING_FOCUS_MIN_ZOOM:
+                self.zoom = BUNCHING_FOCUS_TARGET_ZOOM
             self._redraw_map(force_static=True)
             self._update_detail_card()
             return
@@ -944,8 +1059,8 @@ class CTAMapApp(tk.Tk):
 
         win = tk.Toplevel(self)
         win.title("Bunching Event Counters (Real Location Data)")
-        win.geometry("620x460")
-        win.configure(bg="#F8FAFC")
+        win.geometry(BUNCHING_LOG_GEOMETRY)
+        win.configure(bg=COLOR_UI_BG)
         self._bunching_win = win
 
         def _on_close() -> None:
@@ -956,25 +1071,25 @@ class CTAMapApp(tk.Tk):
 
         win.protocol("WM_DELETE_WINDOW", _on_close)
 
-        top = tk.Frame(win, bg="#F8FAFC", padx=10, pady=8)
+        top = tk.Frame(win, bg=COLOR_UI_BG, padx=10, pady=8)
         top.pack(fill=tk.X)
         tk.Label(
             top,
             text="Novel Bunching Events — Click Any Row to Jump to Map Location",
-            bg="#F8FAFC", fg="#0F172A", font=("Segoe UI", 9, "bold"),
+            bg=COLOR_UI_BG, fg=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 9, "bold"),
         ).pack(side=tk.LEFT)
         tk.Button(
             top, text="Reset Counts", command=self._reset_bunching_counts,
-            bg="#FFFFFF", fg="#0F172A", relief=tk.GROOVE, padx=8, pady=2,
-            font=("Segoe UI", 8), cursor="hand2",
+            bg=COLOR_MAP_BG, fg=COLOR_TEXT_PRIMARY, relief=tk.GROOVE, padx=8, pady=2,
+            font=(UI_FONT_FAMILY, 8), cursor="hand2",
         ).pack(side=tk.RIGHT)
 
-        panes = tk.PanedWindow(win, orient=tk.VERTICAL, bg="#CBD5E1", sashwidth=4)
+        panes = tk.PanedWindow(win, orient=tk.VERTICAL, bg=COLOR_SASH, sashwidth=4)
         panes.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
 
         edge_frame = tk.LabelFrame(
             panes, text=" Edge Novel Bunching Events ",
-            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), padx=6, pady=6,
+            bg=COLOR_MAP_BG, fg=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 9, "bold"), padx=6, pady=6,
         )
         edge_tree = ttk.Treeview(edge_frame, columns=("edge", "status", "events"), show="headings")
         edge_tree.heading("edge", text="Directed Edge (Line: From → To)")
@@ -988,7 +1103,7 @@ class CTAMapApp(tk.Tk):
 
         train_frame = tk.LabelFrame(
             panes, text=" Bunched Train Pairs (Forward / Rear) ",
-            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), padx=6, pady=6,
+            bg=COLOR_MAP_BG, fg=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 9, "bold"), padx=6, pady=6,
         )
         train_tree = ttk.Treeview(train_frame, columns=("pair", "events"), show="headings")
         train_tree.heading("pair", text="Forward / Rear Train Pair")
@@ -1026,8 +1141,8 @@ class CTAMapApp(tk.Tk):
         self._last_anim_mono = time.monotonic()
         if self.smooth_mode:
             self.smooth_btn.configure(
-                text="Smooth: On", bg="#0284C7", fg="#FFFFFF",
-                activebackground="#0369A1", activeforeground="#FFFFFF",
+                text="Smooth: On", bg=COLOR_SMOOTH_ON_BG, fg=COLOR_HEADER_FG,
+                activebackground=COLOR_SMOOTH_ON_ACTIVE_BG, activeforeground=COLOR_HEADER_FG,
             )
             now = datetime.now()
             self._motion_ctrl.reset()
@@ -1042,11 +1157,11 @@ class CTAMapApp(tk.Tk):
                     self.after_cancel(self._tick_after_id)
                 except tk.TclError:
                     pass
-                self._tick_after_id = self.after(16, self._tick_loop)
+                self._tick_after_id = self.after(SMOOTH_FRAME_TARGET_MS, self._tick_loop)
         else:
             self.smooth_btn.configure(
-                text="Smooth: Off", bg="#F1F5F9", fg="#0F172A",
-                activebackground="#E2E8F0", activeforeground="#0F172A",
+                text="Smooth: Off", bg=COLOR_BTN_BG, fg=COLOR_TEXT_PRIMARY,
+                activebackground=COLOR_BORDER, activeforeground=COLOR_TEXT_PRIMARY,
             )
             self._motion_ctrl.reset()
             self._smooth_results = {}
@@ -1094,7 +1209,7 @@ class CTAMapApp(tk.Tk):
     def _base_scale_for(self, w: int, h: int) -> float:
         lon_span = (MAP_LON_MAX - MAP_LON_MIN) * self._cos_lat
         lat_span = MAP_LAT_MAX - MAP_LAT_MIN
-        return min((w - 80) / lon_span, (h - 70) / lat_span)
+        return min((w - MAP_FIT_PAD_X_PX) / lon_span, (h - MAP_FIT_PAD_Y_PX) / lat_span)
 
     def _base_scale(self) -> float:
         return self._base_scale_for(max(200, self.canvas.winfo_width()), max(200, self.canvas.winfo_height()))
@@ -1137,14 +1252,14 @@ class CTAMapApp(tk.Tk):
         self._redraw_map()
 
     def _focus_loop(self) -> None:
-        self.center_lat = 41.8798
-        self.center_lon = -87.6298
-        self.zoom = 7.6
+        self.center_lat = LOOP_FOCUS_LAT
+        self.center_lon = LOOP_FOCUS_LON
+        self.zoom = LOOP_FOCUS_ZOOM
         self._redraw_map()
 
     def _zoom_by(self, factor: float, pivot_xy: Optional[Tuple[float, float]] = None) -> None:
         old_zoom = self.zoom
-        new_zoom = max(0.75, min(28.0, old_zoom * factor))
+        new_zoom = max(ZOOM_MIN, min(ZOOM_MAX, old_zoom * factor))
         if abs(new_zoom - old_zoom) < 1e-6:
             return
         if pivot_xy is not None:
@@ -1182,7 +1297,7 @@ class CTAMapApp(tk.Tk):
             return
         x0, y0, _, _, _, _ = self._drag_state
         self._drag_state = None
-        if abs(event.x - x0) <= 5 and abs(event.y - y0) <= 5:
+        if abs(event.x - x0) <= DRAG_CLICK_TOLERANCE_PX and abs(event.y - y0) <= DRAG_CLICK_TOLERANCE_PX:
             hit_train = self._find_train_at(event.x, event.y)
             if hit_train is not None:
                 self.selected_train_key = hit_train
@@ -1219,7 +1334,7 @@ class CTAMapApp(tk.Tk):
             self._redraw_map()
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
-        factor = 1.2 if event.delta > 0 else 1.0 / 1.2
+        factor = ZOOM_WHEEL_FACTOR if event.delta > 0 else 1.0 / ZOOM_WHEEL_FACTOR
         self._zoom_by(factor, pivot_xy=(event.x, event.y))
 
     def _on_mouse_wheel_linux(self, event: tk.Event, factor: float) -> None:
@@ -1230,12 +1345,12 @@ class CTAMapApp(tk.Tk):
         best_d = float("inf")
         for key, tx, ty, radius, _tr in self._train_hit_targets:
             d = math.hypot(x - tx, y - ty)
-            if d <= max(12.0, radius + 5.0) and d < best_d:
+            if d <= max(TRAIN_HIT_MIN_RADIUS_PX, radius + TRAIN_HIT_EXTRA_PAD_PX) and d < best_d:
                 best_d = d
                 best_key = key
         return best_key
 
-    def _find_station_at(self, x: float, y: float, pad: float = 5.0) -> Optional[str]:
+    def _find_station_at(self, x: float, y: float, pad: float = STATION_HIT_PAD_PX) -> Optional[str]:
         best_sid: Optional[str] = None
         best_d = float("inf")
         for sid, x0, y0, x1, y1, _name in self._station_hit_targets:
@@ -1261,8 +1376,8 @@ class CTAMapApp(tk.Tk):
             )
             self.center_lat = (tr.snapped_lat + d_lat) * 0.5
             self.center_lon = (tr.snapped_lon + d_lon) * 0.5
-            if self.zoom < 2.2:
-                self.zoom = 2.6
+            if self.zoom < TREE_SELECT_MIN_ZOOM:
+                self.zoom = TREE_SELECT_TARGET_ZOOM
         self._redraw_map()
         self._update_detail_card()
 
@@ -1294,7 +1409,7 @@ class CTAMapApp(tk.Tk):
 
         # Keep telemetry bar & sidebar Treeview updates strictly at ~1 Hz even during
         # 60 fps Smooth Mode animation to avoid unnecessary CPU churn.
-        if (now_mono - self._last_ui_refresh_mono) >= 1.0 or not self.smooth_mode:
+        if (now_mono - self._last_ui_refresh_mono) >= UI_REFRESH_INTERVAL_SEC or not self.smooth_mode:
             self._last_ui_refresh_mono = now_mono
             self._update_telemetry_bar()
             if self.sidebar_visible:
@@ -1304,11 +1419,11 @@ class CTAMapApp(tk.Tk):
                 self._redraw_map()
 
         if self.smooth_mode:
-            # Drift-compensated 60 fps target (16 ms minus frame work time)
+            # Drift-compensated 60 fps target (SMOOTH_FRAME_TARGET_MS minus frame work time)
             elapsed_ms = int((time.monotonic() - frame_start_mono) * 1000.0)
-            next_ms = max(1, 16 - elapsed_ms)
+            next_ms = max(1, SMOOTH_FRAME_TARGET_MS - elapsed_ms)
         else:
-            next_ms = 1000
+            next_ms = STATIC_TICK_INTERVAL_MS
         self._tick_after_id = self.after(next_ms, self._tick_loop)
 
     def _trigger_fetch(self, manual: bool = False) -> None:
@@ -1445,8 +1560,8 @@ class CTAMapApp(tk.Tk):
         )
         self.status_lbl.configure(
             text=self.status_message,
-            fg="#B91C1C" if self.status_is_error else "#1E293B",
-            bg="#FEE2E2" if self.status_is_error else "#E2E8F0",
+            fg=COLOR_STATUS_ERROR_FG if self.status_is_error else COLOR_TEXT_LABEL,
+            bg=COLOR_STATUS_ERROR_BG if self.status_is_error else COLOR_BORDER,
         )
 
     # ------------------------------------------------------------------
@@ -1498,17 +1613,17 @@ class CTAMapApp(tk.Tk):
 
     @staticmethod
     def _is_train_due(tr: TrainPosition, now: datetime) -> bool:
-        """Return True if train is approaching or projected arrival is <= 30s."""
+        """Return True if train is approaching or projected arrival is <= DUE_THRESHOLD_SECONDS."""
         if tr.is_approaching:
             return True
-        return tr.arrival_time is not None and (tr.arrival_time - now).total_seconds() <= 30.0
+        return tr.arrival_time is not None and (tr.arrival_time - now).total_seconds() <= DUE_THRESHOLD_SECONDS
 
     @staticmethod
     def _age_color(age_sec: int) -> str:
         """Return Fresh (G), Aging (Y), or Stale (R) color for a last-moved age."""
-        if age_sec >= 90:
+        if age_sec >= AGE_STALE_SECONDS:
             return COLOR_STALE
-        if age_sec >= 45:
+        if age_sec >= AGE_AGING_SECONDS:
             return COLOR_AGING
         return COLOR_FRESH
 
@@ -1517,9 +1632,9 @@ class CTAMapApp(tk.Tk):
         """Return display tag priority: delayed > stale > aging > fresh."""
         if tr.is_delayed:
             return "delayed"
-        if age_sec >= 90:
+        if age_sec >= AGE_STALE_SECONDS:
             return "stale"
-        if age_sec >= 45:
+        if age_sec >= AGE_AGING_SECONDS:
             return "aging"
         return "fresh"
 
@@ -1678,27 +1793,27 @@ class CTAMapApp(tk.Tk):
         proj: Callable[[float, float], Tuple[float, float]],
     ) -> List[Tuple[float, float, float, float]]:
         """Draw subtle coordinate grid, Lake Michigan, Chicago River, and geo labels."""
-        grid_step = 0.05
+        grid_step = GRID_STEP_DEG
         lon_g = math.floor(MAP_LON_MIN / grid_step) * grid_step
         while lon_g <= MAP_LON_MAX + 0.08:
             x, _ = proj(MAP_LAT_MIN, lon_g)
             if -20 <= x <= w + 20:
-                c.create_line(x, 0, x, h, fill="#F3F4F6", width=1, tags="static")
+                c.create_line(x, 0, x, h, fill=COLOR_GRID_LINE, width=1, tags="static")
             lon_g += grid_step
         lat_g = math.floor(MAP_LAT_MIN / grid_step) * grid_step
         while lat_g <= MAP_LAT_MAX + 0.08:
             _, y = proj(lat_g, MAP_LON_MIN)
             if -20 <= y <= h + 20:
-                c.create_line(0, y, w, y, fill="#F3F4F6", width=1, tags="static")
+                c.create_line(0, y, w, y, fill=COLOR_GRID_LINE, width=1, tags="static")
             lat_g += grid_step
 
         lake_pts = [coord for lat, lon in LAKE_MICHIGAN_POLYGON for coord in proj(lat, lon)]
-        c.create_polygon(lake_pts, fill="#EAF4FB", outline="#BCDDF4", width=1.5, tags="static")
+        c.create_polygon(lake_pts, fill=COLOR_LAKE_FILL, outline=COLOR_LAKE_OUTLINE, width=1.5, tags="static")
 
         river_w = max(2, int(2.5 * min(2.0, self.zoom ** 0.4)))
         for river in CHICAGO_RIVER_LINES:
             rpts = [coord for lat, lon in river for coord in proj(lat, lon)]
-            c.create_line(rpts, fill="#D5EAF7", width=river_w, capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static")
+            c.create_line(rpts, fill=COLOR_RIVER_LINE, width=river_w, capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static")
 
         geo_label_boxes: List[Tuple[float, float, float, float]] = []
         for text, lat, lon, fsize in GEO_LABELS:
@@ -1706,8 +1821,8 @@ class CTAMapApp(tk.Tk):
             if -40 <= x <= w + 40 and -20 <= y <= h + 20:
                 tid = c.create_text(
                     x, y, text=text,
-                    fill="#94A3B8" if text != "LAKE MICHIGAN" else "#64A3C8",
-                    font=("Segoe UI", fsize, "bold"), tags="static",
+                    fill=COLOR_GEO_LABEL_LAND if text != "LAKE MICHIGAN" else COLOR_GEO_LABEL_LAKE,
+                    font=(UI_FONT_FAMILY, fsize, "bold"), tags="static",
                 )
                 gbb = c.bbox(tid)
                 if gbb:
@@ -1726,7 +1841,7 @@ class CTAMapApp(tk.Tk):
         line = CTA_LINES[code]
         if code == "y":
             c.create_line(
-                flat, fill="#9A7B00", width=line_width,
+                flat, fill=COLOR_YELLOW_TRACK_OUTLINE, width=line_width,
                 capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags,
             )
             c.create_line(
@@ -1765,7 +1880,7 @@ class CTAMapApp(tk.Tk):
 
             for flat in drawable_flats:
                 c.create_line(
-                    flat, fill="#FFFFFF", width=line_width + 2,
+                    flat, fill=COLOR_MAP_BG, width=line_width + 2,
                     capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static",
                 )
             for flat in drawable_flats:
@@ -1780,7 +1895,10 @@ class CTAMapApp(tk.Tk):
         line_width: int,
     ) -> Tuple[List[StationLabelInput], List[Tuple[float, float, float, float]]]:
         """Render single-line circles and multi-line transfer pills, recording hit targets."""
-        node_r = max(2.8, min(5.4, line_width * 0.78))
+        node_r = max(
+            STATION_NODE_RADIUS_MIN_PX,
+            min(STATION_NODE_RADIUS_MAX_PX, line_width * STATION_NODE_RADIUS_LW_MULT),
+        )
         station_inputs: List[StationLabelInput] = []
         node_boxes: List[Tuple[float, float, float, float]] = []
         self._station_hit_targets = []
@@ -1798,17 +1916,17 @@ class CTAMapApp(tk.Tk):
             span = math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1])
             if len(lines_here) >= 2 and span >= 1.5:
                 pill_outer = max(node_r * 2.15, line_width + 3.6)
-                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#0F172A", width=pill_outer + 2.6, capstyle=tk.ROUND, tags=("static", "station_node"))
-                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#FFFFFF", width=pill_outer - 0.6, capstyle=tk.ROUND, tags=("static", "station_node"))
+                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill=COLOR_TEXT_PRIMARY, width=pill_outer + 2.6, capstyle=tk.ROUND, tags=("static", "station_node"))
+                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill=COLOR_MAP_BG, width=pill_outer - 0.6, capstyle=tk.ROUND, tags=("static", "station_node"))
                 half_pad = (pill_outer + 2.6) * 0.5
                 bbox = (min(p_a[0], p_b[0]) - half_pad, min(p_a[1], p_b[1]) - half_pad, max(p_a[0], p_b[0]) + half_pad, max(p_a[1], p_b[1]) + half_pad)
             else:
                 tx_s, ty_s = pts[0]
-                r = node_r + (1.3 if sta.is_terminal else 0.0)
-                outline_col = "#0F172A" if (sta.is_terminal or sta.is_transfer) else CTA_LINES[lines_here[0]].color
+                r = node_r + (TERMINAL_NODE_RADIUS_BONUS_PX if sta.is_terminal else 0.0)
+                outline_col = COLOR_TEXT_PRIMARY if (sta.is_terminal or sta.is_transfer) else CTA_LINES[lines_here[0]].color
                 c.create_oval(
                     tx_s - r, ty_s - r, tx_s + r, ty_s + r,
-                    fill="#FFFFFF", outline=outline_col,
+                    fill=COLOR_MAP_BG, outline=outline_col,
                     width=2.0 if (sta.is_terminal or sta.is_transfer) else 1.5, tags=("static", "station_node"),
                 )
                 bbox = (tx_s - r - 1, ty_s - r - 1, tx_s + r + 1, ty_s + r + 1)
@@ -1834,7 +1952,7 @@ class CTAMapApp(tk.Tk):
             c.create_line(
                 item.station_cx, item.station_cy,
                 max(bx0, min(bx1, item.station_cx)), max(by0, min(by1, item.station_cy)),
-                fill="#94A3B8", width=1, dash=(2, 2), tags="static",
+                fill=COLOR_LEADER_LINE, width=1, dash=(2, 2), tags="static",
             )
 
         for item in layout.items:
@@ -1844,15 +1962,15 @@ class CTAMapApp(tk.Tk):
                     item.anchor_x, item.anchor_y,
                     text=row.text, anchor=item.tk_anchor, angle=item.angle,
                     fill=row.text_color,
-                    font=("Segoe UI", item.font_size, "bold" if row.bold else "normal"),
+                    font=(UI_FONT_FAMILY, item.font_size, "bold" if row.bold else "normal"),
                     tags="static",
                 )
             else:
                 bx0, by0, bx1, by1 = item.box
                 c.create_rectangle(
                     bx0, by0, bx1, by1,
-                    fill="#FFFFFF",
-                    outline="#CBD5E1" if item.is_multi else "",
+                    fill=COLOR_MAP_BG,
+                    outline=COLOR_SASH if item.is_multi else "",
                     width=1 if item.is_multi else 0,
                     tags="static",
                 )
@@ -1864,7 +1982,7 @@ class CTAMapApp(tk.Tk):
                         c.create_oval(
                             dx - 2.8, row_cy - 2.8, dx + 2.8, row_cy + 2.8,
                             fill=CTA_LINES[row.primary_line].color,
-                            outline="#713F12" if row.primary_line == "y" else "",
+                            outline=COLOR_YELLOW_SWATCH_OUTLINE if row.primary_line == "y" else "",
                             width=0.8 if row.primary_line == "y" else 0,
                             tags="static",
                         )
@@ -1872,7 +1990,7 @@ class CTAMapApp(tk.Tk):
                     c.create_text(
                         text_x, row_cy,
                         text=row.text, anchor=tk.W, fill=row.text_color,
-                        font=("Segoe UI", item.font_size, "bold" if row.bold else "normal"),
+                        font=(UI_FONT_FAMILY, item.font_size, "bold" if row.bold else "normal"),
                         tags="static",
                     )
 
@@ -1912,10 +2030,18 @@ class CTAMapApp(tk.Tk):
         c = self.canvas
         geo_label_boxes = self._draw_background_and_water(c, w, h, proj)
 
-        line_width = max(3, min(6, int(round(3.0 + 0.42 * min(6.0, self.zoom)))))
+        line_width = max(
+            LINE_WIDTH_MIN,
+            min(LINE_WIDTH_MAX, int(round(LINE_WIDTH_BASE + LINE_WIDTH_ZOOM_SLOPE * min(LINE_WIDTH_ZOOM_CAP, self.zoom)))),
+        )
         self._last_line_width = line_width
-        lane_gap_px = float(line_width) + (1.5 if self.zoom < 3.0 else 2.1)
-        corner_radius_px = max(7.0, min(26.0, 8.0 + self.zoom * 2.5))
+        lane_gap_px = float(line_width) + (
+            LANE_GAP_LOW_ZOOM_PAD_PX if self.zoom < LANE_GAP_ZOOM_THRESHOLD else LANE_GAP_HIGH_ZOOM_PAD_PX
+        )
+        corner_radius_px = max(
+            CORNER_RADIUS_MIN_PX,
+            min(CORNER_RADIUS_MAX_PX, CORNER_RADIUS_BASE_PX + self.zoom * CORNER_RADIUS_ZOOM_SLOPE),
+        )
 
         route_polys, station_line_pos, _edge_orders = compute_corridor_lanes(
             visible_routes=visible_routes,
@@ -1928,7 +2054,7 @@ class CTAMapApp(tk.Tk):
         self._bunched_edge_geom_cache.clear()
 
         self._draw_track_lanes(c, route_polys, line_width)
-        if self.zoom >= 2.8:
+        if self.zoom >= LOOP_ARROWS_MIN_ZOOM:
             self._draw_loop_direction_arrows(c, route_polys, line_width)
         self._draw_loop_transfer_links(c, station_line_pos, visible_routes, line_width)
 
@@ -1980,10 +2106,10 @@ class CTAMapApp(tk.Tk):
                         p1, p2 = raw_pts[i], raw_pts[i + 1]
                         dx, dy = p2[0] - p1[0], p2[1] - p1[1]
                         seg_len = math.hypot(dx, dy)
-                        if seg_len < 18.0:
+                        if seg_len < LOOP_ARROW_MIN_SEG_LEN_PX:
                             break
                         cos_a, sin_a = dx / seg_len, dy / seg_len
-                        fracs = (0.38, 0.62) if seg_len > 78.0 else (0.5,)
+                        fracs = (0.38, 0.62) if seg_len > LOOP_ARROW_DOUBLE_SEG_LEN_PX else (0.5,)
                         for t in fracs:
                             mx = p1[0] + dx * t
                             my = p1[1] + dy * t
@@ -1998,7 +2124,7 @@ class CTAMapApp(tk.Tk):
                                 my + lx1 * sin_a + ly1 * cos_a,
                                 mx + lx2 * cos_a - ly2 * sin_a,
                                 my + lx2 * sin_a + ly2 * cos_a,
-                                fill="#FFFFFF",
+                                fill=COLOR_MAP_BG,
                                 width=stroke_w,
                                 capstyle=tk.ROUND,
                                 joinstyle=tk.ROUND,
@@ -2022,7 +2148,7 @@ class CTAMapApp(tk.Tk):
         if jb and jr and math.hypot(jr[0] - jb[0], jr[1] - jb[1]) >= 8.0:
             c.create_line(
                 jb[0], jb[1], jr[0], jr[1],
-                fill="#0F172A",
+                fill=COLOR_TEXT_PRIMARY,
                 width=max(1.8, line_width * 0.36),
                 tags=("static", "loop_transfer_link"),
             )
@@ -2042,7 +2168,7 @@ class CTAMapApp(tk.Tk):
                 curve_pts.extend((px, py))
             c.create_line(
                 curve_pts,
-                fill="#64748B",
+                fill=COLOR_TRANSFER_PEDWAY,
                 width=max(1.4, line_width * 0.30),
                 dash=(3, 3),
                 capstyle=tk.ROUND,
@@ -2059,7 +2185,7 @@ class CTAMapApp(tk.Tk):
     ) -> Optional[Tuple[float, str, float, Tuple[int, ...]]]:
         """Return ``(pad_px, outline_color, width, dash)`` for a train's outer status ring."""
         if is_sel or is_hov:
-            return (3.5 if is_half else 4.0, "#0F172A", 2.5, ())
+            return (3.5 if is_half else 4.0, COLOR_TEXT_PRIMARY, 2.5, ())
         if is_holding:
             return (2.8 if is_half else 3.5, COLOR_HOLDING, 2.2, (3, 2))
         if is_delayed:
@@ -2106,7 +2232,7 @@ class CTAMapApp(tk.Tk):
             c.create_arc(
                 htx - eff_r, hty - eff_r, htx + eff_r, hty + eff_r,
                 start=arc_start, extent=-180, style=tk.CHORD,
-                fill=tr.line_color, outline="#FFFFFF", width=1.8, tags="dynamic",
+                fill=tr.line_color, outline=COLOR_MAP_BG, width=1.8, tags="dynamic",
             )
             arrow_len = max(5.5, eff_r * 0.56) * ARROW_SIZE_SCALE
             arrow_w = max(4.0, eff_r * 0.42) * ARROW_SIZE_SCALE
@@ -2116,7 +2242,7 @@ class CTAMapApp(tk.Tk):
                 cx_edge + dx * (eff_r + arrow_len * 0.65), cy_edge + dy * (eff_r + arrow_len * 0.65),
                 cx_edge + dx * (eff_r - 2.0) + px * arrow_w, cy_edge + dy * (eff_r - 2.0) + py * arrow_w,
                 cx_edge + dx * (eff_r - 2.0) - px * (arrow_w * 0.6), cy_edge + dy * (eff_r - 2.0) - py * (arrow_w * 0.6),
-                fill=arrow_color, outline="#FFFFFF", width=0.9, tags=("dynamic", "train_arrow"),
+                fill=arrow_color, outline=COLOR_MAP_BG, width=0.9, tags=("dynamic", "train_arrow"),
             )
             center_x = htx + px * (eff_r * 0.42)
             center_y = hty + py * (eff_r * 0.42)
@@ -2131,14 +2257,14 @@ class CTAMapApp(tk.Tk):
                 if dash:
                     ring_kw["dash"] = dash
                 c.create_oval(tx - rr, ty - rr, tx + rr, ty + rr, **ring_kw)
-            c.create_oval(tx - r, ty - r, tx + r, ty + r, fill=tr.line_color, outline="#FFFFFF", width=2.0, tags="dynamic")
+            c.create_oval(tx - r, ty - r, tx + r, ty + r, fill=tr.line_color, outline=COLOR_MAP_BG, width=2.0, tags="dynamic")
             arrow_len = max(5.5, r * 0.62) * ARROW_SIZE_SCALE
             arrow_w = max(4.2, r * 0.48) * ARROW_SIZE_SCALE
             c.create_polygon(
                 tx + dx * (r + arrow_len), ty + dy * (r + arrow_len),
                 tx + dx * (r - 1.5) + px * arrow_w, ty + dy * (r - 1.5) + py * arrow_w,
                 tx + dx * (r - 1.5) - px * arrow_w, ty + dy * (r - 1.5) - py * arrow_w,
-                fill=arrow_color, outline="#FFFFFF", width=0.9, tags=("dynamic", "train_arrow"),
+                fill=arrow_color, outline=COLOR_MAP_BG, width=0.9, tags=("dynamic", "train_arrow"),
             )
             center_x, center_y = tx, ty
             self._train_hit_targets.append((key, tx, ty, r, tr))
@@ -2152,7 +2278,7 @@ class CTAMapApp(tk.Tk):
                 if tw <= counter_max_w and th <= (counter_max_w + 2.0):
                     c.create_text(
                         center_x, center_y, text=counter_txt, anchor=tk.CENTER,
-                        fill=tr.text_color, font=("Segoe UI", counter_size, "bold"), tags="dynamic",
+                        fill=tr.text_color, font=(UI_FONT_FAMILY, counter_size, "bold"), tags="dynamic",
                     )
 
     def _draw_selected_station_highlights(
@@ -2165,17 +2291,17 @@ class CTAMapApp(tk.Tk):
     ) -> None:
         """Draw blue (nearest) and green (next) station rings for the selected train."""
         for sid, ring_color in (
-            (selected_train.nearest_station_id, "#0EA5E9"),
-            (selected_train.next_station_id, "#16A34A"),
+            (selected_train.nearest_station_id, COLOR_NEAREST_STATION_RING),
+            (selected_train.next_station_id, COLOR_NEXT_STATION_RING),
         ):
             per_line = station_line_pos.get(sid)
             if per_line:
                 p_a, p_b, _ = self._station_capsule_endpoints(list(per_line.values()))
                 for col, wid, dash in (
                     (ring_color, max(20.0, line_width + 13.0), (4, 3)),
-                    ("#FFFFFF", max(15.0, line_width + 8.0), ()),
-                    ("#0F172A", max(8.0, line_width + 4.0), ()),
-                    ("#FFFFFF", max(5.0, line_width + 1.0), ()),
+                    (COLOR_MAP_BG, max(15.0, line_width + 8.0), ()),
+                    (COLOR_TEXT_PRIMARY, max(8.0, line_width + 4.0), ()),
+                    (COLOR_MAP_BG, max(5.0, line_width + 1.0), ()),
                 ):
                     kwargs: Dict[str, object] = {"fill": col, "width": wid, "capstyle": tk.ROUND, "tags": "dynamic"}
                     if dash:
@@ -2212,21 +2338,21 @@ class CTAMapApp(tk.Tk):
                 continue
             is_pinned = sid in self.pinned_station_ids
             p_a, p_b, (scx, scy) = self._station_capsule_endpoints(list(per_line.values()))
-            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#0F172A" if is_pinned else "#475569", width=max(12.0, line_width + 7.0), capstyle=tk.ROUND, tags="dynamic")
-            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#FFFFFF", width=max(8.0, line_width + 3.0), capstyle=tk.ROUND, tags="dynamic")
+            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill=COLOR_TEXT_PRIMARY if is_pinned else COLOR_TEXT_SUBTLE, width=max(12.0, line_width + 7.0), capstyle=tk.ROUND, tags="dynamic")
+            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill=COLOR_MAP_BG, width=max(8.0, line_width + 3.0), capstyle=tk.ROUND, tags="dynamic")
             lbl_anchor = tk.SW if scx < w - 180 else tk.SE
             lbl_x = max(p_a[0], p_b[0]) + 10.0 if scx < w - 180 else min(p_a[0], p_b[0]) - 10.0
             lbl_y = max(20.0, scy - 8.0)
             t_id = c.create_text(
                 lbl_x, lbl_y, text=sta.name, anchor=lbl_anchor,
-                fill="#0F172A", font=("Segoe UI", 8, "bold" if is_pinned else "normal"), tags="dynamic",
+                fill=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 8, "bold" if is_pinned else "normal"), tags="dynamic",
             )
             bb = c.bbox(t_id)
             if bb:
                 rbox = (bb[0] - 5, bb[1] - 2, bb[2] + 5, bb[3] + 2)
                 rect = c.create_rectangle(
                     *rbox,
-                    fill="#FFFFFF", outline="#0F172A" if is_pinned else "#64748B",
+                    fill=COLOR_MAP_BG, outline=COLOR_TEXT_PRIMARY if is_pinned else COLOR_TEXT_MUTED,
                     width=1.5 if is_pinned else 1.0, tags="dynamic",
                 )
                 c.tag_lower(rect, t_id)
@@ -2283,7 +2409,7 @@ class CTAMapApp(tk.Tk):
         for idx_t, (tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
             if tr_t.route_code != tr.route_code:
                 continue
-            pad_r = (pr_t * HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t) + 8.0
+            pad_r = (pr_t * HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t) + CALLOUT_TRAIN_OBSTACLE_PAD_PX
             same_color_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
 
         obstacles = self._static_visual_boxes + dynamic_label_boxes + same_color_train_boxes
@@ -2296,12 +2422,12 @@ class CTAMapApp(tk.Tk):
             viewport_h=h,
             obstacle_boxes=obstacles,
             track_segments=self._static_track_segs_by_route.get(tr.route_code, ()),
-            track_pad=max(4.0, line_width * 0.85 + 2.0),
+            track_pad=max(TRACK_CLEARANCE_MIN_PX, line_width * TRACK_CLEARANCE_LW_MULT + TRACK_CLEARANCE_OFFSET_PX),
         )[0]
 
         lx = max(bx0, min(bx1, tx))
         ly = max(by0, min(by1, ty))
-        if math.hypot(lx - tx, ly - ty) > 6.0:
+        if math.hypot(lx - tx, ly - ty) > CALLOUT_LEADER_MIN_DIST_PX:
             c.create_line(
                 tx, ty, lx, ly,
                 fill=tr.line_color, width=1.4, dash=(3, 2), tags="dynamic",
@@ -2309,12 +2435,12 @@ class CTAMapApp(tk.Tk):
 
         c.create_rectangle(
             bx0, by0, bx1, by1,
-            fill="#FFFFFF", outline=tr.line_color, width=2.5,
+            fill=COLOR_MAP_BG, outline=tr.line_color, width=2.5,
             tags=("dynamic", "train_callout"),
         )
         c.create_text(
             bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
-            fill="#0F172A", font=("Segoe UI", 8, "bold"),
+            fill=COLOR_TEXT_PRIMARY, font=(UI_FONT_FAMILY, 8, "bold"),
             tags=("dynamic", "train_callout_text"),
         )
 
@@ -2372,35 +2498,35 @@ class CTAMapApp(tk.Tk):
 
             # Crisp dark rim keeps neon yellow legible on the white map background.
             c.create_line(
-                flat, fill="#0F172A", width=line_width + 12,
+                flat, fill=COLOR_TEXT_PRIMARY, width=line_width + BUNCHING_RIM_EXTRA_WIDTH_PX,
                 capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=hl_tags,
             )
             c.create_line(
-                flat, fill=COLOR_BUNCHING, width=line_width + 10,
+                flat, fill=COLOR_BUNCHING, width=line_width + BUNCHING_FILL_EXTRA_WIDTH_PX,
                 capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=hl_tags,
             )
             c.create_line(
-                flat, fill="#FFFFFF", width=line_width + 2,
+                flat, fill=COLOR_MAP_BG, width=line_width + BUNCHING_HALO_EXTRA_WIDTH_PX,
                 capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=hl_tags,
             )
             self._draw_route_stroke(c, flat, code, line_width, hl_tags)
 
             if mid is not None:
                 mx, my, nx, ny = mid
-                tip_dist = line_width * 0.5 + 6.0
-                tail_dist = tip_dist + 22.0
+                tip_dist = line_width * 0.5 + BUNCHING_ARROW_TIP_OFFSET_PX
+                tail_dist = tip_dist + BUNCHING_ARROW_LENGTH_PX
                 tx_a, ty_a = mx + nx * tip_dist, my + ny * tip_dist
                 sx_a, sy_a = mx + nx * tail_dist, my + ny * tail_dist
                 # Dark outline backing + bright neon-yellow pointer arrow
                 c.create_line(
                     sx_a, sy_a, tx_a, ty_a,
-                    fill="#0F172A", width=5.0,
+                    fill=COLOR_TEXT_PRIMARY, width=BUNCHING_ARROW_OUTLINE_WIDTH_PX,
                     arrow=tk.LAST, arrowshape=(10, 12, 5.5),
                     capstyle=tk.ROUND, tags=("dynamic", "bunching_arrow_outline"),
                 )
                 c.create_line(
                     sx_a, sy_a, tx_a, ty_a,
-                    fill=COLOR_BUNCHING, width=2.8,
+                    fill=COLOR_BUNCHING, width=BUNCHING_ARROW_FILL_WIDTH_PX,
                     arrow=tk.LAST, arrowshape=(9, 11, 4.2),
                     capstyle=tk.ROUND, tags=("dynamic", "bunching_arrow"),
                 )
@@ -2455,7 +2581,7 @@ class CTAMapApp(tk.Tk):
                 continue
             is_sel = key == self.selected_train_key
             is_hov = key == self.hovered_train_key
-            r = train_r + (2.5 if (is_sel or is_hov) else 0.0)
+            r = train_r + (TRAIN_HIGHLIGHT_RADIUS_BONUS_PX if (is_sel or is_hov) else 0.0)
             positioned.append((tr, key, tx, ty, lane_heading, r, is_sel, is_hov, is_holding))
             overlap_inputs.append((tr.route_code, tx, ty, r))
 

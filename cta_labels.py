@@ -17,6 +17,38 @@ from dataclasses import dataclass
 import math
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from cta_config import (
+    AUTO_LABEL_CORRIDOR_MIN_SPACING_PX,
+    AUTO_LABEL_ZOOM_ALL,
+    AUTO_LABEL_ZOOM_TERMINALS_ONLY,
+    AUTO_LABEL_ZOOM_TRANSFERS,
+    CALLOUT_DEFAULT_TRACK_PAD_PX,
+    CALLOUT_DIST_WEIGHT,
+    CALLOUT_SEARCH_GAPS_PX,
+    CALLOUT_TRACK_HIT_PENALTY,
+    CALLOUT_VIEWPORT_MARGIN_PX,
+    CLUSTER_RADIUS_HIGH_ZOOM_PX,
+    CLUSTER_RADIUS_LOW_ZOOM_PX,
+    CLUSTER_RADIUS_MID_ZOOM_PX,
+    CLUSTER_ZOOM_HIGH,
+    CLUSTER_ZOOM_MID,
+    COLOR_TEXT_LABEL,
+    LABEL_FONT_ALL_SMALL_ZOOM,
+    LABEL_FONT_SIZE_COMPACT,
+    LABEL_FONT_SIZE_MAJOR,
+    LABEL_FONT_SIZE_REGULAR,
+    LABEL_PAD_GAP_MIN_PX,
+    LABEL_PAD_GAP_OFFSET_PX,
+    LABEL_ROTATION_ANGLE_DEG,
+    LABEL_VIEWPORT_EDGE_PAD_PX,
+    LABEL_VIEWPORT_MARGIN_PAD_PX,
+    LEADER_MIN_DISP_PX,
+    MAX_LEADER_REACH_PX,
+    SPATIAL_GRID_CELL_SHIFT,
+    TRACK_CLEARANCE_LW_MULT,
+    TRACK_CLEARANCE_MIN_PX,
+    TRACK_CLEARANCE_OFFSET_PX,
+)
 from cta_network import (
     ALL_ROUTE_CODES,
     DISPLAY_TRACK_SEQUENCES,
@@ -25,8 +57,6 @@ from cta_network import (
     readable_label_color,
 )
 
-MAX_LEADER_REACH_PX = 42.0
-LEADER_MIN_DISP_PX = 14.0
 _INV_SQRT2 = math.sqrt(0.5)
 
 _RADIAL_ANGLES: Tuple[Tuple[float, float], ...] = tuple(
@@ -190,19 +220,19 @@ def select_labeled_stations(
     """
     if sta_mode == "Off":
         return []
-    if sta_mode == "All" or zoom >= 4.5:
+    if sta_mode == "All" or zoom >= AUTO_LABEL_ZOOM_ALL:
         return list(stations)
 
-    if zoom < 1.5:
+    if zoom < AUTO_LABEL_ZOOM_TERMINALS_ONLY:
         return [s for s in stations if s.is_terminal]
-    if zoom < 2.6:
+    if zoom < AUTO_LABEL_ZOOM_TRANSFERS:
         return [s for s in stations if s.is_terminal or s.is_transfer]
 
-    # 2.6 <= zoom < 4.5: terminals + transfers + well-spaced intermediate stops
+    # AUTO_LABEL_ZOOM_TRANSFERS <= zoom < AUTO_LABEL_ZOOM_ALL: terminals + transfers + well-spaced stops
     selected: List[StationLabelInput] = [
         s for s in stations if s.is_terminal or s.is_transfer
     ]
-    min_spacing = 45.0
+    min_spacing = AUTO_LABEL_CORRIDOR_MIN_SPACING_PX
     for s in stations:
         if s.is_terminal or s.is_transfer:
             continue
@@ -213,7 +243,7 @@ def select_labeled_stations(
 
 def cluster_close_disjoint_stations(
     entries: Sequence[StationLabelInput],
-    threshold_px: float = 16.0,
+    threshold_px: float = CLUSTER_RADIUS_LOW_ZOOM_PX,
 ) -> List[List[StationLabelInput]]:
     """Group genuinely adjacent stops on different lines into vertical stacks.
 
@@ -292,10 +322,11 @@ def _build_collision_grids(
     viewport_w: int,
     viewport_h: int,
 ) -> Tuple[Dict[Tuple[int, int], List[_TrackEntry]], Dict[Tuple[int, int], List[BBox]]]:
-    """Build 64px viewport-clamped spatial grids for track segments and station nodes."""
-    margin = MAX_LEADER_REACH_PX + 120.0
-    max_gx = (viewport_w >> 6) + 1
-    max_gy = (viewport_h >> 6) + 1
+    """Build viewport-clamped spatial grids for track segments and station nodes."""
+    shift = SPATIAL_GRID_CELL_SHIFT
+    margin = MAX_LEADER_REACH_PX + LABEL_VIEWPORT_MARGIN_PAD_PX
+    max_gx = (viewport_w >> shift) + 1
+    max_gy = (viewport_h >> shift) + 1
 
     track_grid: Dict[Tuple[int, int], List[_TrackEntry]] = {}
     for polys in route_polys.values():
@@ -311,8 +342,8 @@ def _build_collision_grids(
                 smaxx = maxx + track_clearance
                 smaxy = maxy + track_clearance
                 entry: _TrackEntry = (p1, p2, sminx, sminy, smaxx, smaxy)
-                gx0, gx1 = max(0, int(sminx) >> 6), min(max_gx, int(smaxx) >> 6)
-                gy0, gy1 = max(0, int(sminy) >> 6), min(max_gy, int(smaxy) >> 6)
+                gx0, gx1 = max(0, int(sminx) >> shift), min(max_gx, int(smaxx) >> shift)
+                gy0, gy1 = max(0, int(sminy) >> shift), min(max_gy, int(smaxy) >> shift)
                 for gx in range(gx0, gx1 + 1):
                     for gy in range(gy0, gy1 + 1):
                         track_grid.setdefault((gx, gy), []).append(entry)
@@ -320,8 +351,8 @@ def _build_collision_grids(
     node_grid: Dict[Tuple[int, int], List[BBox]] = {}
     for nb in node_boxes:
         nx0, ny0, nx1, ny1 = nb
-        gx0, gx1 = max(0, int(nx0) >> 6), min(max_gx, int(nx1) >> 6)
-        gy0, gy1 = max(0, int(ny0) >> 6), min(max_gy, int(ny1) >> 6)
+        gx0, gx1 = max(0, int(nx0) >> shift), min(max_gx, int(nx1) >> shift)
+        gy0, gy1 = max(0, int(ny0) >> shift), min(max_gy, int(ny1) >> shift)
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
                 node_grid.setdefault((gx, gy), []).append(nb)
@@ -345,8 +376,9 @@ def compute_station_label_layout(
     if not chosen_stations:
         return LabelLayoutResult(items=[], total_candidates=0, hidden_count=0)
 
-    # Spatial grid (64px cells, clamped to viewport) + single-pass station axes.
-    track_clearance = max(4.0, line_width * 0.85 + 2.0)
+    # Spatial grid (clamped to viewport) + single-pass station axes.
+    grid_shift = SPATIAL_GRID_CELL_SHIFT
+    track_clearance = max(TRACK_CLEARANCE_MIN_PX, line_width * TRACK_CLEARANCE_LW_MULT + TRACK_CLEARANCE_OFFSET_PX)
     track_grid, node_grid = _build_collision_grids(
         route_polys, node_boxes, track_clearance, viewport_w, viewport_h
     )
@@ -354,7 +386,11 @@ def compute_station_label_layout(
     placed_grid: Dict[Tuple[int, int], List[BBox]] = {}
 
     # Tighter clustering radius so only truly adjacent different-line stops stack.
-    cluster_radius = 16.0 if zoom < 3.0 else (14.0 if zoom < 6.0 else 12.0)
+    cluster_radius = (
+        CLUSTER_RADIUS_LOW_ZOOM_PX
+        if zoom < CLUSTER_ZOOM_MID
+        else (CLUSTER_RADIUS_MID_ZOOM_PX if zoom < CLUSTER_ZOOM_HIGH else CLUSTER_RADIUS_HIGH_ZOOM_PX)
+    )
     clusters = cluster_close_disjoint_stations(chosen_stations, threshold_px=cluster_radius)
 
     # Sort spatially within priority tiers so alternating sides march neatly along tracks.
@@ -372,17 +408,18 @@ def compute_station_label_layout(
 
     placed_items: List[PlacedLabelItem] = []
     hidden_count = 0
-    pad_gap = max(7.0, track_clearance + 2.0)
+    pad_gap = max(LABEL_PAD_GAP_MIN_PX, track_clearance + LABEL_PAD_GAP_OFFSET_PX)
 
     # Track per-corridor parity so consecutive E/W and N/S stations alternate cleanly.
     axis_counters: Dict[str, int] = {"ew": 0, "ns": 0}
 
     def _box_is_clean(box: BBox) -> bool:
         bx0, by0, bx1, by1 = box
-        if bx0 < 3 or by0 < 3 or bx1 > viewport_w - 3 or by1 > viewport_h - 3:
+        edge_pad = LABEL_VIEWPORT_EDGE_PAD_PX
+        if bx0 < edge_pad or by0 < edge_pad or bx1 > viewport_w - edge_pad or by1 > viewport_h - edge_pad:
             return False
-        gx0, gx1 = int(bx0) >> 6, int(bx1) >> 6
-        gy0, gy1 = int(by0) >> 6, int(by1) >> 6
+        gx0, gx1 = int(bx0) >> grid_shift, int(bx1) >> grid_shift
+        gy0, gy1 = int(by0) >> grid_shift, int(by1) >> grid_shift
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
                 cell = (gx, gy)
@@ -410,8 +447,8 @@ def compute_station_label_layout(
 
     def _register_placed(box: BBox) -> None:
         bx0, by0, bx1, by1 = box
-        for gx in range(int(bx0) >> 6, (int(bx1) >> 6) + 1):
-            for gy in range(int(by0) >> 6, (int(by1) >> 6) + 1):
+        for gx in range(int(bx0) >> grid_shift, (int(bx1) >> grid_shift) + 1):
+            for gy in range(int(by0) >> grid_shift, (int(by1) >> grid_shift) + 1):
                 placed_grid.setdefault((gx, gy), []).append(box)
 
     for group in clusters:
@@ -419,10 +456,10 @@ def compute_station_label_layout(
         has_terminal = any(e.is_terminal for e in group)
         has_transfer = any(e.is_transfer for e in group)
 
-        if sta_mode == "All" and zoom < 1.8 and not is_multi and not has_terminal:
-            font_size = 6
+        if sta_mode == "All" and zoom < LABEL_FONT_ALL_SMALL_ZOOM and not is_multi and not has_terminal:
+            font_size = LABEL_FONT_SIZE_COMPACT
         else:
-            font_size = 8 if (has_terminal or has_transfer) else 7
+            font_size = LABEL_FONT_SIZE_MAJOR if (has_terminal or has_transfer) else LABEL_FONT_SIZE_REGULAR
 
         # Keep line qualifier only if two stops in the same stack share a stripped name.
         stripped_names = [compact_station_name(e.name, keep_qualifier=False) for e in group]
@@ -442,7 +479,7 @@ def compute_station_label_layout(
                 PlacedLabelRow(
                     text=display_txt,
                     primary_line=primary,
-                    text_color=readable_label_color(primary) if is_multi else "#1E293B",
+                    text_color=readable_label_color(primary) if is_multi else COLOR_TEXT_LABEL,
                     bold=bold,
                 )
             )
@@ -500,14 +537,14 @@ def compute_station_label_layout(
                 bb = rotated_45_label_bbox(ax, ay, max_text_w, max_text_h, "sw", pad=2.0)
                 disp = _point_to_box_distance(gcx, gcy, bb)
                 if disp <= MAX_LEADER_REACH_PX:
-                    candidates.append((bb, ax, ay, "sw", 45.0, disp))
+                    candidates.append((bb, ax, ay, "sw", LABEL_ROTATION_ANGLE_DEG, disp))
             else:
                 ax = gcx + shift
                 ay = gy1 + dist
                 bb = rotated_45_label_bbox(ax, ay, max_text_w, max_text_h, "ne", pad=2.0)
                 disp = _point_to_box_distance(gcx, gcy, bb)
                 if disp <= MAX_LEADER_REACH_PX:
-                    candidates.append((bb, ax, ay, "ne", 45.0, disp))
+                    candidates.append((bb, ax, ay, "ne", LABEL_ROTATION_ANGLE_DEG, disp))
 
         if forced_side is not None:
             # Strictly honor Loop outside edge (west=left, east=right, north=above, south=below)
@@ -626,8 +663,8 @@ def choose_callout_box(
     viewport_h: int,
     obstacle_boxes: Sequence[BBox],
     track_segments: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
-    track_pad: float = 4.0,
-    margin: float = 6.0,
+    track_pad: float = CALLOUT_DEFAULT_TRACK_PAD_PX,
+    margin: float = CALLOUT_VIEWPORT_MARGIN_PX,
 ) -> Tuple[BBox, bool]:
     """Place a floating callout rectangle so it avoids covering other visuals.
 
@@ -659,7 +696,7 @@ def choose_callout_box(
             if segment_intersects_rect(p1, p2, box, pad=track_pad):
                 track_hits += 1
         is_clear = (overlap_area == 0.0 and track_hits == 0)
-        penalty = overlap_area + track_hits * 450.0
+        penalty = overlap_area + track_hits * CALLOUT_TRACK_HIT_PENALTY
         return penalty, is_clear
 
     init_x0 = max(margin, min(max_x0, anchor_x + 18.0))
@@ -668,7 +705,7 @@ def choose_callout_box(
     best_score = float("inf")
     seen_candidates: set[Tuple[int, int]] = set()
 
-    for gap in (20.0, 38.0, 62.0, 92.0, 130.0, 175.0, 225.0, 285.0, 355.0):
+    for gap in CALLOUT_SEARCH_GAPS_PX:
         for ux, uy in _CALLOUT_DIRS:
             # Position box edge roughly `gap` away from anchor along (ux, uy).
             if ux > 0.25:
@@ -698,7 +735,7 @@ def choose_callout_box(
                 return cand, True
 
             dist = math.hypot((bx0 + bx0 + box_w) * 0.5 - anchor_x, (by0 + by0 + box_h) * 0.5 - anchor_y)
-            total = penalty + dist * 0.05
+            total = penalty + dist * CALLOUT_DIST_WEIGHT
             if total < best_score:
                 best_score = total
                 best_box = cand

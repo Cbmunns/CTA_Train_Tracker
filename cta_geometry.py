@@ -5,6 +5,38 @@ from __future__ import annotations
 import math
 from typing import Dict, List, Optional, Tuple
 
+from cta_config import (
+    AT_STATION_MILES,
+    BLUE_CL_MITER_GAP_MULT,
+    BLUE_CL_MITER_MIN_PX,
+    CHICAGO_COS_LAT,
+    CORNER_ARC_STEPS,
+    CORNER_RADIUS_DEFAULT_GAP_MULT,
+    CORNER_RADIUS_MAX_PX,
+    CORNER_RADIUS_MIN_PX,
+    DEFAULT_LANE_GAP_PX,
+    DEFAULT_MAX_MITER_PX,
+    EARTH_RADIUS_MILES,
+    LOOP_CORNER_MAX_TRIM_FRAC,
+    LOOP_CORNER_MIN_GAP_MULT,
+    LOOP_CORNER_RADIUS_CAP_PX,
+    MIN_CORNER_RADIUS_PX,
+    MIN_CORNER_TRIM_PX,
+    MITER_MIN_SIN_ANGLE,
+    MOVEMENT_EPS_DEG,
+    NODE_MITER_GAP_MULT,
+    NODE_MITER_MIN_PX,
+    OUTER_CORNER_MAX_TRIM_FRAC,
+    OUTER_CORNER_OFFSET_SCALE,
+    OUTER_CORNER_RADIUS_CAP_PX,
+    OUTER_CORNER_RADIUS_SCALE,
+    VALIDATION_LAT_MAX,
+    VALIDATION_LAT_MIN,
+    VALIDATION_LON_MAX,
+    VALIDATION_LON_MIN,
+    Y_MERGE_MIN_AHEAD_GAP_MULT,
+    Y_MERGE_MIN_AHEAD_PX,
+)
 from cta_network import (
     CTA_LINES,
     CTAStation,
@@ -29,13 +61,9 @@ from cta_network import (
     Y_MERGE_DRAW_SLICE,
 )
 
-# Cosine of Chicago's central latitude for local equirectangular projections.
-_CHICAGO_COS_LAT = math.cos(math.radians(41.88))
-
-# Real-world distance radius defining when a train is considered "at" a station.
-AT_STATION_MILES = 0.02
-# Coordinate delta (~1 m) above which a train's reported GPS is treated as moved.
-MOVEMENT_EPS_DEG = 1e-5
+# Shared spatial constants imported from cta_config.py:
+# CHICAGO_COS_LAT, AT_STATION_MILES, MOVEMENT_EPS_DEG.
+_CHICAGO_COS_LAT = CHICAGO_COS_LAT
 
 # Routes that traverse the elevated Loop in a single one-way direction (+1 in LINE_TRACKS).
 _ONE_WAY_LOOP_ROUTES = frozenset({"brn", "org", "p", "pink"})
@@ -155,7 +183,7 @@ def _intersect_lines(
     d1: Tuple[float, float],
     p2: Tuple[float, float],
     d2: Tuple[float, float],
-    max_miter: float = 28.0,
+    max_miter: float = DEFAULT_MAX_MITER_PX,
     fallback: Optional[Tuple[float, float]] = None,
 ) -> Tuple[float, float]:
     """Intersect two 2D lines with angle/miter clamping for clean corridor bends."""
@@ -164,7 +192,7 @@ def _intersect_lines(
     cross = d1[0] * d2[1] - d1[1] * d2[0]
     if len1 < 1e-6 or len2 < 1e-6:
         return ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
-    if abs(cross) / (len1 * len2) < 0.28:
+    if abs(cross) / (len1 * len2) < MITER_MIN_SIN_ANGLE:
         return ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
     t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / cross
     ix = p1[0] + t * d1[0]
@@ -181,7 +209,7 @@ def round_polyline_corners(
     is_loop_flags: List[bool],
     lane_gap_px: float,
     base_corner_r: float,
-    arc_steps: int = 6,
+    arc_steps: int = CORNER_ARC_STEPS,
 ) -> Tuple[List[Tuple[float, float]], List[int]]:
     """Tessellate sharp bends into mathematically concentric circular arcs.
 
@@ -218,16 +246,16 @@ def round_polyline_corners(
         is_lp = is_loop_flags[i]
         off = offsets[i]
         if is_lp:
-            center_r = max(lane_gap_px * 2.3, min(base_corner_r, 24.0))
-            r_target = max(4.0, center_r + off)
+            center_r = max(lane_gap_px * LOOP_CORNER_MIN_GAP_MULT, min(base_corner_r, LOOP_CORNER_RADIUS_CAP_PX))
+            r_target = max(MIN_CORNER_RADIUS_PX, center_r + off)
         else:
-            center_r = min(base_corner_r * 0.85, 18.0)
-            r_target = max(4.0, center_r + off * 0.7)
+            center_r = min(base_corner_r * OUTER_CORNER_RADIUS_SCALE, OUTER_CORNER_RADIUS_CAP_PX)
+            r_target = max(MIN_CORNER_RADIUS_PX, center_r + off * OUTER_CORNER_OFFSET_SCALE)
 
         tan_half = math.tan((math.pi - angle) * 0.5)
-        max_trim = min(l1, l2) * (0.68 if is_lp else 0.45)
+        max_trim = min(l1, l2) * (LOOP_CORNER_MAX_TRIM_FRAC if is_lp else OUTER_CORNER_MAX_TRIM_FRAC)
         trim = min(r_target * tan_half, max_trim)
-        if trim < 2.0 or tan_half < 1e-6:
+        if trim < MIN_CORNER_TRIM_PX or tan_half < 1e-6:
             out.append(p_curr)
             node_indices.append(len(out) - 1)
             continue
@@ -374,7 +402,7 @@ def _apply_y_merge_anti_foldback(
         p_corner = raw_pts[seq_end - 1]
         p_end = raw_pts[seq_end]
         proj = (p_end[0] - p_corner[0]) * stem_dir[0] + (p_end[1] - p_corner[1]) * stem_dir[1]
-        min_ahead = max(6.0, lane_gap_px * 1.4)
+        min_ahead = max(Y_MERGE_MIN_AHEAD_PX, lane_gap_px * Y_MERGE_MIN_AHEAD_GAP_MULT)
         if proj < min_ahead:
             raw_pts[seq_end] = (
                 p_corner[0] + stem_dir[0] * min_ahead,
@@ -386,7 +414,7 @@ def _apply_y_merge_anti_foldback(
 def compute_corridor_lanes(
     visible_routes: Tuple[str, ...],
     geo_to_screen,
-    lane_gap_px: float = 5.5,
+    lane_gap_px: float = DEFAULT_LANE_GAP_PX,
     corner_radius_px: Optional[float] = None,
 ) -> Tuple[
     Dict[str, List[RoundedPolyline]],
@@ -399,7 +427,7 @@ def compute_corridor_lanes(
     base_corner_r = (
         corner_radius_px
         if corner_radius_px is not None
-        else max(7.0, min(26.0, lane_gap_px * 2.6))
+        else max(CORNER_RADIUS_MIN_PX, min(CORNER_RADIUS_MAX_PX, lane_gap_px * CORNER_RADIUS_DEFAULT_GAP_MULT))
     )
 
     edge_sets: Dict[Tuple[str, str], set] = {}
@@ -512,7 +540,7 @@ def compute_corridor_lanes(
                         prev_dir,
                         next_start,
                         next_dir,
-                        max_miter=max(120.0, lane_gap_px * 14.0),
+                        max_miter=max(BLUE_CL_MITER_MIN_PX, lane_gap_px * BLUE_CL_MITER_GAP_MULT),
                         fallback=base_pts[i],
                     )
                     pt = (min(ix, next_end[0] - 2.0), next_start[1])
@@ -524,7 +552,7 @@ def compute_corridor_lanes(
                         prev_dir,
                         next_start,
                         next_dir,
-                        max_miter=max(18.0, lane_gap_px * 4.5),
+                        max_miter=max(NODE_MITER_MIN_PX, lane_gap_px * NODE_MITER_GAP_MULT),
                         fallback=base_pts[i],
                     )
                 raw_pts.append(pt)
@@ -704,7 +732,7 @@ def project_train_to_screen_lane(
 
 def haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance between two WGS84 coordinates in statute miles."""
-    radius_mi = 3958.7613
+    radius_mi = EARTH_RADIUS_MILES
     phi1 = math.radians(lat1)
     phi2 = math.radians(lat2)
     d_phi = math.radians(lat2 - lat1)
@@ -860,7 +888,10 @@ def validate_map_data() -> List[str]:
                 errors.append(f"LOOP_ONE_WAY_ARROWS[{code}] edge {a_id}->{b_id} not in display seq")
 
     for sta in STATIONS:
-        if not (41.65 <= sta.lat <= 42.15 and -88.0 <= sta.lon <= -87.5):
+        if not (
+            VALIDATION_LAT_MIN <= sta.lat <= VALIDATION_LAT_MAX
+            and VALIDATION_LON_MIN <= sta.lon <= VALIDATION_LON_MAX
+        ):
             errors.append(f"Station {sta.name} ({sta.station_id}) out of Chicago bounds")
         for code in sta.lines:
             if code not in CTA_LINES:

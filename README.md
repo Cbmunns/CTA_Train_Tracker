@@ -4,6 +4,8 @@ A zero-dependency Python desktop application (standard library + `tkinter`) that
 
 ## Files
 
+- `cta_config.py` — Centralized, documented configuration variables (what & where each affects) for spatial thresholds, colors, track/marker sizing, Smooth Mode kinematics, label/callout layout, UI layout, and Simulation defaults. Strictly excludes API keys and hard API transaction / rate-limit mechanics.
+- `rules_and_definitions.md` — Authoritative specification of all operational rules and domain definitions separated by core function.
 - `cta_map_app.py` — Interactive Tkinter desktop map GUI (smooth pan, zoom, line filters, station nodes/labels, `1.5×` G/Y/R last-moved heading arrows & right-side overlapping half-circles, centered last-moved age counter, client-side movement tracking, **Bunching** neon yellow highlights + pointer arrow + toggle + click-to-jump novel event & `(forward, rear)` pair log, **Smooth Mode** toggle, collapsible 7-column sortable Active Trains sidebar with `Due` column, live rate-limit telemetry).
 - `cta_motion.py` — Pure ETA-guided smooth train motion engine (linear acceleration/braking ramps, top-speed gap catch-up & timing padding, strict station-gate holding until last-moved location is strictly past `±0.02 mi`, `+0.05 mi` anti-pass lead cap for faster-updating chasing trains).
 - `cta_labels.py` — Pure anti-bunching station label placement engine (compact on-map names, 45° rotated East/West corridor labels, alternating corridor sides, spatial-grid collision avoidance, tight leader-line cap, progressive Auto zoom tiers).

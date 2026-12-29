@@ -11,6 +11,18 @@ from dataclasses import dataclass
 import re
 from typing import Dict, List, Tuple
 
+from cta_config import (
+    COLOR_TEXT_LABEL,
+    LINE_BRAND_COLORS,
+    LINE_LABEL_TEXT_COLOR,
+    LOOP_CENTER_LAT,
+    LOOP_CENTER_LON,
+    MAP_LAT_MAX,
+    MAP_LAT_MIN,
+    MAP_LON_MAX,
+    MAP_LON_MIN,
+)
+
 
 @dataclass(frozen=True)
 class CTALine:
@@ -34,31 +46,19 @@ class CTAStation:
     is_transfer: bool = False
 
 
-# Official CTA brand colors (CTA style guide / GTFS)
+# Official CTA brand colors (sourced from cta_config.LINE_BRAND_COLORS)
 CTA_LINES: Dict[str, CTALine] = {
-    "red": CTALine("red", "Red Line", "Red", "#C60C30", "#FFFFFF", "N", "S"),
-    "blue": CTALine("blue", "Blue Line", "Blue", "#00A1DE", "#FFFFFF", "NW", "W"),
-    "brn": CTALine("brn", "Brown Line", "Brn", "#62361B", "#FFFFFF", "N", "S"),
-    "g": CTALine("g", "Green Line", "Grn", "#009B3A", "#FFFFFF", "W", "S"),
-    "org": CTALine("org", "Orange Line", "Org", "#F9461C", "#FFFFFF", "N", "SW"),
-    "p": CTALine("p", "Purple Line", "Pur", "#522398", "#FFFFFF", "N", "S"),
-    "pink": CTALine("pink", "Pink Line", "Pnk", "#E27EA6", "#1F2937", "E", "W"),
-    "y": CTALine("y", "Yellow Line", "Yel", "#F9E300", "#1F2937", "N", "S"),
+    "red": CTALine("red", "Red Line", "Red", *LINE_BRAND_COLORS["red"], "N", "S"),
+    "blue": CTALine("blue", "Blue Line", "Blue", *LINE_BRAND_COLORS["blue"], "NW", "W"),
+    "brn": CTALine("brn", "Brown Line", "Brn", *LINE_BRAND_COLORS["brn"], "N", "S"),
+    "g": CTALine("g", "Green Line", "Grn", *LINE_BRAND_COLORS["g"], "W", "S"),
+    "org": CTALine("org", "Orange Line", "Org", *LINE_BRAND_COLORS["org"], "N", "SW"),
+    "p": CTALine("p", "Purple Line", "Pur", *LINE_BRAND_COLORS["p"], "N", "S"),
+    "pink": CTALine("pink", "Pink Line", "Pnk", *LINE_BRAND_COLORS["pink"], "E", "W"),
+    "y": CTALine("y", "Yellow Line", "Yel", *LINE_BRAND_COLORS["y"], "N", "S"),
 }
 
 ALL_ROUTE_CODES: Tuple[str, ...] = ("red", "blue", "brn", "g", "org", "p", "pink", "y")
-
-# High-contrast readable text tints for color-coded multi-station labels on white.
-LINE_LABEL_TEXT_COLOR: Dict[str, str] = {
-    "red": "#A80826",
-    "blue": "#0077A8",
-    "brn": "#5A3017",
-    "g": "#007A2E",
-    "org": "#C9330F",
-    "p": "#4B1F8C",
-    "pink": "#B0386B",
-    "y": "#8A6D00",
-}
 
 # Preferred label sides for Loop stations so labels sit cleanly outside the box.
 LOOP_LABEL_SIDE: Dict[str, str] = {
@@ -92,7 +92,7 @@ _PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]*\)\s*$")
 
 def readable_label_color(route_code: str) -> str:
     """Return a high-contrast text color matching ``route_code`` on white."""
-    return LINE_LABEL_TEXT_COLOR.get(route_code, "#1E293B")
+    return LINE_LABEL_TEXT_COLOR.get(route_code, COLOR_TEXT_LABEL)
 
 
 def compact_station_name(name: str, keep_qualifier: bool = False) -> str:
@@ -111,11 +111,7 @@ def compact_station_name(name: str, keep_qualifier: bool = False) -> str:
     return name
 
 
-# Bounding box covering the full CTA rail network with comfortable padding.
-MAP_LAT_MIN = 41.705
-MAP_LAT_MAX = 42.088
-MAP_LON_MIN = -87.925
-MAP_LON_MAX = -87.585
+# Bounding box constants (MAP_LAT_MIN/MAX, MAP_LON_MIN/MAX) are imported from cta_config.py.
 
 # All active CTA 'L' stations with approximate real-world lat/lon and parent map IDs.
 STATIONS: Tuple[CTAStation, ...] = (
@@ -372,9 +368,7 @@ LINE_POLYLINES: Dict[str, List[List[Tuple[float, float]]]] = {
     for code, segments in LINE_TRACKS.items()
 }
 
-# Loop rectangle center & virtual corner / Y-merge anchors for octilinear tracks.
-LOOP_CENTER_LAT = 41.8809
-LOOP_CENTER_LON = -87.6282
+# Loop rectangle center (LOOP_CENTER_LAT/LON from cta_config.py) & virtual corner / Y-merge anchors.
 
 VIRTUAL_NODES: Dict[str, Tuple[float, float]] = {
     "_LOOP_NW":     (41.8872, -87.6362),  # Lake & Wells junction tower

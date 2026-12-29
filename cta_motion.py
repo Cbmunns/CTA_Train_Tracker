@@ -24,9 +24,39 @@ import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from cta_api import TrainPosition, train_key
-from cta_geometry import (
+from cta_config import (
+    ANTI_PASS_BEHIND_EPS_MILES,
     AT_STATION_MILES,
+    BRAKE_SAFETY_FACTOR,
+    CATCHUP_HORIZON_SEC,
+    DELAYED_CRUISE_FACTOR,
+    DELAYED_EXPIRED_ETA_MIN_MPH,
+    DELAYED_MIN_CRUISE_FACTOR,
+    DELTA_DEADBAND_MILES,
+    ETA_BUFFER_FACTOR,
+    ETA_CATCHUP_DELTA_MAX_MILES,
+    ETA_EXPIRED_DELTA_FAST_MAX_MILES,
+    ETA_SPEED_HYSTERESIS_MPH,
+    HARD_RESET_GAP_MILES,
+    INIT_SPEED_FRACTION,
+    LEAD_PASS_BUFFER_MILES,
+    MAX_ACCEL_MPH_PER_SEC,
+    MAX_DT_SECONDS,
+    MAX_TOP_SPEED_MPH,
+    MIN_CRUISE_MPH,
+    MIN_TRACK_EDGE_MILES,
     MOVEMENT_EPS_DEG,
+    MOVE_WINDOW_SECONDS,
+    NORMAL_CRUISE_MPH,
+    STATION_STOP_EPS_MILES,
+    TRIM_FAR_LEAD_MILES,
+    TRIM_GENTLE_ETA_THRESHOLD_SEC,
+    TRIM_HORIZON_SEC,
+    TRIM_SOFT_FLOOR_FAR_FACTOR,
+    TRIM_SOFT_FLOOR_NEAR_FACTOR,
+    TRIM_SOFT_LEAD_MILES,
+)
+from cta_geometry import (
     bearing_degrees,
     haversine_miles,
     infer_track_direction_sign,
@@ -35,29 +65,17 @@ from cta_geometry import (
 from cta_network import LINE_TRACKS, STATION_BY_ID
 
 # ---------------------------------------------------------------------------
-# Physical Kinematics Constants (real-world miles & seconds)
+# Derived Unit-Conversion Constants (base parameters live in cta_config.py)
 # ---------------------------------------------------------------------------
 _MPH_TO_MPS = 1.0 / 3600.0
-
-MAX_ACCEL_MPH_PER_SEC = 2.8       # Linear accel / decel ramp (~0->28 mph in 10s)
 MAX_ACCEL_MPS2 = MAX_ACCEL_MPH_PER_SEC * _MPH_TO_MPS
 
-NORMAL_CRUISE_MPH = 32.0          # Typical CTA 'L' cruising speed
-MAX_TOP_SPEED_MPH = 55.0          # CTA top speed for closing gaps between stops
-MIN_CRUISE_MPH = 12.0             # Minimum gentle cruise speed when padding ETA
-
-STATION_STOP_EPS_MILES = 0.0002   # ~1 ft snap tolerance when holding at a gate
-MAX_DT_SECONDS = 0.25             # Clamp frame delta so pauses never jump trains
-HARD_RESET_GAP_MILES = 3.5        # Re-anchor only on true teleport / new run
-LEAD_PASS_BUFFER_MILES = 0.05     # Max lead ahead of faster-updating chasing train
-MOVE_WINDOW_SECONDS = 180.0       # Rolling window for comparing update frequency
-
-# Internal kinematic pacing parameters
-_BRAKE_SAFETY_FACTOR = 0.88       # Ensures smooth linear decel to 0 mph right at gate_s
-_ETA_BUFFER_FACTOR = 1.15         # Slight buffer above raw ETA speed to stay ahead of lag
-_DELTA_DEADBAND_MILES = 0.005     # Deadband around 0.00 mi offset vs last true GPS
-_CATCHUP_HORIZON_SEC = 8.0        # Target horizon for closing lag behind true GPS
-_TRIM_HORIZON_SEC = 10.0          # Target horizon for trimming lead ahead of true GPS
+# Internal aliases kept for clarity & compatibility
+_BRAKE_SAFETY_FACTOR = BRAKE_SAFETY_FACTOR
+_ETA_BUFFER_FACTOR = ETA_BUFFER_FACTOR
+_DELTA_DEADBAND_MILES = DELTA_DEADBAND_MILES
+_CATCHUP_HORIZON_SEC = CATCHUP_HORIZON_SEC
+_TRIM_HORIZON_SEC = TRIM_HORIZON_SEC
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +152,7 @@ def _build_track_geometries() -> Dict[Tuple[str, int], TrackSegmentGeometry]:
             for i in range(len(seq) - 1):
                 a = STATION_BY_ID[seq[i]]
                 b = STATION_BY_ID[seq[i + 1]]
-                dist = max(0.01, haversine_miles(a.lat, a.lon, b.lat, b.lon))
+                dist = max(MIN_TRACK_EDGE_MILES, haversine_miles(a.lat, a.lon, b.lat, b.lon))
                 cum.append(cum[-1] + dist)
                 bearings.append(bearing_degrees(a.lat, a.lon, b.lat, b.lon))
             geoms[(code, seg_idx)] = TrackSegmentGeometry(
@@ -399,7 +417,7 @@ class SmoothMotionController:
                     init_speed_mps = (
                         0.0
                         if (tr.is_delayed or tr.is_approaching)
-                        else min(NORMAL_CRUISE_MPH * _MPH_TO_MPS, math.sqrt(2.0 * MAX_ACCEL_MPS2 * max(0.0, rem_to_gate))) * 0.6
+                        else min(NORMAL_CRUISE_MPH * _MPH_TO_MPS, math.sqrt(2.0 * MAX_ACCEL_MPS2 * max(0.0, rem_to_gate))) * INIT_SPEED_FRACTION
                     )
                     init_phase = "Cruising" if init_speed_mps > 0.0 else "Accelerating"
 
@@ -555,7 +573,7 @@ class SmoothMotionController:
                     # Only trigger for a train closing from behind (or already pushing lead).
                     closing_from_behind = (
                         chaser.key in lead.active_pushers
-                        or (chaser.s_miles - lead.s_miles) * dir_sign <= 0.02
+                        or (chaser.s_miles - lead.s_miles) * dir_sign <= ANTI_PASS_BEHIND_EPS_MILES
                     )
                     if not closing_from_behind:
                         continue
@@ -592,8 +610,8 @@ class SmoothMotionController:
         if remaining <= STATION_STOP_EPS_MILES:
             return 0.0, "Holding"
 
-        base_mph = NORMAL_CRUISE_MPH * (0.45 if state.is_delayed else 1.0)
-        min_floor = MIN_CRUISE_MPH * (0.55 if state.is_delayed else 1.0)
+        base_mph = NORMAL_CRUISE_MPH * (DELAYED_CRUISE_FACTOR if state.is_delayed else 1.0)
+        min_floor = MIN_CRUISE_MPH * (DELAYED_MIN_CRUISE_FACTOR if state.is_delayed else 1.0)
         desired_mph = base_mph
         reason = "Cruising"
 
@@ -607,9 +625,9 @@ class SmoothMotionController:
         if state.arrival_time is not None:
             eta_sec = (state.arrival_time - now).total_seconds()
             if eta_sec <= 0.0:
-                if delta_miles <= 0.05:
+                if delta_miles <= ETA_EXPIRED_DELTA_FAST_MAX_MILES:
                     # Behind/near true & ETA expired: move briskly up to top speed to hold at gate.
-                    desired_mph = MAX_TOP_SPEED_MPH if not state.is_delayed else max(base_mph, 24.0)
+                    desired_mph = MAX_TOP_SPEED_MPH if not state.is_delayed else max(base_mph, DELAYED_EXPIRED_ETA_MIN_MPH)
                     reason = "Catching up"
                 else:
                     # ETA expired while ahead of stale true GPS: cruise gently to the gate
@@ -619,10 +637,10 @@ class SmoothMotionController:
             else:
                 effective_time = max(1.0, eta_sec)
                 eta_needed_mph = (remaining / effective_time) * 3600.0 * _ETA_BUFFER_FACTOR
-                if eta_needed_mph > base_mph + 2.0 and delta_miles <= 0.12:
+                if eta_needed_mph > base_mph + ETA_SPEED_HYSTERESIS_MPH and delta_miles <= ETA_CATCHUP_DELTA_MAX_MILES:
                     desired_mph = max(desired_mph, min(MAX_TOP_SPEED_MPH, eta_needed_mph))
                     reason = "Catching up"
-                elif eta_needed_mph < base_mph - 2.0:
+                elif eta_needed_mph < base_mph - ETA_SPEED_HYSTERESIS_MPH:
                     desired_mph = max(min_floor, min(desired_mph, eta_needed_mph))
                     reason = "Padding"
 
@@ -635,21 +653,27 @@ class SmoothMotionController:
             reason = "Catching up"
         elif delta_miles > _DELTA_DEADBAND_MILES and (eta_sec is None or eta_sec > 0.0):
             # Ahead of true GPS while ETA is still active: smoothly pull cruise speed
-            # down toward 0 delta. When far ahead (> 0.25 mi), drop to a gentle creep
-            # (6 mph) so true position catches back up cleanly without freezing mid-track.
+            # down toward 0 delta. When far ahead (> TRIM_FAR_LEAD_MILES), drop to a gentle
+            # creep so true position catches back up cleanly without freezing mid-track.
             lead = delta_miles
             pull_mph = (lead / _TRIM_HORIZON_SEC) * 3600.0
             trim_target = desired_mph - pull_mph
-            if lead > 0.12:
-                soft_floor = min_floor * (0.5 if lead > 0.25 else 0.75)
+            if lead > TRIM_SOFT_LEAD_MILES:
+                soft_floor = min_floor * (
+                    TRIM_SOFT_FLOOR_FAR_FACTOR if lead > TRIM_FAR_LEAD_MILES else TRIM_SOFT_FLOOR_NEAR_FACTOR
+                )
                 desired_mph = max(soft_floor, min(base_mph - pull_mph, trim_target))
                 reason = "Padding"
-            elif eta_sec is None or eta_sec > 45.0:
+            elif eta_sec is None or eta_sec > TRIM_GENTLE_ETA_THRESHOLD_SEC:
                 desired_mph = max(min_floor, trim_target)
                 if desired_mph < base_mph - 1.5:
                     reason = "Padding"
 
-        hard_floor = min_floor * 0.5 if (delta_miles > 0.25 and (eta_sec is None or eta_sec > 0.0)) else min_floor
+        hard_floor = (
+            min_floor * TRIM_SOFT_FLOOR_FAR_FACTOR
+            if (delta_miles > TRIM_FAR_LEAD_MILES and (eta_sec is None or eta_sec > 0.0))
+            else min_floor
+        )
         desired_mph = max(hard_floor, min(MAX_TOP_SPEED_MPH, desired_mph))
         return desired_mph * _MPH_TO_MPS, reason
 

@@ -29,6 +29,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from cta_config import DUE_THRESHOLD_SECONDS
 from cta_data import (
     ALL_ROUTE_CODES,
     CTA_LINES,
@@ -166,7 +167,7 @@ def format_arrival_countdown(
     delta_sec = int(round((arrival_time - now).total_seconds()))
     clock_str = arrival_time.strftime("%H:%M:%S")
 
-    if is_approaching or delta_sec <= 30:
+    if is_approaching or delta_sec <= DUE_THRESHOLD_SECONDS:
         suffix = "Due" if delta_sec <= 0 else f"Due ({delta_sec}s)"
     elif delta_sec < 60:
         suffix = f"in {delta_sec}s"
