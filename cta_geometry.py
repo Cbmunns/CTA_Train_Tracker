@@ -34,6 +34,8 @@ _CHICAGO_COS_LAT = math.cos(math.radians(41.88))
 
 # Real-world distance radius defining when a train is considered "at" a station.
 AT_STATION_MILES = 0.02
+# Coordinate delta (~1 m) above which a train's reported GPS is treated as moved.
+MOVEMENT_EPS_DEG = 1e-5
 
 
 def get_display_latlon(node_id: str) -> Tuple[float, float]:

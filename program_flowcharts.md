@@ -169,7 +169,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     subgraph Import["Module Import Precomputation (cta_geometry.py)"]
-        A1["Load LINE_TRACKS, DISPLAY_COORDS, VIRTUAL_NODES, DISPLAY_TRACK_SEQUENCES"] --> A2["Build _REAL_TRACK_EDGES, _REAL_EDGE_BEARINGS, _REAL_EDGE_MILES (AT_STATION_MILES = 0.02)"]
+        A1["Load LINE_TRACKS, DISPLAY_COORDS, VIRTUAL_NODES, DISPLAY_TRACK_SEQUENCES"] --> A2["Build _REAL_TRACK_EDGES, _REAL_EDGE_BEARINGS, _REAL_EDGE_MILES (AT_STATION_MILES=0.02, MOVEMENT_EPS_DEG=1e-5)"]
         A2 --> A3["Build _REAL_TO_DISPLAY_SLICE monotonic map for Loop-safe O(1) lookup"]
         A3 --> A4["validate_map_data() guards topology, Y-merges, and arrow definitions"]
     end
@@ -207,12 +207,12 @@ flowchart TD
     subgraph Sync["sync_trains() (on poll arrival or Smooth toggle)"]
         A1["Match each train via match_train_to_real_segment() -> verified_s"] --> A2["Lookup TrackSegmentGeometry (precomputed cumulative miles)"]
         A2 --> A3["_infer_direction_sign(+1 or -1) from heading + unambiguous next_station_id"]
-        A3 --> A4["_resolve_gate_station(): immediate next station; unlocks only strictly > AT_STATION_MILES (0.02 mi) past"]
+        A3 --> A4["_resolve_gate_station(): symmetric +/-0.02 mi at-station check on both edge ends"]
         A4 --> A5{"Existing state on same route/seg/dir within 3.5 mi?"}
-        A5 -- "No (new or hard reset)" --> A6{"initialize_at_eta?"}
+        A5 -- "No (new or hard reset)" --> A6{"initialize_at_eta and gate ahead?"}
         A6 -- "Yes" --> A7["estimate_eta_position() clamped in [verified_s, gate_s]"]
         A6 -- "No" --> A8["start_s = verified_s"]
-        A7 --> A9["Init SmoothTrainState (last_lat/lon, last_moved_at, move_times)"]
+        A7 --> A9["Init SmoothTrainState (seeded from movement_timestamps if toggling Smooth On)"]
         A8 --> A9
         A5 -- "Yes (keep smoothly)" --> A10["Check coord movement (> 1e-5 deg); prune move_times (180s window)"]
         A10 --> A11{"Moved AND verified_s > gate_s + 0.02 mi AND new gate ahead?"}
@@ -225,7 +225,7 @@ flowchart TD
     end
 
     subgraph Step["step_all(dt_seconds, now) (every ~16 ms frame)"]
-        B1["Clamp dt to [0, 0.25s]; compute _compute_anti_pass_ceilings()"] --> B1B{"Chaser behind updates more often & more recently?"}
+        B1["Clamp dt to [0, 0.25s]; compute _compute_anti_pass_ceilings() (precomputed 180s cutoff)"] --> B1B{"Chaser behind updates more often AND chaser_cap > lead.gate_s?"}
         B1B -- "Yes" --> B1C["Rule 2: eff_gate = min(track_end, max(gate_s, chaser.s + 0.05 mi))"]
         B1B -- "No" --> B1D["Rule 1: eff_gate = gate_s (strictly held at station)"]
         B1C --> B2["Compute remaining = (eff_gate - s_miles) * dir_sign"]
@@ -316,7 +316,7 @@ flowchart TD
 
         A12 --> A13["If train selected: _draw_selected_station_highlights() (blue nearest, green next)"]
         A13 --> A14["Project visible trains (Smooth match or _train_seg_cache) onto lane"]
-        A14 --> A14B["If show_bunching: _draw_bunching_highlights() neon yellow + outward arrow (real GPS only)"]
+        A14 --> A14B["If show_bunching: _draw_bunching_highlights() via _bunched_edge_geom_cache + _draw_route_stroke()"]
         A14B --> A15["find_overlapping_same_line_indices() grouped by route (squared distance)"]
         A15 --> A16["_draw_train_marker(): full dot or 1.5x right-side half-circle + 1.5x G/Y/R moved arrow"]
         A16 --> A17["Apply _ring_style() (sel/hov > holding > delayed); zoom >= 2.2 last-moved age counter"]
@@ -325,13 +325,13 @@ flowchart TD
     end
 
     subgraph Bunching["Real-GPS Bunching State Machine (_update_bunching_state)"]
-        K1["On poll arrival: match real (lat, lon, heading) ignoring Smooth Mode"] --> K2["find_bunched_edge_details(): within +/- 0.02 mi counts on both adjacent edges"]
+        K1["On poll arrival: match real (lat, lon, heading) ignoring Smooth Mode"] --> K2["find_bunched_edge_details(): +/-0.02 mi node adjacency; suppress same-node departing double-count"]
         K2 --> K3{"Directed edge already in _active_bunched_edges?"}
         K3 -- "No (novel event)" --> K4["Raise flag; increment _edge_bunching_counts[dir_edge]"]
         K4 --> K5["Order trains forward->rear; increment _train_pair_bunching_counts[(fwd, rear)]"]
         K3 -- "Yes (still active)" --> K6["Keep flag raised (do not double-count)"]
         K2 -- "Edge cleared (< 2 trains)" --> K7["Clear flag so next bunching event can retrigger"]
-        K5 --> K8["Update Bunching Log (XE · YP) button & popup; click row to focus/zoom map"]
+        K5 --> K8["Update Bunching Log (XE · YP) & popup; click row jumps via display coords & syncs sidebar"]
         K6 --> K8
         K7 --> K8
     end

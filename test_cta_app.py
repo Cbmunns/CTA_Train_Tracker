@@ -1524,9 +1524,15 @@ class TestSmoothModeMotion(unittest.TestCase):
         # Brown Line has 40460 (Merchandise Mart) at index 18 AND index 27
         self.assertEqual(geom.station_ids[18], "40460")
         self.assertEqual(geom.station_ids[27], "40460")
-        # Stale next_station_id="40460" just past index 18 must NOT unlock index 27!
-        gate_idx, _gs, gate_sid = _resolve_gate_station(
+        # Within +/-0.02 mi of index 18 -> still AT Merchandise Mart (18), not unlocked!
+        gate_at, _gs_at, _sid_at = _resolve_gate_station(
             geom, edge_idx=18, verified_s=geom.station_s[18] + 0.02,
+            dir_sign=+1, next_station_id="40460",
+        )
+        self.assertEqual(gate_at, 18)
+        # Strictly past index 18 (> 0.02 mi): stale next_station_id="40460" must NOT unlock index 27!
+        gate_idx, _gs, gate_sid = _resolve_gate_station(
+            geom, edge_idx=18, verified_s=geom.station_s[18] + 0.03,
             dir_sign=+1, next_station_id="40460",
         )
         self.assertEqual(gate_idx, 19)
@@ -1962,11 +1968,12 @@ class TestSmoothModeMotion(unittest.TestCase):
         self.assertEqual(gate_idx, idx_sox)
         self.assertEqual(gate_sid, "40190")
 
-        # At Sox-35th (0.00 mi) or within +/-0.02 mi (e.g. +0.01 mi) -> still AT Sox-35th!
-        for offset in (0.0, 0.01):
+        # At Sox-35th (0.00 mi) or within +/-0.02 mi (e.g. +0.01 mi) -> still AT Sox-35th
+        # regardless of whether match_train_to_real_segment chose edge idx_cermak or idx_sox!
+        for e_test, offset in ((idx_cermak, 0.0), (idx_cermak, 0.01), (idx_sox, 0.0), (idx_sox, 0.01)):
             gate_idx_at, _gs_at, gate_sid_at = _resolve_gate_station(
                 geom,
-                edge_idx=idx_cermak,
+                edge_idx=e_test,
                 verified_s=sox_s + offset,
                 dir_sign=+1,
                 next_station_id="41230",
@@ -1975,15 +1982,16 @@ class TestSmoothModeMotion(unittest.TestCase):
             self.assertEqual(gate_sid_at, "40190")
 
         # Strictly AFTER Sox-35th (> +0.02 mi) -> gate advances to 47th.
-        gate_idx2, _gs2, gate_sid2 = _resolve_gate_station(
-            geom,
-            edge_idx=idx_cermak,
-            verified_s=sox_s + 0.03,
-            dir_sign=+1,
-            next_station_id="41230",
-        )
-        self.assertEqual(gate_idx2, idx_sox + 1)
-        self.assertEqual(gate_sid2, "41230")
+        for e_test in (idx_cermak, idx_sox):
+            gate_idx2, _gs2, gate_sid2 = _resolve_gate_station(
+                geom,
+                edge_idx=e_test,
+                verified_s=sox_s + 0.03,
+                dir_sign=+1,
+                next_station_id="41230",
+            )
+            self.assertEqual(gate_idx2, idx_sox + 1)
+            self.assertEqual(gate_sid2, "41230")
 
         # End-to-end: train holding at Sox-35th receiving a poll AT Sox-35th stays held!
         t_hold_chk = datetime(2026, 12, 29, 11, 55, 0)
@@ -2050,16 +2058,16 @@ class TestSmoothModeMotion(unittest.TestCase):
         # Advance lead to hold right at Sox-35th with NO movement update; chaser updates twice!
         t1 = now + timedelta(seconds=15)
         chaser_mid = self._make_red_train(
-            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.85,
-            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.85,
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.98,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.98,
             next_sid="40190",
-            prdt=t1, arr_t=t1 + timedelta(seconds=25),
+            prdt=t1, arr_t=t1 + timedelta(seconds=5),
             heading=180.0, run_number="802",
         )
         ctrl.sync_trains([lead_tr, chaser_mid], t1)
-        for i in range(25):
+        for i in range(60):
             ctrl.step_all(0.2, t1 + timedelta(seconds=i * 0.2))
-        # Chaser is still behind Sox-35th - 0.05 mi -> lead must NOT leave Sox-35th yet!
+        # Chaser is also gated at Sox-35th (cannot pass Sox-35th yet) -> lead MUST stay held at Sox-35th!
         self.assertLessEqual(ctrl.get_state("red:801").s_miles, sox_s + STATION_STOP_EPS_MILES)
 
         # Chaser updates past Sox-35th onto [Sox-35th, 47th] while lead stays unmoved
@@ -2151,6 +2159,15 @@ class TestSmoothModeMotion(unittest.TestCase):
                 ("red", 0, e_idx, 0.4, fwd),
             ]),
             [],
+        )
+        # Two trains BOTH sitting at the exact same intermediate station node do NOT
+        # double-trigger both incoming and departing edges (incoming edge only!).
+        self.assertEqual(
+            find_bunched_edges([
+                ("red", 0, e_idx - 1, 1.0, fwd),
+                ("red", 0, e_idx, 0.0, fwd),
+            ]),
+            [("red", 0, e_idx - 1)],
         )
 
         # 4. End-to-end GUI check: neon yellow highlight, pointer arrow, and toolbar toggle
@@ -2271,14 +2288,17 @@ class TestSmoothModeMotion(unittest.TestCase):
             self.assertAlmostEqual(app.center_lat, (la + lb) * 0.5, places=4)
             self.assertAlmostEqual(app.center_lon, (lo + lo_b) * 0.5, places=4)
 
-            # Clicking train pair centers on the pair and selects forward train
+            # Clicking train pair centers on rendered display midpoint and selects forward train
             app.zoom = 1.0
             app.center_lat = 41.95
             app.selected_train_key = None
             app._focus_train_pair(pair_key)
             self.assertGreaterEqual(app.zoom, 4.5)
             self.assertEqual(app.selected_train_key, "red:802")
-            self.assertAlmostEqual(app.center_lat, (t_a.snapped_lat + t_b.snapped_lat) * 0.5, places=4)
+            da_lat, da_lon = app._train_display_latlon(t_a)
+            db_lat, db_lon = app._train_display_latlon(t_b)
+            self.assertAlmostEqual(app.center_lat, (da_lat + db_lat) * 0.5, places=4)
+            self.assertAlmostEqual(app.center_lon, (da_lon + db_lon) * 0.5, places=4)
 
             app._reset_bunching_counts()
             self.assertEqual(app._edge_bunching_counts, {})

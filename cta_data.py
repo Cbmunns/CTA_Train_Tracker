@@ -6,6 +6,7 @@ See ``cta_network.py`` for static lines/stations/track definitions and
 
 from cta_geometry import (
     AT_STATION_MILES,
+    MOVEMENT_EPS_DEG,
     RoundedPolyline,
     bearing_degrees,
     compass_label,
@@ -82,6 +83,7 @@ __all__ = [
     "MAP_LAT_MIN",
     "MAP_LON_MAX",
     "MAP_LON_MIN",
+    "MOVEMENT_EPS_DEG",
     "RoundedPolyline",
     "STATIONS",
     "STATIONS_BY_ROUTE",

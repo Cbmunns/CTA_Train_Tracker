@@ -19,12 +19,18 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from cta_api import TrainPosition, train_key
-from cta_geometry import AT_STATION_MILES, bearing_degrees, haversine_miles, match_train_to_real_segment
+from cta_geometry import (
+    AT_STATION_MILES,
+    MOVEMENT_EPS_DEG,
+    bearing_degrees,
+    haversine_miles,
+    match_train_to_real_segment,
+)
 from cta_network import LINE_TRACKS, STATION_BY_ID
 
 # ---------------------------------------------------------------------------
@@ -43,7 +49,6 @@ STATION_STOP_EPS_MILES = 0.0002   # ~1 ft snap tolerance when holding at a gate
 MAX_DT_SECONDS = 0.25             # Clamp frame delta so pauses never jump trains
 HARD_RESET_GAP_MILES = 3.5        # Re-anchor only on true teleport / new run
 LEAD_PASS_BUFFER_MILES = 0.05     # Max lead ahead of faster-updating chasing train
-MOVEMENT_EPS_DEG = 1e-5           # ~1m threshold to treat lat/lon as moved
 MOVE_WINDOW_SECONDS = 180.0       # Rolling window for comparing update frequency
 
 # Internal kinematic pacing parameters
@@ -219,21 +224,30 @@ def _resolve_gate_station(
 ) -> Tuple[int, float, str]:
     """Return the immediate next station gate ahead of ``verified_s``.
 
-    Trains may NEVER skip past a station until their last-moved location
-    confirms them strictly after that station (more than ``AT_STATION_MILES``,
-    0.02 mi, past the station). ``next_station_id`` and ``max_station_skip`` are
-    accepted for compatibility.
+    Rule 1: Trains may NEVER pass a station until their last-moved location is
+    strictly past that station's ``±AT_STATION_MILES`` (0.02 mi) zone.
+    Consistent regardless of which adjacent edge ``match_train_to_real_segment``
+    selected near a station boundary. ``next_station_id`` and ``max_station_skip``
+    are accepted for compatibility.
     """
     _ = (next_station_id, max_station_skip)
     last_idx = len(geom.station_ids) - 1
     if dir_sign >= 0:
-        idx = min(last_idx, edge_idx + 1)
-        if idx < last_idx and (verified_s - geom.station_s[idx]) > AT_STATION_MILES:
-            idx += 1
+        # If still within ±0.02 mi of an intermediate start node, train is AT that station.
+        if edge_idx > 0 and (verified_s - geom.station_s[edge_idx]) <= AT_STATION_MILES:
+            idx = edge_idx
+        else:
+            idx = min(last_idx, edge_idx + 1)
+            if idx < last_idx and (verified_s - geom.station_s[idx]) > AT_STATION_MILES:
+                idx += 1
     else:
-        idx = max(0, edge_idx)
-        if idx > 0 and (geom.station_s[idx] - verified_s) > AT_STATION_MILES:
-            idx -= 1
+        end_idx = min(last_idx, edge_idx + 1)
+        if end_idx < last_idx and (geom.station_s[end_idx] - verified_s) <= AT_STATION_MILES:
+            idx = end_idx
+        else:
+            idx = max(0, edge_idx)
+            if idx > 0 and (geom.station_s[idx] - verified_s) > AT_STATION_MILES:
+                idx -= 1
     return idx, geom.station_s[idx], geom.station_ids[idx]
 
 
@@ -328,6 +342,7 @@ class SmoothMotionController:
         trains: Sequence[TrainPosition],
         now: datetime,
         initialize_at_eta: bool = False,
+        movement_timestamps: Optional[Dict[str, datetime]] = None,
     ) -> None:
         """Ingest a fresh real-time poll (or initialize Smooth Mode).
 
@@ -335,6 +350,7 @@ class SmoothMotionController:
         causing sudden position jumps or velocity discontinuities.
         """
         active_keys = set()
+        move_cutoff = now - timedelta(seconds=MOVE_WINDOW_SECONDS)
 
         for tr in trains:
             key = _train_key(tr)
@@ -366,7 +382,7 @@ class SmoothMotionController:
 
             if not can_keep:
                 start_s = verified_s
-                if initialize_at_eta:
+                if initialize_at_eta and (gate_s - verified_s) * dir_sign > 0.0:
                     start_s = estimate_eta_position(
                         verified_s=verified_s,
                         gate_s=gate_s,
@@ -378,7 +394,10 @@ class SmoothMotionController:
                 rem_to_gate = (gate_s - start_s) * dir_sign
                 holding_sid = gate_sid if rem_to_gate <= STATION_STOP_EPS_MILES else None
                 if holding_sid is not None:
-                    start_s = gate_s
+                    # Clamp to gate_s when approaching, but never snap backward if
+                    # verified_s is already within +0.02 mi past the gate station.
+                    if rem_to_gate >= -STATION_STOP_EPS_MILES:
+                        start_s = gate_s
                     init_speed_mps = 0.0
                     init_phase = "Holding"
                 else:
@@ -390,6 +409,12 @@ class SmoothMotionController:
                     )
                     init_phase = "Cruising" if init_speed_mps > 0.0 else "Accelerating"
 
+                init_moved_at = (
+                    movement_timestamps.get(key, now)
+                    if movement_timestamps is not None
+                    else now
+                )
+                init_moves = [init_moved_at] if init_moved_at >= move_cutoff else []
                 state = SmoothTrainState(
                     key=key,
                     route_code=tr.route_code,
@@ -409,8 +434,8 @@ class SmoothMotionController:
                     phase=init_phase,
                     last_lat=tr.lat,
                     last_lon=tr.lon,
-                    last_moved_at=now,
-                    move_times=[now],
+                    last_moved_at=init_moved_at,
+                    move_times=init_moves,
                 )
                 self._states[key] = state
             else:
@@ -423,10 +448,7 @@ class SmoothMotionController:
                 existing.is_delayed = tr.is_delayed
 
                 # Prune rolling movement history relative to current observation time.
-                existing.move_times = [
-                    ts for ts in existing.move_times
-                    if (now - ts).total_seconds() <= MOVE_WINDOW_SECONDS
-                ]
+                existing.move_times = [ts for ts in existing.move_times if ts >= move_cutoff]
                 moved = (
                     abs(tr.lat - existing.last_lat) > MOVEMENT_EPS_DEG
                     or abs(tr.lon - existing.last_lon) > MOVEMENT_EPS_DEG
@@ -463,24 +485,21 @@ class SmoothMotionController:
             self._results.pop(stale_key, None)
 
     @staticmethod
-    def _recent_move_count(state: SmoothTrainState, now: datetime) -> int:
-        return sum(
-            1 for ts in state.move_times
-            if (now - ts).total_seconds() <= MOVE_WINDOW_SECONDS
-        )
+    def _recent_move_count(state: SmoothTrainState, cutoff: datetime) -> int:
+        return sum(1 for ts in state.move_times if ts >= cutoff)
 
     def _updates_more_often(
         self,
         chaser: SmoothTrainState,
         lead: SmoothTrainState,
-        now: datetime,
+        cutoff: datetime,
     ) -> bool:
         """Return True when ``chaser`` has moved more recently and more often than ``lead``."""
         if chaser.last_moved_at is None or lead.last_moved_at is None:
             return False
         if chaser.last_moved_at <= lead.last_moved_at:
             return False
-        return self._recent_move_count(chaser, now) > self._recent_move_count(lead, now)
+        return self._recent_move_count(chaser, cutoff) > self._recent_move_count(lead, cutoff)
 
     def _compute_anti_pass_ceilings(
         self,
@@ -488,26 +507,56 @@ class SmoothMotionController:
     ) -> Dict[str, Tuple[float, Optional[float]]]:
         """Compute ``(effective_gate_s, chaser_speed_mps)`` for each train.
 
-        If a chasing train behind a held train is updating more often and about
-        to pass it, the lead train may move past its current station gate, but
-        at most ``LEAD_PASS_BUFFER_MILES`` (0.05 mi) ahead of the chasing train
-        until the lead train's own last-moved location updates.
+        Rule 2: If a chasing train behind a held train is updating more often
+        AND can actually pass the lead train's current station (its own gate is
+        strictly ahead of ``lead.gate_s_miles``), the lead train may move past
+        its current station gate by at most ``LEAD_PASS_BUFFER_MILES`` (0.05 mi)
+        ahead of the chasing train until the lead train's own location updates.
         """
         by_track: Dict[Tuple[str, int, int], List[SmoothTrainState]] = {}
         for st in self._states.values():
             by_track.setdefault((st.route_code, st.seg_idx, st.dir_sign), []).append(st)
 
+        cutoff = now - timedelta(seconds=MOVE_WINDOW_SECONDS)
         ceilings: Dict[str, Tuple[float, Optional[float]]] = {}
         for (route_code, seg_idx, dir_sign), group in by_track.items():
+            if len(group) < 2:
+                st0 = group[0]
+                st0.active_pushers.clear()
+                st0.push_limit_s_miles = None
+                ceilings[st0.key] = (st0.gate_s_miles, None)
+                continue
+
             geom = TRACK_GEOMETRIES.get((route_code, seg_idx))
             max_s = geom.total_miles if geom is not None else float("inf")
+            group_keys = {st.key for st in group}
+            move_counts = {st.key: self._recent_move_count(st, cutoff) for st in group}
+
             for lead in group:
+                # Prune any pushers that left the track/feed.
+                lead.active_pushers.intersection_update(group_keys)
                 eff_gate = lead.gate_s_miles
                 pusher_speed: Optional[float] = None
+                lead_moves = move_counts[lead.key]
+                lead_moved_at = lead.last_moved_at
+
                 for chaser in group:
                     if chaser.key == lead.key:
                         continue
-                    if not self._updates_more_often(chaser, lead, now):
+                    if (
+                        lead_moved_at is None
+                        or chaser.last_moved_at is None
+                        or chaser.last_moved_at <= lead_moved_at
+                        or move_counts[chaser.key] <= lead_moves
+                    ):
+                        continue
+                    # Chaser must actually be cleared to pass lead's held station.
+                    chaser_cap = (
+                        chaser.push_limit_s_miles
+                        if chaser.push_limit_s_miles is not None
+                        else chaser.gate_s_miles
+                    )
+                    if (chaser_cap - lead.gate_s_miles) * dir_sign <= STATION_STOP_EPS_MILES:
                         continue
                     # Only trigger for a train closing from behind (or already pushing lead).
                     closing_from_behind = (
@@ -522,6 +571,7 @@ class SmoothMotionController:
                         if (push_s - eff_gate) * dir_sign > 0.0:
                             eff_gate = push_s
                             pusher_speed = chaser.speed_mps
+
                 lead.push_limit_s_miles = (
                     eff_gate
                     if (eff_gate - lead.gate_s_miles) * dir_sign > STATION_STOP_EPS_MILES

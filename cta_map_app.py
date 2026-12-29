@@ -7,8 +7,10 @@ Visual design:
 - Collision-free station labels (progressive Auto zoom tiers, 45-degree E/W labels,
   compact on-map names, Loop outside-edge rules, interactive Off-mode hover/pin).
 - Active live trains (scheduled runs strictly excluded) scaled up 25%, with
-  directional chevrons, 50% larger right-side half-circles when overlapping on the
-  same line, zoom-gated centered age counters, and highlight-only detail callouts.
+  1.5x G/Y/R last-moved-age arrows, 50% larger right-side half-circles when
+  overlapping on the same line, zoom-gated centered last-moved age counters,
+  real-GPS neon yellow Bunching highlights/arrows/counters, and obstacle-free
+  highlight-only detail callouts.
 
 Usage:
     python cta_map_app.py              # Live mode (prompts cleanly if credentials.py missing)
@@ -57,6 +59,7 @@ from cta_data import (
     MAP_LAT_MIN,
     MAP_LON_MAX,
     MAP_LON_MIN,
+    MOVEMENT_EPS_DEG,
     STATIONS,
     STATION_BY_ID,
     compass_label,
@@ -94,7 +97,6 @@ TRAIN_COUNTER_MIN_ZOOM = 2.2
 TRAIN_SIZE_SCALE = 1.25
 HALF_CIRCLE_SIZE_SCALE = 1.50
 ARROW_SIZE_SCALE = 1.50
-MOVEMENT_EPS_DEG = 1e-5  # ~1m threshold to treat reported lat/lon as moved
 _TRACK_DRAW_ORDER: Tuple[str, ...] = ("blue", "red", "y", "brn", "p", "g", "org", "pink")
 _CHICAGO_COS_LAT = math.cos(math.radians(41.88))
 
@@ -146,7 +148,7 @@ def find_overlapping_same_line_indices(
 
 
 def find_bunched_edge_details(
-    matches: List[Tuple[str, str, str, int, int, float, float]],
+    matches: List[Tuple[str, str, int, int, float, float]],
 ) -> Dict[Tuple[str, str, str], Tuple[Tuple[str, int, int], Set[str]]]:
     """Return active bunched directed edges mapped to ``(draw_ref, train_keys)``.
 
@@ -154,10 +156,15 @@ def find_bunched_edge_details(
     Bunching occurs when 2+ trains on the same line heading the same direction
     are both at or between the same station nodes. A train is considered **at**
     a station when within ``±AT_STATION_MILES`` (0.02 mi) of that station node,
-    counting toward both edges meeting that node.
+    counting toward both edges meeting that node. When all trains on a departing
+    edge ``(u, v)`` are still confined to the shared start node ``u`` and are
+    already bunched on the incoming edge ``(prev, u)``, ``(u, v)`` is suppressed
+    to prevent double-highlighting and double-counting at a single station.
     """
     edge_trains: Dict[Tuple[str, str, str], Set[str]] = {}
+    edge_past_start: Dict[Tuple[str, str, str], bool] = {}
     draw_refs: Dict[Tuple[str, str, str], Tuple[str, int, int]] = {}
+    incoming_edge: Dict[Tuple[str, str, str], Tuple[str, str, str]] = {}
 
     for t_key, code, seg_idx, edge_idx, t, aligned_hdg in matches:
         segs = LINE_TRACKS.get(code)
@@ -175,25 +182,50 @@ def find_bunched_edge_details(
             diff = abs(((fwd_brng - aligned_hdg + 180.0) % 360.0) - 180.0)
             dir_sign = 1 if diff <= 90.0 else -1
 
-        edges_here = [edge_idx]
         edge_miles = get_real_edge_miles(code, seg_idx, edge_idx)
-        if edge_miles is not None:
-            if t * edge_miles <= AT_STATION_MILES and edge_idx > 0:
-                edges_here.append(edge_idx - 1)
-            if (1.0 - t) * edge_miles <= AT_STATION_MILES and edge_idx + 1 < n_edges:
-                edges_here.append(edge_idx + 1)
+        dist_start = (t * edge_miles) if edge_miles is not None else float("inf")
+        dist_end = ((1.0 - t) * edge_miles) if edge_miles is not None else float("inf")
 
-        for e_idx in edges_here:
+        # List of (e_idx, past_directed_start_node)
+        edges_here: List[Tuple[int, bool]] = [
+            (edge_idx, (dist_start > AT_STATION_MILES) if dir_sign >= 0 else (dist_end > AT_STATION_MILES))
+        ]
+        if edge_miles is not None:
+            if dist_start <= AT_STATION_MILES and edge_idx > 0:
+                # At node seq[edge_idx]: end of edge_idx - 1 (past start if fwd, at start if rev)
+                edges_here.append((edge_idx - 1, dir_sign >= 0))
+            if dist_end <= AT_STATION_MILES and edge_idx + 1 < n_edges:
+                # At node seq[edge_idx + 1]: start of edge_idx + 1 (at start if fwd, past start if rev)
+                edges_here.append((edge_idx + 1, dir_sign < 0))
+
+        for e_idx, past_start in edges_here:
             a_id, b_id = seq[e_idx], seq[e_idx + 1]
-            dir_edge = (code, a_id, b_id) if dir_sign >= 0 else (code, b_id, a_id)
+            if dir_sign >= 0:
+                dir_edge = (code, a_id, b_id)
+                if e_idx > 0:
+                    incoming_edge.setdefault(dir_edge, (code, seq[e_idx - 1], a_id))
+            else:
+                dir_edge = (code, b_id, a_id)
+                if e_idx + 1 < n_edges:
+                    incoming_edge.setdefault(dir_edge, (code, seq[e_idx + 2], b_id))
             edge_trains.setdefault(dir_edge, set()).add(t_key)
+            if past_start:
+                edge_past_start[dir_edge] = True
             draw_refs.setdefault(dir_edge, (code, seg_idx, e_idx))
 
-    return {
-        dir_edge: (draw_refs[dir_edge], t_keys)
+    candidates = {
+        dir_edge: t_keys
         for dir_edge, t_keys in edge_trains.items()
         if len(t_keys) >= 2
     }
+    result: Dict[Tuple[str, str, str], Tuple[Tuple[str, int, int], Set[str]]] = {}
+    for dir_edge, t_keys in candidates.items():
+        if not edge_past_start.get(dir_edge, False):
+            prev_edge = incoming_edge.get(dir_edge)
+            if prev_edge is not None and t_keys.issubset(candidates.get(prev_edge, set())):
+                continue
+        result[dir_edge] = (draw_refs[dir_edge], t_keys)
+    return result
 
 
 def find_bunched_edges(
@@ -310,9 +342,14 @@ class CTAMapApp(tk.Tk):
         self._last_station_line_pos: Dict[str, Dict[str, Tuple[float, float]]] = {}
         self._static_visual_boxes: List[Tuple[float, float, float, float]] = []
         self._static_track_segs_by_route: Dict[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+        self._bunched_edge_geom_cache: Dict[
+            Tuple[str, int, int],
+            Tuple[List[int], Optional[Tuple[float, float, float, float]]],
+        ] = {}
         self._static_layer_key: Optional[Tuple[object, ...]] = None
         self._last_line_width: int = 3
         self._label_fonts: Dict[Tuple[int, bool], tkfont.Font] = {}
+        self._fit_after_id: Optional[str] = None
         self._tick_after_id: Optional[str] = None
 
         self._credentials_missing = not DEFAULT_CREDENTIALS_PATH.exists()
@@ -325,7 +362,7 @@ class CTAMapApp(tk.Tk):
 
         self._build_ui()
         self._bind_events()
-        self.after(150, self._fit_map_to_network)
+        self._fit_after_id = self.after(150, self._fit_map_to_network)
         self._tick_after_id = self.after(200, self._tick_loop)
 
     def destroy(self) -> None:
@@ -335,12 +372,14 @@ class CTAMapApp(tk.Tk):
             except tk.TclError:
                 pass
             self._bunching_win = None
-        if self._tick_after_id is not None:
-            try:
-                self.after_cancel(self._tick_after_id)
-            except tk.TclError:
-                pass
-            self._tick_after_id = None
+        for attr in ("_fit_after_id", "_tick_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
         super().destroy()
 
     def _get_label_font(self, size: int, bold: bool) -> tkfont.Font:
@@ -771,11 +810,27 @@ class CTAMapApp(tk.Tk):
         self._pair_last_edge.clear()
         self._refresh_bunching_log()
 
+    def _train_display_latlon(self, tr: TrainPosition) -> Tuple[float, float]:
+        """Return display-space (lat, lon) matching where ``tr`` renders on screen."""
+        seg_idx, edge_idx, t, _hdg = self._get_cached_seg_match(tr)
+        segs = LINE_TRACKS.get(tr.route_code)
+        if segs and 0 <= seg_idx < len(segs):
+            seq = segs[seg_idx]
+            if 0 <= edge_idx < len(seq) - 1:
+                la, lo = get_display_latlon(seq[edge_idx])
+                lb, lob = get_display_latlon(seq[edge_idx + 1])
+                return (la + (lb - la) * t, lo + (lob - lo) * t)
+        if tr.nearest_station_id in STATION_BY_ID:
+            return get_display_latlon(tr.nearest_station_id)
+        return tr.snapped_lat, tr.snapped_lon
+
     def _focus_bunched_edge(self, dir_edge: Tuple[str, str, str]) -> None:
         """Center and zoom the map onto a directed track edge."""
         code, from_id, to_id = dir_edge
+        filter_changed = False
         if code in self.visible_lines and not self.visible_lines[code].get():
             self.visible_lines[code].set(True)
+            filter_changed = True
         if from_id in STATION_BY_ID and to_id in STATION_BY_ID:
             lat_a, lon_a = get_display_latlon(from_id)
             lat_b, lon_b = get_display_latlon(to_id)
@@ -786,6 +841,8 @@ class CTAMapApp(tk.Tk):
         if self.zoom < 4.5:
             self.zoom = 5.0
         self._redraw_map(force_static=True)
+        if filter_changed and self.sidebar_visible:
+            self._refresh_sidebar()
 
     def _focus_train_pair(self, pair: Tuple[str, str]) -> None:
         """Center and zoom the map onto a bunched (forward, rear) train pair."""
@@ -793,12 +850,18 @@ class CTAMapApp(tk.Tk):
         tr_fwd = self._find_train_by_key(fwd_key)
         tr_rear = self._find_train_by_key(rear_key)
         if tr_fwd is not None and tr_rear is not None:
+            filter_changed = False
             for code in (tr_fwd.route_code, tr_rear.route_code):
                 if code in self.visible_lines and not self.visible_lines[code].get():
                     self.visible_lines[code].set(True)
-            self.center_lat = (tr_fwd.snapped_lat + tr_rear.snapped_lat) * 0.5
-            self.center_lon = (tr_fwd.snapped_lon + tr_rear.snapped_lon) * 0.5
+                    filter_changed = True
+            la, lo = self._train_display_latlon(tr_fwd)
+            lb, lob = self._train_display_latlon(tr_rear)
+            self.center_lat = (la + lb) * 0.5
+            self.center_lon = (lo + lob) * 0.5
             self.selected_train_key = fwd_key
+            if filter_changed and self.sidebar_visible:
+                self._refresh_sidebar()
             self._sync_tree_selection(fwd_key)
             if self.zoom < 4.5:
                 self.zoom = 5.0
@@ -944,7 +1007,10 @@ class CTAMapApp(tk.Tk):
             now = datetime.now()
             self._motion_ctrl.reset()
             if self.trains:
-                self._motion_ctrl.sync_trains(self.trains, now, initialize_at_eta=True)
+                moved_map = {k: v[2] for k, v in self._train_movement.items()}
+                self._motion_ctrl.sync_trains(
+                    self.trains, now, initialize_at_eta=True, movement_timestamps=moved_map,
+                )
                 self._smooth_results = self._motion_ctrl.snapshot_results()
             if self._tick_after_id is not None:
                 try:
@@ -1624,7 +1690,33 @@ class CTAMapApp(tk.Tk):
         return geo_label_boxes
 
     @staticmethod
+    def _draw_route_stroke(
+        c: tk.Canvas,
+        flat: List[int],
+        code: str,
+        line_width: int,
+        tags: object,
+    ) -> None:
+        """Draw a single CTA route's colored track stroke (with Yellow outer border)."""
+        line = CTA_LINES[code]
+        if code == "y":
+            c.create_line(
+                flat, fill="#9A7B00", width=line_width,
+                capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags,
+            )
+            c.create_line(
+                flat, fill=line.color, width=max(1, line_width - 2),
+                capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags,
+            )
+        else:
+            c.create_line(
+                flat, fill=line.color, width=line_width,
+                capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags,
+            )
+
+    @classmethod
     def _draw_track_lanes(
+        cls,
         c: tk.Canvas,
         route_polys: Dict[str, List[List[Tuple[float, float]]]],
         line_width: int,
@@ -1633,7 +1725,6 @@ class CTAMapApp(tk.Tk):
         for code in _TRACK_DRAW_ORDER:
             if code not in route_polys:
                 continue
-            line = CTA_LINES[code]
             drawable_flats: List[List[int]] = []
             for screen_pts in route_polys[code]:
                 pts_to_draw = (
@@ -1653,20 +1744,7 @@ class CTAMapApp(tk.Tk):
                     capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static",
                 )
             for flat in drawable_flats:
-                if code == "y":
-                    c.create_line(
-                        flat, fill="#9A7B00", width=line_width,
-                        capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static",
-                    )
-                    c.create_line(
-                        flat, fill=line.color, width=max(1, line_width - 2),
-                        capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static",
-                    )
-                else:
-                    c.create_line(
-                        flat, fill=line.color, width=line_width,
-                        capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static",
-                    )
+                cls._draw_route_stroke(c, flat, code, line_width, "static")
 
     def _draw_station_nodes(
         self,
@@ -1822,6 +1900,7 @@ class CTAMapApp(tk.Tk):
         )
         self._last_screen_polylines = route_polys
         self._last_station_line_pos = station_line_pos
+        self._bunched_edge_geom_cache.clear()
 
         self._draw_track_lanes(c, route_polys, line_width)
         if self.zoom >= 2.8:
@@ -2243,74 +2322,44 @@ class CTAMapApp(tk.Tk):
             acc += slen
         return None
 
-    @classmethod
     def _draw_bunching_highlights(
-        cls,
+        self,
         c: tk.Canvas,
         bunched_edges: List[Tuple[str, int, int]],
         route_polys: Dict[str, List[List[Tuple[float, float]]]],
         line_width: int,
     ) -> None:
         """Highlight bunched edges in neon yellow with an outward pointing arrow."""
-        for code, seg_idx, edge_idx in bunched_edges:
-            pts = get_real_edge_display_points(code, seg_idx, edge_idx, route_polys)
-            if len(pts) < 2:
-                continue
-            flat = [coord for px, py in pts for coord in (round(px), round(py))]
-            line = CTA_LINES[code]
+        hl_tags = ("dynamic", "bunching_highlight")
+        for ref in bunched_edges:
+            code, seg_idx, edge_idx = ref
+            cached = self._bunched_edge_geom_cache.get(ref)
+            if cached is None:
+                pts = get_real_edge_display_points(code, seg_idx, edge_idx, route_polys)
+                if len(pts) < 2:
+                    continue
+                flat = [coord for px, py in pts for coord in (round(px), round(py))]
+                mid = self._polyline_midpoint_and_normal(pts)
+                cached = (flat, mid)
+                self._bunched_edge_geom_cache[ref] = cached
+            else:
+                flat, mid = cached
+
             # Crisp dark rim keeps neon yellow legible on the white map background.
             c.create_line(
-                flat,
-                fill="#0F172A",
-                width=line_width + 12,
-                capstyle=tk.ROUND,
-                joinstyle=tk.ROUND,
-                tags=("dynamic", "bunching_highlight"),
+                flat, fill="#0F172A", width=line_width + 12,
+                capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=hl_tags,
             )
             c.create_line(
-                flat,
-                fill=COLOR_BUNCHING,
-                width=line_width + 10,
-                capstyle=tk.ROUND,
-                joinstyle=tk.ROUND,
-                tags=("dynamic", "bunching_highlight"),
+                flat, fill=COLOR_BUNCHING, width=line_width + 10,
+                capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=hl_tags,
             )
             c.create_line(
-                flat,
-                fill="#FFFFFF",
-                width=line_width + 2,
-                capstyle=tk.ROUND,
-                joinstyle=tk.ROUND,
-                tags=("dynamic", "bunching_highlight"),
+                flat, fill="#FFFFFF", width=line_width + 2,
+                capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=hl_tags,
             )
-            if code == "y":
-                c.create_line(
-                    flat,
-                    fill="#9A7B00",
-                    width=line_width,
-                    capstyle=tk.ROUND,
-                    joinstyle=tk.ROUND,
-                    tags=("dynamic", "bunching_highlight"),
-                )
-                c.create_line(
-                    flat,
-                    fill=line.color,
-                    width=max(1, line_width - 2),
-                    capstyle=tk.ROUND,
-                    joinstyle=tk.ROUND,
-                    tags=("dynamic", "bunching_highlight"),
-                )
-            else:
-                c.create_line(
-                    flat,
-                    fill=line.color,
-                    width=line_width,
-                    capstyle=tk.ROUND,
-                    joinstyle=tk.ROUND,
-                    tags=("dynamic", "bunching_highlight"),
-                )
+            self._draw_route_stroke(c, flat, code, line_width, hl_tags)
 
-            mid = cls._polyline_midpoint_and_normal(pts)
             if mid is not None:
                 mx, my, nx, ny = mid
                 tip_dist = line_width * 0.5 + 6.0
