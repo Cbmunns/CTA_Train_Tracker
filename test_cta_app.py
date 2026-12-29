@@ -2205,6 +2205,16 @@ class TestSmoothModeMotion(unittest.TestCase):
             self.assertEqual(len(arrows), 1)
             self.assertEqual(str(app.canvas.itemcget(arrows[0], "fill")).upper(), COLOR_BUNCHING.upper())
 
+            # Station nodes stay strictly ABOVE highlighted bunching track lines (while arrows stay above)
+            all_ids = list(app.canvas.find_all())
+            station_nodes = list(app.canvas.find_withtag("station_node"))
+            self.assertGreater(len(station_nodes), 0)
+            max_hl_pos = max(all_ids.index(i) for i in hl)
+            min_sta_pos = min(all_ids.index(i) for i in station_nodes)
+            max_sta_pos = max(all_ids.index(i) for i in station_nodes)
+            self.assertLess(max_hl_pos, min_sta_pos)
+            self.assertGreater(all_ids.index(arrows[0]), max_sta_pos)
+
             # Novel event counter: edge & paired (fwd, rear) train counts increment ONCE while flag stays raised
             dir_edge = ("red", "40190", "41230")
             pair_key = ("red:802", "red:801")  # 802 is at 0.65 (forward), 801 is at 0.25 (rear)

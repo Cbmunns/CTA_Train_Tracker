@@ -1798,8 +1798,8 @@ class CTAMapApp(tk.Tk):
             span = math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1])
             if len(lines_here) >= 2 and span >= 1.5:
                 pill_outer = max(node_r * 2.15, line_width + 3.6)
-                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#0F172A", width=pill_outer + 2.6, capstyle=tk.ROUND, tags="static")
-                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#FFFFFF", width=pill_outer - 0.6, capstyle=tk.ROUND, tags="static")
+                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#0F172A", width=pill_outer + 2.6, capstyle=tk.ROUND, tags=("static", "station_node"))
+                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#FFFFFF", width=pill_outer - 0.6, capstyle=tk.ROUND, tags=("static", "station_node"))
                 half_pad = (pill_outer + 2.6) * 0.5
                 bbox = (min(p_a[0], p_b[0]) - half_pad, min(p_a[1], p_b[1]) - half_pad, max(p_a[0], p_b[0]) + half_pad, max(p_a[1], p_b[1]) + half_pad)
             else:
@@ -1809,7 +1809,7 @@ class CTAMapApp(tk.Tk):
                 c.create_oval(
                     tx_s - r, ty_s - r, tx_s + r, ty_s + r,
                     fill="#FFFFFF", outline=outline_col,
-                    width=2.0 if (sta.is_terminal or sta.is_transfer) else 1.5, tags="static",
+                    width=2.0 if (sta.is_terminal or sta.is_transfer) else 1.5, tags=("static", "station_node"),
                 )
                 bbox = (tx_s - r - 1, ty_s - r - 1, tx_s + r + 1, ty_s + r + 1)
 
@@ -2404,6 +2404,10 @@ class CTAMapApp(tk.Tk):
                     arrow=tk.LAST, arrowshape=(9, 11, 4.2),
                     capstyle=tk.ROUND, tags=("dynamic", "bunching_arrow"),
                 )
+
+        # Keep station nodes/pills (and station labels) strictly above bunched track lines.
+        if c.find_withtag("station_node"):
+            c.tag_lower("bunching_highlight", "station_node")
 
     def _draw_dynamic_train_layer(
         self,
