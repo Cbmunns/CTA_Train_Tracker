@@ -16,6 +16,7 @@
 - **Running the app:**
   - Simulation mode (no key needed): `python cta_map_app.py --simulate`
   - Live CTA API mode (uses local `credentials.py`): `python cta_map_app.py`
+- **Version Control:** Git repository on `main` tracking `origin/main`, configured to commit with GitHub's `@users.noreply.github.com` privacy email. Local-only files (`credentials.py`, `credentials.json`, `local_env.md`, `.cta_rate_state.json`, `*.tmp`, `__pycache__/`) are excluded via `.gitignore`.
 
 ---
 
@@ -123,9 +124,9 @@
     - Updated `cta_data.py` exports, `cta_labels.py` axis detection on `RoundedPolyline.raw_points`, and `test_cta_app.py` (including new `test_loop_arrows_transfer_links_y_merges_and_rounded_corridors`, **35/35** tests passing).
 
 ### Phase 5 — Privacy Separation, Git Setup & Full-Codebase Review / Optimization
-*Performed by: **Gemini Neon (High thinking effort)***
+*Performed by: **Gemini Neon (High thinking effort)** (privacy separation, README, full refactor) & **Gemini Helium (High thinking effort)** (Git setup & GitHub push)*
 
-15. **Local Privacy & Version Control:** Separated machine-specific paths into gitignored `local_env.md`, documented gitignored local files in `README.md`, initialized Git on `main` using GitHub noreply email, and pushed initial commit to GitHub.
+15. **Local Privacy & Version Control:** Separated machine-specific paths into gitignored `local_env.md`, documented gitignored local files in `README.md`, initialized Git on `main` with GitHub's noreply email (local + global), and pushed the initial version (`e35300c`) and refactored version (`128c6b8`) to `origin/main`.
 16. **Comprehensive Refactor, Bug Fixes & Optimizations:**
     - `cta_rate_limiter.py`: PID-scoped atomic `.tmp` writes with automatic cleanup on `OSError`.
     - `cta_api.py`: Added canonical `train_key()` helper, module-level `frozenset` flags, and shared `_validate_routes()` normalizing/deduplicating routes before quota acquisition in both `__init__` and `fetch_train_positions()`.
@@ -150,4 +151,6 @@
 - **`RoundedPolyline`, Y-Merge Draw Trimming & Fixed Trunk Columns:**
   - `compute_corridor_lanes()` returns `RoundedPolyline` (a `list` subclass) carrying `.node_indices` (for 1:1 `project_train_to_screen_lane()` projection along rounded arcs), `.raw_points` (for `determine_station_axis()` and Loop chevron placement), and `.drawable_points()` (`Y_MERGE_DRAW_SLICE` stops canvas drawing at `_WELLS_JOIN`, `_SE_JOIN`, `_PINK_STEP_E`, and starts Green seg 1 at `_G_63_JOIN` so Y-stems stay strictly `1.0×` width while full sequences remain intact for train projection).
   - Preserve the explicit east-facing normal override on `(_SE_BEND, _ROOS_N)` in `_canonical_screen_normal()` and the fixed column sets (`NORTH_MAIN_NODE_IDS`, `ROOS_TRUNK_NODE_IDS`, `WELLS_STEM_NODE_IDS`, `SE_STEM_NODE_IDS`, `LAKE_WEST_NODE_IDS`) when editing corridor geometry so diagonal connectors and parallel trunks stay non-crossing and level.
-- **Current Test Status:** **37 / 37 tests pass** in `test_cta_app.py` (~12.9s runtime, zero warnings, zero live network calls).
+- **Precomputed Geometry & Simulator Tables:** `_REAL_TRACK_EDGES` and `_REAL_TO_DISPLAY_SLICE` (`cta_geometry.py`), `_SIM_EDGES` (`cta_simulator.py`), and `TRACK_GEOMETRIES` (`cta_motion.py`) are built once at import time from `cta_network.py`. Always keep `LINE_TRACKS`, `DISPLAY_TRACK_SEQUENCES`, `Y_MERGE_DRAW_SLICE`, and `LOOP_ONE_WAY_ARROWS` synchronized — `validate_map_data()` enforces monotonic real→display mapping and bounds automatically.
+- **Zero-Tcl Redraws & Collapsed Sidebar Guard:** `_redraw_map()` constructs a per-frame `_make_projector(w, h)` closure to avoid repeated `winfo_width()`/`winfo_height()` Tcl calls, and `_refresh_sidebar()` / `_update_detail_card()` early-return while `sidebar_visible` is `False` (`_toggle_sidebar()` refreshes both when expanded).
+- **Current Test Status:** **37 / 37 tests pass** in `test_cta_app.py` (~9.5s runtime, zero warnings, zero live network calls).
