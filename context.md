@@ -47,18 +47,18 @@
 
 | File | Lines | Responsibility |
 |---|---:|---|
-| `cta_map_app.py` | 1,779 | Main Tkinter desktop GUI: smooth drag pan (`canvas.move`), zoom, line filters, two-pass seamless Y-merge rounded tracks, one-way Loop direction chevrons, Loop interior transfer links, station nodes/labels, active trains, Smooth Mode 60 fps loop, obstacle-free callouts, collapsible sortable Active Trains sidebar, rate-limit telemetry. |
-| `cta_labels.py` | 682 | Pure Tk-independent label & callout solver: anti-bunching station layout, 45° rotated E/W labels, 64 px viewport spatial grid, `≤ 42 px` leader cap, progressive `Auto` zoom tiers, `choose_callout_box()` for highlighted train ID cards. |
+| `cta_map_app.py` | 1,891 | Main Tkinter desktop GUI: smooth drag pan (`canvas.move`), zero-Tcl projection closures, zoom, line filters, two-pass seamless Y-merge rounded tracks, one-way Loop direction chevrons, Loop interior transfer links, station nodes/labels, active trains, Smooth Mode 60 fps loop, obstacle-free callouts, collapsible sortable Active Trains sidebar, rate-limit telemetry. |
+| `cta_labels.py` | 706 | Pure Tk-independent label & callout solver: single-pass station axis map, anti-bunching station layout, 45° rotated E/W labels, 64 px viewport spatial grids, `≤ 42 px` leader cap, progressive `Auto` zoom tiers, `choose_callout_box()` for highlighted train ID cards. |
 | `cta_network.py` | 746 | Static CTA 'L' network data: official line colors/codes, stations, `STATIONS_BY_ROUTE`, `LINE_TRACKS`, octilinear `DISPLAY_COORDS`, `VIRTUAL_NODES`, `DISPLAY_TRACK_SEQUENCES`, `Y_MERGE_DRAW_SLICE`, `LOOP_ONE_WAY_ARROWS`, `LOOP_LABEL_SIDE`, compact station name aliases, Lake/River outlines, `GEO_LABELS`. |
-| `cta_motion.py` | 587 | Pure ETA-guided Smooth Mode kinematics: `TrackSegmentGeometry` arc lengths, linear accel/decel (`2.8 mph/s`), strict unverified station-gate holding, Loop hub skip guard, top-speed catch-up (`55 mph`), ETA padding (`12 mph`), active bidirectional 0-delta trim, signed `+/-` offset formatting. |
-| `cta_api.py` | 521 | CTA Train Tracker API v1.0 client (`ttpositions.aspx`), dynamic `credentials.py` loader, JSON parser (normalizing `pnk -> pink`, handling single-dict `train`, excluding scheduled trains), countdown/age formatters. |
-| `cta_geometry.py` | 760 | Pure corridor lane solver (`compute_corridor_lanes`), concentric circular-arc corner tessellator (`round_polyline_corners`, `RoundedPolyline`), fixed non-shifting parallel trunk columns, zero-jog Y-merge alignment, cached train-to-segment matching (`match_train_to_real_segment`, `project_train_to_screen_lane`), Haversine distance, bearings, compass & direction labels. |
-| `cta_rate_limiter.py` | 300 | Thread-safe hard rate limiter (`≤ 30 tx/min`, `≤ 50,000 tx/day`, monotonic clock, JSON daily persistence). |
-| `cta_simulator.py` | 233 | Realistic CTA-format JSON train simulator across all 8 lines for Simulation Mode and tests. |
-| `cta_widgets.py` | 126 | Shared status color constants (`Fresh`, `Aging`, `Stale`, `Delayed`, `Due`, `Holding`) and Map Key bar / Sidebar Key table builders. |
+| `cta_motion.py` | 594 | Pure ETA-guided Smooth Mode kinematics: `TrackSegmentGeometry` arc lengths (`bisect_right`), linear accel/decel (`2.8 mph/s`), strict unverified station-gate holding, Loop hub skip guard, top-speed catch-up (`55 mph`), ETA padding (`12 mph`), active bidirectional 0-delta trim, signed `+/-` offset formatting, `snapshot_results()`. |
+| `cta_api.py` | 533 | CTA Train Tracker API v1.0 client (`ttpositions.aspx`), shared route validator/deduplicator, dynamic `credentials.py` loader, JSON parser (normalizing `pnk -> pink`, handling single-dict `train`, excluding scheduled trains), `train_key()`, countdown/age formatters. |
+| `cta_geometry.py` | 902 | Pure corridor lane solver (`compute_corridor_lanes`), concentric circular-arc corner tessellator (`round_polyline_corners`, `RoundedPolyline`), fixed non-shifting parallel trunk columns, zero-jog Y-merge alignment, precomputed real-track edge & monotonic display-slice tables (`match_train_to_real_segment`, `project_train_to_screen_lane`), Haversine distance, bearings, compass & direction labels, full topology `validate_map_data()`. |
+| `cta_rate_limiter.py` | 304 | Thread-safe hard rate limiter (`≤ 30 tx/min`, `≤ 50,000 tx/day`, monotonic clock, PID-safe atomic JSON daily persistence). |
+| `cta_simulator.py` | 261 | Realistic CTA-format JSON train simulator with precomputed static track edge distances/bearings across all 8 lines for Simulation Mode and tests. |
+| `cta_widgets.py` | 128 | Shared status color constants (`Fresh`, `Aging`, `Stale`, `Delayed`, `Due`, `Holding`) and Map Key bar / Sidebar Key table builders. |
 | `cta_data.py` | 99 | Backwards-compatible re-export facade over `cta_network.py` and `cta_geometry.py`. |
-| `test_cta_app.py` | 1,682 | Synchronized validation suite (**35 tests**, all passing): rate-limit stress/burst/multithreaded/clock-rollback tests, credentials, parser, geometry/Y-merges/rounded corners/Loop arrows/transfer links, zero-overlap labels, GUI interactions, Smooth Mode physics, callout avoidance. |
-| `README.md` | 55 | User-facing setup, run commands, and file overview. |
+| `test_cta_app.py` | 1,762 | Synchronized validation suite (**37 tests**, all passing): rate-limit stress/burst/multithreaded/clock-rollback tests, credentials & route validation, parser, geometry/Y-merges/rounded corners/Loop arrows/transfer links/return-leg projection, zero-overlap labels, GUI interactions, Smooth Mode physics, callout avoidance. |
+| `README.md` | 68 | User-facing setup, gitignored local files guide, run commands, and file overview. |
 | `credentials.example.py` | 9 | Template showing `CTA_API_KEY` format. |
 
 ---
@@ -122,6 +122,21 @@
     - Added zoom-gated (`zoom >= 2.8`) crisp white one-way directional chevrons (`LOOP_ONE_WAY_ARROWS`, tagged `loop_direction_arrow`) along all 4 Loop sides for **Brown (counter-clockwise)** and **Purple, Orange, and Pink (clockwise)**, leaving two-way **Green, Red, and Blue** unmarked.
     - Updated `cta_data.py` exports, `cta_labels.py` axis detection on `RoundedPolyline.raw_points`, and `test_cta_app.py` (including new `test_loop_arrows_transfer_links_y_merges_and_rounded_corridors`, **35/35** tests passing).
 
+### Phase 5 — Privacy Separation, Git Setup & Full-Codebase Review / Optimization
+*Performed by: **Gemini Neon (High thinking effort)***
+
+15. **Local Privacy & Version Control:** Separated machine-specific paths into gitignored `local_env.md`, documented gitignored local files in `README.md`, initialized Git on `main` using GitHub noreply email, and pushed initial commit to GitHub.
+16. **Comprehensive Refactor, Bug Fixes & Optimizations:**
+    - `cta_rate_limiter.py`: PID-scoped atomic `.tmp` writes with automatic cleanup on `OSError`.
+    - `cta_api.py`: Added canonical `train_key()` helper, module-level `frozenset` flags, and shared `_validate_routes()` normalizing/deduplicating routes before quota acquisition in both `__init__` and `fetch_train_positions()`.
+    - `cta_simulator.py`: Precomputed static `_SIM_EDGES` (segment miles + forward/reverse bearings) and promoted default train/run tables to module constants while preserving exact seeded determinism.
+    - `cta_geometry.py`: Precomputed `_REAL_TRACK_EDGES` (eliminating repeated trig/lookups in `match_train_to_real_segment()` & `snap_to_line_track()`) and monotonic `_REAL_TO_DISPLAY_SLICE` (O(1) Loop-safe display span lookup in `project_train_to_screen_lane()`); decomposed `compute_corridor_lanes()` into `_resolve_segment_offset()` + `_apply_y_merge_anti_foldback()`; extended `validate_map_data()` to validate `DISPLAY_TRACK_SEQUENCES`, `Y_MERGE_DRAW_SLICE`, `VIRTUAL_NODES`, and `LOOP_ONE_WAY_ARROWS`.
+    - `cta_motion.py`: Switched `edge_and_t()` to `bisect_right`, named kinematic pacing constants, shared `train_key()`, and added `SmoothMotionController.snapshot_results()`.
+    - `cta_labels.py`: Added single-pass `_compute_all_station_axes()` (cutting ~36,000 inner iterations to ~250 per static redraw) and extracted `_build_collision_grids()`.
+    - `cta_widgets.py`: Extracted `_draw_key_icon()` and removed dead `"selected"` branch.
+    - `cta_map_app.py`: Removed unused imports/dead alias; added zero-Tcl `_make_projector(w, h)` closures for redraws; grouped `find_overlapping_same_line_indices()` by route using squared distances; fixed collapsed-sidebar guard in `_refresh_sidebar()` / `_update_detail_card()`; cleared `hovered_train_key` on mode switch; eliminated double dynamic redraws on poll arrival and 60×/sec dict copies in `_tick_loop()`; decomposed static/dynamic map layers and unified train status ring styling via `_ring_style()`.
+    - `test_cta_app.py`: Strengthened collapsed-sidebar test and added tests for pre-quota route validation/deduplication, monotonic Loop return-leg projection, and `snapshot_results()` (**37/37** tests passing; `static_all` median `24.79 ms → 21.54 ms`, `smooth_60fps` median `1.14 ms → 1.00 ms`, `parse+sim` `4.32 ms → 2.58–3.69 ms`).
+
 ---
 
 ## 5. Technical Gotchas & Helpful Long-Term Notes
@@ -135,4 +150,4 @@
 - **`RoundedPolyline`, Y-Merge Draw Trimming & Fixed Trunk Columns:**
   - `compute_corridor_lanes()` returns `RoundedPolyline` (a `list` subclass) carrying `.node_indices` (for 1:1 `project_train_to_screen_lane()` projection along rounded arcs), `.raw_points` (for `determine_station_axis()` and Loop chevron placement), and `.drawable_points()` (`Y_MERGE_DRAW_SLICE` stops canvas drawing at `_WELLS_JOIN`, `_SE_JOIN`, `_PINK_STEP_E`, and starts Green seg 1 at `_G_63_JOIN` so Y-stems stay strictly `1.0×` width while full sequences remain intact for train projection).
   - Preserve the explicit east-facing normal override on `(_SE_BEND, _ROOS_N)` in `_canonical_screen_normal()` and the fixed column sets (`NORTH_MAIN_NODE_IDS`, `ROOS_TRUNK_NODE_IDS`, `WELLS_STEM_NODE_IDS`, `SE_STEM_NODE_IDS`, `LAKE_WEST_NODE_IDS`) when editing corridor geometry so diagonal connectors and parallel trunks stay non-crossing and level.
-- **Current Test Status:** **35 / 35 tests pass** in `test_cta_app.py` (~13.6s runtime, zero warnings, zero live network calls).
+- **Current Test Status:** **37 / 37 tests pass** in `test_cta_app.py` (~12.9s runtime, zero warnings, zero live network calls).

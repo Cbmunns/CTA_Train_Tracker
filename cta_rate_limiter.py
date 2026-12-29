@@ -22,6 +22,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -199,13 +200,16 @@ class RateLimiter:
             "max_per_day": self.max_per_day,
             "max_per_minute": self.max_per_minute,
         }
+        tmp_path = self.state_file.parent / f"{self.state_file.name}.{os.getpid()}.tmp"
         try:
-            tmp_path = self.state_file.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp_path.replace(self.state_file)
         except OSError:
             # Never crash the app if the state file is temporarily unwritable.
-            pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _record_acquisition_locked(self, now_mono: float) -> None:
         self._minute_timestamps.append(now_mono)

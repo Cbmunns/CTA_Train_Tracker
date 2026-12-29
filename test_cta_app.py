@@ -37,6 +37,7 @@ from cta_api import (
     format_arrival_countdown,
     load_api_key,
     parse_positions_response,
+    train_key,
 )
 from cta_data import (
     ALL_ROUTE_CODES,
@@ -467,6 +468,36 @@ class TestCredentialsAndClient(unittest.TestCase):
         self.assertIn("outputType=JSON", transport.urls[0])
         self.assertNotIn("SECRET_KEY_XYZ", res.raw_url_redacted)
         self.assertEqual(res.transaction_count, 1)
+
+    def test_route_validation_and_deduplication_before_quota(self) -> None:
+        clock = FakeClock()
+        transport = RecordingTransport(clock)
+        limiter = RateLimiter(
+            persist_state=False,
+            monotonic_fn=clock.monotonic,
+            wall_time_fn=clock.wall_time,
+        )
+        client = CTATrainClient(
+            rate_limiter=limiter,
+            api_key="TEST_KEY_123",
+            transport=transport,
+            routes=("pnk", "pink", "red", "RED"),
+        )
+        self.assertEqual(client.routes, ("pink", "red"))
+
+        with self.assertRaises(ValueError):
+            client.fetch_train_positions(routes=())
+        with self.assertRaises(ValueError):
+            client.fetch_train_positions(routes=("red", "invalid_line"))
+        # Invalid route arguments must never consume a rate-limit slot.
+        self.assertEqual(len(transport.tx_timestamps), 0)
+        self.assertEqual(limiter.snapshot().tx_today, 0)
+
+        res = client.fetch_train_positions(routes=("pnk", "pink", "red"))
+        self.assertIn("rt=pink,red", transport.urls[0])
+        self.assertEqual(limiter.snapshot().tx_today, 1)
+        if res.trains:
+            self.assertEqual(train_key(res.trains[0]), f"{res.trains[0].route_code}:{res.trains[0].run_number}")
 
 
 class TestParserGeometryAndSimulator(unittest.TestCase):
@@ -1192,7 +1223,9 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
             app._on_mouse_up(_Ev(340, 320))
             self.assertNotEqual(app._static_layer_key, key_before)
 
-            # Verify collapsed sidebar skips tree refresh until expanded
+            # Verify collapsed sidebar genuinely skips tree refresh until expanded
+            app._refresh_sidebar()
+            self.assertGreater(len(app.train_tree.get_children()), 0)
             app._toggle_sidebar()
             self.assertFalse(app.sidebar_visible)
             prev_children = app.train_tree.get_children()
@@ -1676,6 +1709,53 @@ class TestSmoothModeMotion(unittest.TestCase):
             r2 = ctrl2.step_all(0.2, now + timedelta(seconds=i * 0.2))["red:801"]
         self.assertEqual(r2.phase, "Padding")
         self.assertLess(r2.speed_mph, MIN_CRUISE_MPH)
+
+    def test_monotonic_loop_return_edge_projection_and_snapshot(self) -> None:
+        def simple_proj(lat: float, lon: float) -> tuple[float, float]:
+            return (lon * 6000.0, -lat * 6000.0)
+
+        polys, _, _ = compute_corridor_lanes(ALL_ROUTE_CODES, simple_proj, lane_gap_px=6.0)
+
+        # Verify every real edge on all 4 Loop lines (including returning hub legs)
+        # projects cleanly within < 1px of its offset lane.
+        for code in ("brn", "p", "org", "pink"):
+            seq = LINE_TRACKS[code][0]
+            last_edge = len(seq) - 2
+            a_sta = STATION_BY_ID[seq[last_edge]]
+            b_sta = STATION_BY_ID[seq[last_edge + 1]]
+            mid_lat = (a_sta.lat + b_sta.lat) * 0.5
+            mid_lon = (a_sta.lon + b_sta.lon) * 0.5
+            sx, sy, hdg = project_train_to_screen_lane(
+                mid_lat, mid_lon, code, 0.0, polys, simple_proj,
+                cached_match=(0, last_edge, 0.5, 0.0),
+            )
+            self.assertTrue(0.0 <= hdg < 360.0)
+            min_d = float("inf")
+            for seg in polys[code]:
+                for i in range(len(seg) - 1):
+                    ax, ay = seg[i]
+                    bx, by = seg[i + 1]
+                    dx, dy = bx - ax, by - ay
+                    l2 = dx * dx + dy * dy
+                    t = 0.0 if l2 <= 1e-9 else max(0.0, min(1.0, ((sx - ax) * dx + (sy - ay) * dy) / l2))
+                    d = ((sx - (ax + t * dx)) ** 2 + (sy - (ay + t * dy)) ** 2) ** 0.5
+                    min_d = min(min_d, d)
+            self.assertLess(min_d, 1.0, f"Loop return leg on {code} drifted {min_d:.2f}px off lane")
+
+        # Verify SmoothMotionController.snapshot_results() returns an independent snapshot copy
+        s_sox = STATION_BY_ID["40190"]
+        now = datetime(2026, 12, 28, 20, 0, 0)
+        ctrl = SmoothMotionController()
+        tr = self._make_red_train(
+            lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+            prdt=now, arr_t=now + timedelta(seconds=90), heading=180.0,
+        )
+        ctrl.sync_trains([tr], now)
+        snap = ctrl.snapshot_results()
+        self.assertEqual(set(snap.keys()), {"red:801"})
+        self.assertEqual(snap["red:801"], ctrl.get_result("red:801"))
+        snap.clear()
+        self.assertIsNotNone(ctrl.get_result("red:801"))
 
 
 if __name__ == "__main__":

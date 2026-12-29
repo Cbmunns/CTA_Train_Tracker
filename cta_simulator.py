@@ -16,11 +16,68 @@ from typing import Dict, List, Optional, Tuple
 
 from cta_data import (
     ALL_ROUTE_CODES,
+    CTAStation,
     LINE_TRACKS,
     STATION_BY_ID,
     bearing_degrees,
     haversine_miles,
 )
+
+_DEFAULT_TRAINS_PER_LINE: Dict[str, int] = {
+    "red": 10,
+    "blue": 10,
+    "brn": 6,
+    "g": 7,
+    "org": 5,
+    "p": 5,
+    "pink": 5,
+    "y": 2,
+}
+
+_RUN_START_BY_LINE: Dict[str, int] = {
+    "red": 801,
+    "blue": 101,
+    "brn": 401,
+    "g": 601,
+    "org": 701,
+    "p": 501,
+    "pink": 301,
+    "y": 901,
+}
+
+# Precomputed (a_sta, b_sta, seg_miles, fwd_bearing, rev_bearing) per LINE_TRACKS segment.
+_SIM_EDGES: Dict[Tuple[str, int], Tuple[Tuple[CTAStation, CTAStation, float, float, float], ...]] = {
+    (code, seg_idx): tuple(
+        (
+            STATION_BY_ID[seq[i]],
+            STATION_BY_ID[seq[i + 1]],
+            max(
+                0.05,
+                haversine_miles(
+                    STATION_BY_ID[seq[i]].lat,
+                    STATION_BY_ID[seq[i]].lon,
+                    STATION_BY_ID[seq[i + 1]].lat,
+                    STATION_BY_ID[seq[i + 1]].lon,
+                ),
+            ),
+            bearing_degrees(
+                STATION_BY_ID[seq[i]].lat,
+                STATION_BY_ID[seq[i]].lon,
+                STATION_BY_ID[seq[i + 1]].lat,
+                STATION_BY_ID[seq[i + 1]].lon,
+            ),
+            bearing_degrees(
+                STATION_BY_ID[seq[i + 1]].lat,
+                STATION_BY_ID[seq[i + 1]].lon,
+                STATION_BY_ID[seq[i]].lat,
+                STATION_BY_ID[seq[i]].lon,
+            ),
+        )
+        for i in range(len(seq) - 1)
+    )
+    for code, segments in LINE_TRACKS.items()
+    for seg_idx, seq in enumerate(segments)
+}
 
 
 @dataclass
@@ -37,10 +94,6 @@ class _SimTrain:
     refresh_period_sec: float
 
 
-def _station_sequence_for_route(route_code: str, seg_idx: int) -> Tuple[str, ...]:
-    return LINE_TRACKS[route_code][seg_idx]
-
-
 class CTATrainSimulator:
     """Simulates active CTA 'L' trains moving smoothly across all 8 lines."""
 
@@ -54,27 +107,7 @@ class CTATrainSimulator:
         self._now = base_time or datetime.now()
         self._trains: List[_SimTrain] = []
 
-        default_counts = {
-            "red": 10,
-            "blue": 10,
-            "brn": 6,
-            "g": 7,
-            "org": 5,
-            "p": 5,
-            "pink": 5,
-            "y": 2,
-        }
-        counts = trains_per_line or default_counts
-        run_counters = {
-            "red": 801,
-            "blue": 101,
-            "brn": 401,
-            "g": 601,
-            "org": 701,
-            "p": 501,
-            "pink": 301,
-            "y": 901,
-        }
+        counts = trains_per_line or _DEFAULT_TRAINS_PER_LINE
 
         for code in ALL_ROUTE_CODES:
             n_trains = counts.get(code, 2)
@@ -89,7 +122,7 @@ class CTATrainSimulator:
                     station_idx = max_edge - 1
 
                 stale_offset = self._rng.randint(3, 35)
-                rn = str(run_counters[code] + i * 2)
+                rn = str(_RUN_START_BY_LINE[code] + i * 2)
                 self._trains.append(
                     _SimTrain(
                         run_number=rn,
@@ -111,8 +144,9 @@ class CTATrainSimulator:
         dt_hours = max(0.0, elapsed_seconds) / 3600.0
 
         for tr in self._trains:
-            seq = _station_sequence_for_route(tr.route_code, tr.segment_index)
-            if len(seq) < 2:
+            edges = _SIM_EDGES[(tr.route_code, tr.segment_index)]
+            n_edges = len(edges)
+            if n_edges == 0:
                 continue
 
             effective_speed = tr.speed_mph * (0.25 if tr.is_delayed else 1.0)
@@ -121,17 +155,13 @@ class CTATrainSimulator:
             guard = 0
             while miles_to_travel > 0.0 and guard < 10:
                 guard += 1
-                a_id = seq[tr.station_idx]
-                b_id = seq[tr.station_idx + 1]
-                a_sta = STATION_BY_ID[a_id]
-                b_sta = STATION_BY_ID[b_id]
-                seg_miles = max(0.05, haversine_miles(a_sta.lat, a_sta.lon, b_sta.lat, b_sta.lon))
+                seg_miles = edges[tr.station_idx][2]
 
                 if tr.direction == 1:
                     rem_miles = seg_miles * (1.0 - tr.progress)
                     if miles_to_travel >= rem_miles:
                         miles_to_travel -= rem_miles
-                        if tr.station_idx + 1 >= len(seq) - 1:
+                        if tr.station_idx + 1 >= n_edges:
                             # Turn around at terminus
                             tr.direction = -1
                             tr.progress = 1.0
@@ -167,25 +197,23 @@ class CTATrainSimulator:
         grouped: Dict[str, List[Dict[str, object]]] = {c: [] for c in ALL_ROUTE_CODES}
 
         for tr in self._trains:
-            seq = _station_sequence_for_route(tr.route_code, tr.segment_index)
-            a_sta = STATION_BY_ID[seq[tr.station_idx]]
-            b_sta = STATION_BY_ID[seq[tr.station_idx + 1]]
+            edges = _SIM_EDGES[(tr.route_code, tr.segment_index)]
+            a_sta, b_sta, seg_miles, fwd_bearing, rev_bearing = edges[tr.station_idx]
 
             lat = a_sta.lat + (b_sta.lat - a_sta.lat) * tr.progress
             lon = a_sta.lon + (b_sta.lon - a_sta.lon) * tr.progress
-            seg_miles = max(0.05, haversine_miles(a_sta.lat, a_sta.lon, b_sta.lat, b_sta.lon))
 
             if tr.direction == 1:
                 next_sta = b_sta
-                dest_sta = STATION_BY_ID[seq[-1]]
+                dest_sta = edges[-1][1]
                 tr_dr = "5"
-                heading = bearing_degrees(a_sta.lat, a_sta.lon, b_sta.lat, b_sta.lon)
+                heading = fwd_bearing
                 rem_miles = seg_miles * (1.0 - tr.progress)
             else:
                 next_sta = a_sta
-                dest_sta = STATION_BY_ID[seq[0]]
+                dest_sta = edges[0][0]
                 tr_dr = "1"
-                heading = bearing_degrees(b_sta.lat, b_sta.lon, a_sta.lat, a_sta.lon)
+                heading = rev_bearing
                 rem_miles = seg_miles * tr.progress
 
             eff_speed = max(5.0, tr.speed_mph * (0.45 if tr.is_delayed else 1.0))

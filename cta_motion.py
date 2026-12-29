@@ -17,12 +17,13 @@ between real-time API polls without jumping or accelerating instantaneously:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime
 import math
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from cta_api import TrainPosition
+from cta_api import TrainPosition, train_key
 from cta_geometry import bearing_degrees, haversine_miles, match_train_to_real_segment
 from cta_network import LINE_TRACKS, STATION_BY_ID
 
@@ -41,6 +42,13 @@ MIN_CRUISE_MPH = 12.0             # Minimum gentle cruise speed when padding ETA
 STATION_STOP_EPS_MILES = 0.0002   # ~1 ft snap tolerance when holding at a gate
 MAX_DT_SECONDS = 0.25             # Clamp frame delta so pauses never jump trains
 HARD_RESET_GAP_MILES = 3.5        # Re-anchor only on true teleport / new run
+
+# Internal kinematic pacing parameters
+_BRAKE_SAFETY_FACTOR = 0.88       # Ensures smooth linear decel to 0 mph right at gate_s
+_ETA_BUFFER_FACTOR = 1.15         # Slight buffer above raw ETA speed to stay ahead of lag
+_DELTA_DEADBAND_MILES = 0.005     # Deadband around 0.00 mi offset vs last true GPS
+_CATCHUP_HORIZON_SEC = 8.0        # Target horizon for closing lag behind true GPS
+_TRIM_HORIZON_SEC = 10.0          # Target horizon for trimming lead ahead of true GPS
 
 
 # ---------------------------------------------------------------------------
@@ -64,12 +72,8 @@ class TrackSegmentGeometry:
             return 0, 0.0, 0.0
         clamped = max(0.0, min(self.total_miles, s_miles))
 
-        # Locate edge containing clamped arc length (segments are <= 33 stops).
-        edge_idx = n_edges - 1
-        for i in range(n_edges):
-            if clamped <= self.station_s[i + 1] or i == n_edges - 1:
-                edge_idx = i
-                break
+        # Locate edge containing clamped arc length via binary search.
+        edge_idx = min(n_edges - 1, max(0, bisect_right(self.station_s, clamped) - 1))
 
         s0 = self.station_s[edge_idx]
         s1 = self.station_s[edge_idx + 1]
@@ -289,8 +293,7 @@ def format_smooth_offset(offset_miles: float) -> str:
     return f"{offset_miles:+.2f} mi"
 
 
-def _train_key(tr: TrainPosition) -> str:
-    return f"{tr.route_code}:{tr.run_number}"
+_train_key = train_key
 
 
 class SmoothMotionController:
@@ -309,6 +312,10 @@ class SmoothMotionController:
 
     def get_result(self, key: str) -> Optional[SmoothMotionResult]:
         return self._results.get(key)
+
+    def snapshot_results(self) -> Dict[str, SmoothMotionResult]:
+        """Return a shallow snapshot copy of the current frame results."""
+        return dict(self._results)
 
     def sync_trains(
         self,
@@ -464,7 +471,7 @@ class SmoothMotionController:
                     reason = "Cruising"
             else:
                 effective_time = max(1.0, eta_sec)
-                eta_needed_mph = (remaining / effective_time) * 3600.0 * 1.15
+                eta_needed_mph = (remaining / effective_time) * 3600.0 * _ETA_BUFFER_FACTOR
                 if eta_needed_mph > base_mph + 2.0 and delta_miles <= 0.12:
                     desired_mph = max(desired_mph, min(MAX_TOP_SPEED_MPH, eta_needed_mph))
                     reason = "Catching up"
@@ -473,18 +480,18 @@ class SmoothMotionController:
                     reason = "Padding"
 
         # 2. Active delta-to-zero proportional speed trim (BOTH behind and ahead!).
-        if delta_miles < -0.005:
+        if delta_miles < -_DELTA_DEADBAND_MILES:
             # Behind true GPS: close the gap quickly using up to MAX_TOP_SPEED_MPH.
             lag = -delta_miles
-            catchup_mph = base_mph + (lag / 8.0) * 3600.0
+            catchup_mph = base_mph + (lag / _CATCHUP_HORIZON_SEC) * 3600.0
             desired_mph = min(MAX_TOP_SPEED_MPH, max(desired_mph, catchup_mph))
             reason = "Catching up"
-        elif delta_miles > 0.005 and (eta_sec is None or eta_sec > 0.0):
+        elif delta_miles > _DELTA_DEADBAND_MILES and (eta_sec is None or eta_sec > 0.0):
             # Ahead of true GPS while ETA is still active: smoothly pull cruise speed
             # down toward 0 delta. When far ahead (> 0.25 mi), drop to a gentle creep
             # (6 mph) so true position catches back up cleanly without freezing mid-track.
             lead = delta_miles
-            pull_mph = (lead / 10.0) * 3600.0
+            pull_mph = (lead / _TRIM_HORIZON_SEC) * 3600.0
             trim_target = desired_mph - pull_mph
             if lead > 0.12:
                 soft_floor = min_floor * (0.5 if lead > 0.25 else 0.75)
@@ -526,10 +533,10 @@ class SmoothMotionController:
             cruise_mps, cruise_reason = self._compute_target_cruise_mps(state, now)
             state.target_speed_mph = cruise_mps / _MPH_TO_MPS
 
-            # Kinematic linear braking envelope (0.88 safety margin guarantees smooth
+            # Kinematic linear braking envelope (_BRAKE_SAFETY_FACTOR guarantees smooth
             # deceleration all the way down to 0 mph right at gate_s without snapping).
             brake_dist = max(0.0, remaining)
-            v_brake_cap = math.sqrt(2.0 * (MAX_ACCEL_MPS2 * 0.88) * brake_dist)
+            v_brake_cap = math.sqrt(2.0 * (MAX_ACCEL_MPS2 * _BRAKE_SAFETY_FACTOR) * brake_dist)
             v_desired = min(cruise_mps, v_brake_cap)
 
             # Smooth linear acceleration / deceleration (no sudden speed jumps).

@@ -52,13 +52,23 @@ DEFAULT_POLL_INTERVAL_SECONDS = 10.0
 MIN_SAFE_POLL_INTERVAL_SECONDS = 2.0  # Guarantees <= 30 tx/min even before burst cap
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0
 
-PLACEHOLDER_KEYS = {
-    "",
-    "YOUR_CTA_API_KEY_HERE",
-    "YOUR_API_KEY",
-    "REPLACE_ME",
-    "INSERT_KEY_HERE",
-}
+PLACEHOLDER_KEYS = frozenset(
+    {
+        "",
+        "YOUR_CTA_API_KEY_HERE",
+        "YOUR_API_KEY",
+        "REPLACE_ME",
+        "INSERT_KEY_HERE",
+    }
+)
+
+_TRUTHY_FLAGS = frozenset({"1", "true", "yes"})
+_CTA_TIMESTAMP_FORMATS: Tuple[str, ...] = (
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S.%f",
+    "%Y%m%d %H:%M:%S",
+    "%Y-%m-%d %H:%M:%S",
+)
 
 
 class CredentialsError(RuntimeError):
@@ -121,6 +131,11 @@ class FetchResult:
 TransportFn = Callable[[str, float], str]
 
 
+def train_key(tr: TrainPosition) -> str:
+    """Return canonical stable key ``<route_code>:<run_number>`` for a train."""
+    return f"{tr.route_code}:{tr.run_number}"
+
+
 def parse_cta_timestamp(value: Optional[str]) -> Optional[datetime]:
     """Parse timestamps formatted by CTA Train Tracker API (JSON or XML style)."""
     if not value or not isinstance(value, str):
@@ -128,12 +143,7 @@ def parse_cta_timestamp(value: Optional[str]) -> Optional[datetime]:
     cleaned = value.strip()
     if not cleaned:
         return None
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y%m%d %H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-    ):
+    for fmt in _CTA_TIMESTAMP_FORMATS:
         try:
             return datetime.strptime(cleaned, fmt)
         except ValueError:
@@ -244,9 +254,23 @@ def default_http_transport(url: str, timeout: float) -> str:
 
 def _normalize_route_code(raw_name: str) -> str:
     code = (raw_name or "").strip().lower()
-    if code == "pnk":
-        return "pink"
-    return code
+    return "pink" if code == "pnk" else code
+
+
+def _validate_routes(routes: Iterable[str]) -> Tuple[str, ...]:
+    """Normalize, deduplicate, and validate CTA route codes."""
+    validated: List[str] = []
+    seen = set()
+    for rt in routes:
+        norm = _normalize_route_code(rt)
+        if norm not in CTA_LINES:
+            raise ValueError(f"Unsupported CTA route code: {rt!r}")
+        if norm not in seen:
+            seen.add(norm)
+            validated.append(norm)
+    if not validated:
+        raise ValueError("At least one CTA route code must be specified.")
+    return tuple(validated)
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -257,7 +281,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 
 
 def _is_truthy_flag(value: Any) -> bool:
-    return str(value or "0").strip().lower() in {"1", "true", "yes"}
+    return str(value or "0").strip().lower() in _TRUTHY_FLAGS
 
 
 def _is_scheduled_train(item: Dict[str, Any]) -> bool:
@@ -426,17 +450,7 @@ class CTATrainClient:
         self._explicit_api_key = api_key
         self._transport = transport
         self.timeout_seconds = float(timeout_seconds)
-
-        validated_routes: List[str] = []
-        for rt in routes:
-            norm = _normalize_route_code(rt)
-            if norm not in CTA_LINES:
-                raise ValueError(f"Unsupported CTA route code: {rt!r}")
-            if norm not in validated_routes:
-                validated_routes.append(norm)
-        if not validated_routes:
-            raise ValueError("At least one CTA route code must be specified.")
-        self.routes: Tuple[str, ...] = tuple(validated_routes)
+        self.routes: Tuple[str, ...] = _validate_routes(routes)
 
     def _resolve_api_key(self) -> str:
         if self._explicit_api_key is not None:
@@ -477,10 +491,7 @@ class CTATrainClient:
         No automatic hidden retries are performed.
         """
         api_key = self._resolve_api_key()
-        target_routes = tuple(_normalize_route_code(r) for r in (routes or self.routes))
-        for rt in target_routes:
-            if rt not in CTA_LINES:
-                raise ValueError(f"Unsupported CTA route code: {rt!r}")
+        target_routes = _validate_routes(routes) if routes is not None else self.routes
 
         if wait_for_slot:
             self.rate_limiter.wait_and_acquire(max_wait_seconds=max_wait_seconds)
@@ -518,4 +529,5 @@ __all__ = [
     "load_api_key",
     "parse_cta_timestamp",
     "parse_positions_response",
+    "train_key",
 ]

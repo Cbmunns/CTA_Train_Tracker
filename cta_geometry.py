@@ -12,11 +12,11 @@ from cta_network import (
     DISPLAY_TRACK_SEQUENCES,
     GLOBAL_LANE_ORDER,
     LAKE_WEST_NODE_IDS,
-    LINE_POLYLINES,
     LINE_TRACKS,
     LOOP_CENTER_LAT,
     LOOP_CENTER_LON,
     LOOP_NODE_IDS,
+    LOOP_ONE_WAY_ARROWS,
     LOOP_ORDER_INNER_TO_OUTER,
     NORTH_MAIN_NODE_IDS,
     ROOS_TRUNK_NODE_IDS,
@@ -243,6 +243,125 @@ def round_polyline_corners(
     return out, node_indices
 
 
+def _resolve_segment_offset(
+    code: str,
+    a_id: str,
+    b_id: str,
+    ek: Tuple[str, str],
+    visible_set: set,
+    edge_lines: Dict[Tuple[str, str], List[str]],
+    west_lines: List[str],
+    east_lines: List[str],
+    g_north_off: float,
+    pk_north_off: float,
+    lane_gap_px: float,
+) -> float:
+    """Resolve signed perpendicular offset for one segment edge along its normal."""
+    if (
+        code == "blue"
+        and (a_id == "40380" or b_id == "40380")
+        and (
+            a_id in ("_BLUE_CL_W", "_BLUE_CL_E")
+            or b_id in ("_BLUE_CL_W", "_BLUE_CL_E")
+        )
+    ):
+        # Blue runs directly underneath innermost Pink along Clark/Lake.
+        return pk_north_off - lane_gap_px
+
+    if code in ("brn", "p") and a_id in WELLS_STEM_NODE_IDS and b_id in WELLS_STEM_NODE_IDS:
+        # North Wells stem locks pixel-exact to West Loop outer two lanes.
+        if code in west_lines:
+            idx = west_lines.index(code)
+            return -(idx - (len(west_lines) - 1) / 2.0) * lane_gap_px
+        return 0.0
+
+    if code in ("org", "g") and a_id in SE_STEM_NODE_IDS and b_id in SE_STEM_NODE_IDS:
+        # SE Wabash stem locks pixel-exact to East Loop Orange/Green lanes.
+        if code in east_lines:
+            idx = east_lines.index(code)
+            return (idx - (len(east_lines) - 1) / 2.0) * lane_gap_px
+        return 0.0
+
+    if a_id in ROOS_TRUNK_NODE_IDS and b_id in ROOS_TRUNK_NODE_IDS:
+        # Roosevelt vertical trunk: Red=0 (no slant from Harrison), Org=+1g, Grn=+2g.
+        if code == "red":
+            return 0.0
+        if code == "org":
+            return lane_gap_px if "red" in visible_set else 0.0
+        if code == "g":
+            return (
+                (lane_gap_px if "red" in visible_set else 0.0)
+                + (lane_gap_px if "org" in visible_set else 0.0)
+            )
+        return 0.0
+
+    if a_id in NORTH_MAIN_NODE_IDS and b_id in NORTH_MAIN_NODE_IDS:
+        # Fixed non-shifting vertical North Main spine: Brown=-1g, Purple=0, Red=+1g.
+        if code == "brn":
+            return -lane_gap_px
+        if code == "p":
+            return 0.0
+        if code == "red":
+            return lane_gap_px
+        return 0.0
+
+    if code in ("g", "pink") and a_id in LAKE_WEST_NODE_IDS and b_id in LAKE_WEST_NODE_IDS:
+        # West Lake St (Ashland -> Morgan -> Clinton -> _PINK_STEP_W): Green straight, Pink 1 lane below.
+        return g_north_off if code == "g" else (g_north_off - lane_gap_px)
+
+    if code == "g" and (
+        (a_id == "_PINK_STEP_W" and b_id == "_PINK_STEP_E")
+        or (a_id == "_PINK_STEP_E" and b_id == "_LOOP_NW")
+    ):
+        return g_north_off
+
+    if code == "pink" and (
+        (a_id == "_PINK_STEP_E" and b_id == "_LOOP_NW")
+        or (b_id == "_PINK_STEP_E" and a_id == "_LOOP_NW")
+    ):
+        # Pink NW stem locks pixel-exact to Pink's North Loop lane (Orange-style Y-merge).
+        return pk_north_off
+
+    return _compute_edge_offset(ek, code, edge_lines, lane_gap_px)
+
+
+_Y_MERGE_STEM_DIRS: Dict[str, Tuple[float, float]] = {
+    "_WELLS_JOIN": (0.0, -1.0),
+    "_SE_JOIN": (0.0, 1.0),
+    "_PINK_STEP_E": (-1.0, 0.0),
+}
+
+
+def _apply_y_merge_anti_foldback(
+    seq: Tuple[str, ...],
+    raw_pts: List[Tuple[float, float]],
+    code: str,
+    seg_idx: int,
+    lane_gap_px: float,
+) -> Tuple[int, int]:
+    """Resolve Y-merge draw slice indices and clamp low-zoom stem foldback."""
+    trim_spec = Y_MERGE_DRAW_SLICE.get((code, seg_idx))
+    if trim_spec is None:
+        return 0, len(seq) - 1
+
+    s0, s1 = trim_spec
+    seq_start = s0 if s0 >= 0 else len(seq) + s0
+    seq_end = s1 if s1 >= 0 else len(seq) + s1
+    end_nid = seq[seq_end]
+    stem_dir = _Y_MERGE_STEM_DIRS.get(end_nid)
+    if stem_dir is not None and seq_end >= 1:
+        p_corner = raw_pts[seq_end - 1]
+        p_end = raw_pts[seq_end]
+        proj = (p_end[0] - p_corner[0]) * stem_dir[0] + (p_end[1] - p_corner[1]) * stem_dir[1]
+        min_ahead = max(6.0, lane_gap_px * 1.4)
+        if proj < min_ahead:
+            raw_pts[seq_end] = (
+                p_corner[0] + stem_dir[0] * min_ahead,
+                p_corner[1] + stem_dir[1] * min_ahead,
+            )
+    return seq_start, seq_end
+
+
 def compute_corridor_lanes(
     visible_routes: Tuple[str, ...],
     geo_to_screen,
@@ -307,66 +426,12 @@ def compute_corridor_lanes(
                 nx, ny = _canonical_screen_normal(
                     ek[0], ek[1], ax, ay, bx, by, loop_cx, loop_cy
                 )
-                offset = 0.0
 
-                if (
-                    code == "blue"
-                    and (a_id == "40380" or b_id == "40380")
-                    and (
-                        a_id in ("_BLUE_CL_W", "_BLUE_CL_E")
-                        or b_id in ("_BLUE_CL_W", "_BLUE_CL_E")
-                    )
-                ):
-                    # Blue runs directly underneath innermost Pink along Clark/Lake.
-                    offset = pk_north_off - lane_gap_px
-                elif code in ("brn", "p") and a_id in WELLS_STEM_NODE_IDS and b_id in WELLS_STEM_NODE_IDS:
-                    # North Wells stem locks pixel-exact to West Loop outer two lanes.
-                    if code in west_lines:
-                        idx = west_lines.index(code)
-                        offset = -(idx - (len(west_lines) - 1) / 2.0) * lane_gap_px
-                elif code in ("org", "g") and a_id in SE_STEM_NODE_IDS and b_id in SE_STEM_NODE_IDS:
-                    # SE Wabash stem locks pixel-exact to East Loop Orange/Green lanes.
-                    if code in east_lines:
-                        idx = east_lines.index(code)
-                        offset = (idx - (len(east_lines) - 1) / 2.0) * lane_gap_px
-                elif a_id in ROOS_TRUNK_NODE_IDS and b_id in ROOS_TRUNK_NODE_IDS:
-                    # Roosevelt vertical trunk: Red=0 (no slant from Harrison), Org=+1g, Grn=+2g.
-                    if code == "red":
-                        offset = 0.0
-                    elif code == "org":
-                        offset = lane_gap_px if "red" in visible_set else 0.0
-                    elif code == "g":
-                        offset = (
-                            (lane_gap_px if "red" in visible_set else 0.0)
-                            + (lane_gap_px if "org" in visible_set else 0.0)
-                        )
-                elif a_id in NORTH_MAIN_NODE_IDS and b_id in NORTH_MAIN_NODE_IDS:
-                    # Fixed non-shifting vertical North Main spine: Brown=-1g, Purple=0, Red=+1g.
-                    if code == "brn":
-                        offset = -lane_gap_px
-                    elif code == "p":
-                        offset = 0.0
-                    elif code == "red":
-                        offset = lane_gap_px
-                elif code in ("g", "pink") and a_id in LAKE_WEST_NODE_IDS and b_id in LAKE_WEST_NODE_IDS:
-                    # West Lake St (Ashland -> Morgan -> Clinton -> _PINK_STEP_W): Green straight, Pink 1 lane below.
-                    offset = g_north_off if code == "g" else (g_north_off - lane_gap_px)
-                elif code == "g" and (
-                    (a_id == "_PINK_STEP_W" and b_id == "_PINK_STEP_E")
-                    or (a_id == "_PINK_STEP_E" and b_id == "_LOOP_NW")
-                ):
-                    offset = g_north_off
-                elif code == "pink" and (
-                    (a_id == "_PINK_STEP_E" and b_id == "_LOOP_NW")
-                    or (b_id == "_PINK_STEP_E" and a_id == "_LOOP_NW")
-                ):
-                    # Pink NW stem locks pixel-exact to Pink's North Loop lane (Orange-style Y-merge).
-                    offset = pk_north_off
-                elif code == "pink" and (
+                # Clean 1-lane Pink step strictly between _PINK_STEP_W and _PINK_STEP_E west of Wells.
+                if code == "pink" and (
                     (a_id == "_PINK_STEP_W" and b_id == "_PINK_STEP_E")
                     or (a_id == "_PINK_STEP_E" and b_id == "_PINK_STEP_W")
                 ):
-                    # Clean 1-lane step strictly between _PINK_STEP_W and _PINK_STEP_E west of Wells.
                     off_w = g_north_off - lane_gap_px
                     off_e = pk_north_off
                     off_a, off_b = (off_w, off_e) if a_id == "_PINK_STEP_W" else (off_e, off_w)
@@ -379,19 +444,33 @@ def compute_corridor_lanes(
                     )
                     seg_offsets.append(off_e)
                     continue
-                else:
-                    offset = _compute_edge_offset(ek, code, edge_lines, lane_gap_px)
 
-                p_start = (ax + nx * offset, ay + ny * offset)
-                p_end = (bx + nx * offset, by + ny * offset)
-                seg_lines.append((p_start, p_end, (bx - ax, by - ay)))
+                offset = _resolve_segment_offset(
+                    code=code,
+                    a_id=a_id,
+                    b_id=b_id,
+                    ek=ek,
+                    visible_set=visible_set,
+                    edge_lines=edge_lines,
+                    west_lines=west_lines,
+                    east_lines=east_lines,
+                    g_north_off=g_north_off,
+                    pk_north_off=pk_north_off,
+                    lane_gap_px=lane_gap_px,
+                )
+                seg_lines.append(
+                    (
+                        (ax + nx * offset, ay + ny * offset),
+                        (bx + nx * offset, by + ny * offset),
+                        (bx - ax, by - ay),
+                    )
+                )
                 seg_offsets.append(offset)
 
             raw_pts: List[Tuple[float, float]] = []
             node_offsets: List[float] = []
             is_loop_flags: List[bool] = []
-            for i in range(len(seq)):
-                nid = seq[i]
+            for i, nid in enumerate(seq):
                 if i == 0:
                     pt = seg_lines[0][0]
                 elif i == len(seq) - 1:
@@ -445,30 +524,9 @@ def compute_corridor_lanes(
                     if code not in station_line_pos[nid]:
                         station_line_pos[nid][code] = pt
 
-            # Resolve Y-merge draw trim bounds (in seq indices) + low-zoom anti-foldback guard.
-            trim_spec = Y_MERGE_DRAW_SLICE.get((code, seg_idx))
-            seq_start = 0
-            seq_end = len(seq) - 1
-            if trim_spec is not None:
-                s0, s1 = trim_spec
-                seq_start = s0 if s0 >= 0 else len(seq) + s0
-                seq_end = s1 if s1 >= 0 else len(seq) + s1
-                end_nid = seq[seq_end]
-                if end_nid in ("_WELLS_JOIN", "_SE_JOIN", "_PINK_STEP_E") and seq_end >= 1:
-                    p_corner = raw_pts[seq_end - 1]
-                    p_end = raw_pts[seq_end]
-                    stem_dir = (
-                        (0.0, -1.0)
-                        if end_nid == "_WELLS_JOIN"
-                        else ((0.0, 1.0) if end_nid == "_SE_JOIN" else (-1.0, 0.0))
-                    )
-                    proj = (p_end[0] - p_corner[0]) * stem_dir[0] + (p_end[1] - p_corner[1]) * stem_dir[1]
-                    min_ahead = max(6.0, lane_gap_px * 1.4)
-                    if proj < min_ahead:
-                        raw_pts[seq_end] = (
-                            p_corner[0] + stem_dir[0] * min_ahead,
-                            p_corner[1] + stem_dir[1] * min_ahead,
-                        )
+            seq_start, seq_end = _apply_y_merge_anti_foldback(
+                seq, raw_pts, code, seg_idx, lane_gap_px
+            )
 
             rounded_pts, node_indices = round_polyline_corners(
                 raw_pts,
@@ -478,13 +536,11 @@ def compute_corridor_lanes(
                 base_corner_r=base_corner_r,
             )
 
-            draw_start_pt = node_indices[seq_start]
-            draw_stop_pt = node_indices[seq_end] + 1
             segs_out.append(
                 RoundedPolyline(
                     points=rounded_pts,
                     node_indices=node_indices,
-                    draw_slice=(draw_start_pt, draw_stop_pt),
+                    draw_slice=(node_indices[seq_start], node_indices[seq_end] + 1),
                     raw_points=raw_pts,
                 )
             )
@@ -528,31 +584,30 @@ def match_train_to_real_segment(
     Cacheable across 1-second UI ticks & hover redraws because GPS telemetry
     only changes when a fresh API poll arrives.
     """
+    edges = _REAL_TRACK_EDGES.get(route_code)
+    if not edges:
+        return 0, 0, 0.0, heading_deg
+
     best_dist_sq = float("inf")
     best_seg = 0
     best_edge = 0
     best_t = 0.0
-    best_heading = heading_deg
+    best_bearing = heading_deg
     px, py = raw_lon * _CHICAGO_COS_LAT, raw_lat
 
-    for s_idx, real_seq in enumerate(LINE_TRACKS.get(route_code, ())):
-        for e_idx in range(len(real_seq) - 1):
-            a_sta = STATION_BY_ID[real_seq[e_idx]]
-            b_sta = STATION_BY_ID[real_seq[e_idx + 1]]
-            t, dist_sq = _project_point_to_segment(
-                px, py,
-                a_sta.lon * _CHICAGO_COS_LAT, a_sta.lat,
-                b_sta.lon * _CHICAGO_COS_LAT, b_sta.lat,
-            )
-            if dist_sq < best_dist_sq:
-                best_dist_sq = dist_sq
-                best_seg = s_idx
-                best_edge = e_idx
-                best_t = t
-                seg_brng = bearing_degrees(a_sta.lat, a_sta.lon, b_sta.lat, b_sta.lon)
-                best_heading = _align_heading(seg_brng, heading_deg)
+    for seg_idx, edge_idx, a_lat, _a_lon, _b_lat, _b_lon, ax, dx, dy, len_sq, seg_brng in edges:
+        t = 0.0 if len_sq <= 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - a_lat) * dy) / len_sq))
+        qx = ax + t * dx
+        qy = a_lat + t * dy
+        dist_sq = (px - qx) ** 2 + (py - qy) ** 2
+        if dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
+            best_seg = seg_idx
+            best_edge = edge_idx
+            best_t = t
+            best_bearing = seg_brng
 
-    return best_seg, best_edge, best_t, best_heading
+    return best_seg, best_edge, best_t, _align_heading(best_bearing, heading_deg)
 
 
 def project_train_to_screen_lane(
@@ -565,9 +620,8 @@ def project_train_to_screen_lane(
     cached_match: Optional[Tuple[int, int, float, float]] = None,
 ) -> Tuple[float, float, float]:
     """Project a train onto its own normalized, offset screen-space track lane."""
-    seqs = DISPLAY_TRACK_SEQUENCES.get(route_code, ())
     screen_polys = route_screen_polylines.get(route_code, ())
-    if not seqs or not screen_polys:
+    if not screen_polys:
         sx, sy = geo_to_screen(raw_lat, raw_lon)
         return sx, sy, heading_deg
 
@@ -577,40 +631,38 @@ def project_train_to_screen_lane(
         else match_train_to_real_segment(raw_lat, raw_lon, route_code, heading_deg)
     )
 
-    real_seq = LINE_TRACKS[route_code][best_seg]
-    a_id = real_seq[best_edge]
-    b_id = real_seq[best_edge + 1]
-    disp_seq = seqs[best_seg]
     disp_poly = screen_polys[best_seg]
+    disp_span = _REAL_TO_DISPLAY_SLICE.get((route_code, best_seg, best_edge))
 
-    try:
-        ia = disp_seq.index(a_id)
-        ib = disp_seq.index(b_id, ia) if ia < len(disp_seq) - 1 else -1
-    except ValueError:
-        ia, ib = -1, -1
-
-    if ia >= 0 and ib > ia:
+    if disp_span is not None:
+        ia, ib = disp_span
         node_idxs = getattr(disp_poly, "node_indices", None)
         if node_idxs is not None and ib < len(node_idxs):
-            sub_pts = disp_poly[node_idxs[ia] : node_idxs[ib] + 1]
+            p_start, p_stop = node_idxs[ia], node_idxs[ib] + 1
         else:
-            sub_pts = disp_poly[ia : ib + 1]
-        sub_lens = [
-            math.hypot(sub_pts[k + 1][0] - sub_pts[k][0], sub_pts[k + 1][1] - sub_pts[k][1])
-            for k in range(len(sub_pts) - 1)
-        ]
-        target_d = best_t * sum(sub_lens)
-        acc = 0.0
-        for k, slen in enumerate(sub_lens):
-            if acc + slen >= target_d or k == len(sub_lens) - 1:
-                local_t = 0.0 if slen < 1e-6 else max(0.0, min(1.0, (target_d - acc) / slen))
-                sx = sub_pts[k][0] + local_t * (sub_pts[k + 1][0] - sub_pts[k][0])
-                sy = sub_pts[k][1] + local_t * (sub_pts[k + 1][1] - sub_pts[k][1])
-                sdx = sub_pts[k + 1][0] - sub_pts[k][0]
-                sdy = sub_pts[k + 1][1] - sub_pts[k][1]
-                scr_brng = (math.degrees(math.atan2(sdx, -sdy)) + 360.0) % 360.0
-                return sx, sy, _align_heading(scr_brng, best_heading)
-            acc += slen
+            p_start, p_stop = ia, ib + 1
+        n_sub = p_stop - p_start - 1
+        if n_sub > 0:
+            sub_lens: List[float] = []
+            total_len = 0.0
+            for k in range(p_start, p_stop - 1):
+                p0, p1 = disp_poly[k], disp_poly[k + 1]
+                slen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                sub_lens.append(slen)
+                total_len += slen
+            target_d = best_t * total_len
+            acc = 0.0
+            for k, slen in enumerate(sub_lens):
+                if acc + slen >= target_d or k == n_sub - 1:
+                    local_t = 0.0 if slen < 1e-6 else max(0.0, min(1.0, (target_d - acc) / slen))
+                    p0, p1 = disp_poly[p_start + k], disp_poly[p_start + k + 1]
+                    sdx = p1[0] - p0[0]
+                    sdy = p1[1] - p0[1]
+                    sx = p0[0] + local_t * sdx
+                    sy = p0[1] + local_t * sdy
+                    scr_brng = (math.degrees(math.atan2(sdx, -sdy)) + 360.0) % 360.0
+                    return sx, sy, _align_heading(scr_brng, best_heading)
+                acc += slen
 
     # Fallback: nearest point on the rendered offset screen polyline
     raw_sx, raw_sy = geo_to_screen(raw_lat, raw_lon)
@@ -687,33 +739,28 @@ def snap_to_line_track(
     heading_deg: float = 0.0,
 ) -> Tuple[float, float, float]:
     """Project a train's raw lat/lon onto the nearest segment of its real GPS track."""
-    polylines = LINE_POLYLINES.get(route_code)
-    if not polylines:
+    edges = _REAL_TRACK_EDGES.get(route_code)
+    if not edges:
         return lat, lon, heading_deg
 
     best_dist_sq = float("inf")
     best_lat = lat
     best_lon = lon
-    best_heading = heading_deg
+    best_bearing = heading_deg
     px, py = lon * _CHICAGO_COS_LAT, lat
 
-    for poly in polylines:
-        for i in range(len(poly) - 1):
-            a_lat, a_lon = poly[i]
-            b_lat, b_lon = poly[i + 1]
-            t, dist_sq = _project_point_to_segment(
-                px, py,
-                a_lon * _CHICAGO_COS_LAT, a_lat,
-                b_lon * _CHICAGO_COS_LAT, b_lat,
-            )
-            if dist_sq < best_dist_sq:
-                best_dist_sq = dist_sq
-                best_lat = a_lat + t * (b_lat - a_lat)
-                best_lon = a_lon + t * (b_lon - a_lon)
-                seg_brng = bearing_degrees(a_lat, a_lon, b_lat, b_lon)
-                best_heading = _align_heading(seg_brng, heading_deg)
+    for _seg_idx, _edge_idx, a_lat, a_lon, b_lat, b_lon, ax, dx, dy, len_sq, seg_brng in edges:
+        t = 0.0 if len_sq <= 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - a_lat) * dy) / len_sq))
+        qx = ax + t * dx
+        qy = a_lat + t * dy
+        dist_sq = (px - qx) ** 2 + (py - qy) ** 2
+        if dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
+            best_lat = a_lat + t * (b_lat - a_lat)
+            best_lon = a_lon + t * (b_lon - a_lon)
+            best_bearing = seg_brng
 
-    return best_lat, best_lon, best_heading
+    return best_lat, best_lon, _align_heading(best_bearing, heading_deg)
 
 
 def format_direction_label(
@@ -738,19 +785,59 @@ def format_direction_label(
 
 
 def validate_map_data() -> List[str]:
-    """Validate internal consistency of stations, colors, and track polylines."""
+    """Validate internal consistency of stations, colors, tracks, and display topology."""
     errors: List[str] = []
+    valid_nodes = set(STATION_BY_ID) | set(VIRTUAL_NODES)
+
     for code, line in CTA_LINES.items():
         if not (len(line.color) == 7 and line.color.startswith("#")):
             errors.append(f"Line {code} has invalid color {line.color!r}")
-        if code not in LINE_TRACKS or not LINE_TRACKS[code]:
+        real_segs = LINE_TRACKS.get(code, ())
+        if not real_segs:
             errors.append(f"Line {code} has no track segments")
-        for seg_idx, seg in enumerate(LINE_TRACKS.get(code, ())):
+        disp_segs = DISPLAY_TRACK_SEQUENCES.get(code, ())
+        if len(disp_segs) != len(real_segs):
+            errors.append(
+                f"Line {code} segment count mismatch: LINE_TRACKS={len(real_segs)} vs DISPLAY={len(disp_segs)}"
+            )
+        for seg_idx, seg in enumerate(real_segs):
             if len(seg) < 2:
                 errors.append(f"Line {code} segment {seg_idx} has fewer than 2 stations")
             for sid in seg:
                 if sid not in STATION_BY_ID:
                     errors.append(f"Line {code} references unknown station ID {sid}")
+            if seg_idx < len(disp_segs):
+                for e_idx in range(len(seg) - 1):
+                    if (code, seg_idx, e_idx) not in _REAL_TO_DISPLAY_SLICE:
+                        errors.append(
+                            f"Line {code} seg {seg_idx} edge {seg[e_idx]}->{seg[e_idx + 1]} "
+                            f"missing monotonic match in DISPLAY_TRACK_SEQUENCES"
+                        )
+        for seg_idx, dseq in enumerate(disp_segs):
+            for nid in dseq:
+                if nid not in valid_nodes:
+                    errors.append(f"DISPLAY_TRACK_SEQUENCES[{code}][{seg_idx}] unknown node {nid!r}")
+
+    for (code, seg_idx), (s0, s1) in Y_MERGE_DRAW_SLICE.items():
+        disp_segs = DISPLAY_TRACK_SEQUENCES.get(code, ())
+        if seg_idx < 0 or seg_idx >= len(disp_segs):
+            errors.append(f"Y_MERGE_DRAW_SLICE references invalid segment ({code}, {seg_idx})")
+            continue
+        seq_len = len(disp_segs[seg_idx])
+        i0 = s0 if s0 >= 0 else seq_len + s0
+        i1 = s1 if s1 >= 0 else seq_len + s1
+        if not (0 <= i0 < i1 < seq_len):
+            errors.append(f"Y_MERGE_DRAW_SLICE[({code}, {seg_idx})] out of bounds: ({i0}, {i1}) for len {seq_len}")
+
+    for code, pairs in LOOP_ONE_WAY_ARROWS.items():
+        if code not in DISPLAY_TRACK_SEQUENCES:
+            errors.append(f"LOOP_ONE_WAY_ARROWS unknown route {code!r}")
+            continue
+        dseq = DISPLAY_TRACK_SEQUENCES[code][0]
+        for a_id, b_id in pairs:
+            if not any(dseq[i] == a_id and dseq[i + 1] == b_id for i in range(len(dseq) - 1)):
+                errors.append(f"LOOP_ONE_WAY_ARROWS[{code}] edge {a_id}->{b_id} not in display seq")
+
     for sta in STATIONS:
         if not (41.65 <= sta.lat <= 42.15 and -88.0 <= sta.lon <= -87.5):
             errors.append(f"Station {sta.name} ({sta.station_id}) out of Chicago bounds")
@@ -758,3 +845,58 @@ def validate_map_data() -> List[str]:
             if code not in CTA_LINES:
                 errors.append(f"Station {sta.name} references unknown line {code}")
     return errors
+
+
+# Precomputed real-track edge geometry and monotonic real->display slice index.
+# Built once at import time so GPS matching & 60 fps lane projection do zero trig/scans.
+def _build_real_track_edges() -> Dict[
+    str,
+    Tuple[Tuple[int, int, float, float, float, float, float, float, float, float, float], ...],
+]:
+    out: Dict[
+        str,
+        Tuple[Tuple[int, int, float, float, float, float, float, float, float, float, float], ...],
+    ] = {}
+    for code, segments in LINE_TRACKS.items():
+        items = []
+        for s_idx, real_seq in enumerate(segments):
+            for e_idx in range(len(real_seq) - 1):
+                a_sta = STATION_BY_ID[real_seq[e_idx]]
+                b_sta = STATION_BY_ID[real_seq[e_idx + 1]]
+                ax = a_sta.lon * _CHICAGO_COS_LAT
+                bx = b_sta.lon * _CHICAGO_COS_LAT
+                dx = bx - ax
+                dy = b_sta.lat - a_sta.lat
+                len_sq = dx * dx + dy * dy
+                seg_brng = bearing_degrees(a_sta.lat, a_sta.lon, b_sta.lat, b_sta.lon)
+                items.append(
+                    (s_idx, e_idx, a_sta.lat, a_sta.lon, b_sta.lat, b_sta.lon, ax, dx, dy, len_sq, seg_brng)
+                )
+        out[code] = tuple(items)
+    return out
+
+
+def _build_real_to_display_slice() -> Dict[Tuple[str, int, int], Tuple[int, int]]:
+    mapping: Dict[Tuple[str, int, int], Tuple[int, int]] = {}
+    for code, real_segs in LINE_TRACKS.items():
+        disp_segs = DISPLAY_TRACK_SEQUENCES.get(code, ())
+        for s_idx, real_seq in enumerate(real_segs):
+            if s_idx >= len(disp_segs):
+                continue
+            disp_seq = disp_segs[s_idx]
+            cursor = 0
+            for e_idx in range(len(real_seq) - 1):
+                a_id = real_seq[e_idx]
+                b_id = real_seq[e_idx + 1]
+                try:
+                    ia = disp_seq.index(a_id, cursor)
+                    ib = disp_seq.index(b_id, ia + 1)
+                except ValueError:
+                    continue
+                mapping[(code, s_idx, e_idx)] = (ia, ib)
+                cursor = ib
+    return mapping
+
+
+_REAL_TRACK_EDGES = _build_real_track_edges()
+_REAL_TO_DISPLAY_SLICE = _build_real_to_display_slice()

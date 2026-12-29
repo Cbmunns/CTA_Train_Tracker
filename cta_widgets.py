@@ -13,6 +13,32 @@ COLOR_DUE = "#0891B2"      # Cyan   (isApp=1 or ETA <= 30s)
 COLOR_HOLDING = "#D97706"  # Amber  (Smooth Mode: awaiting live confirmation)
 
 
+def _draw_key_icon(ic: tk.Canvas, kind: str) -> None:
+    """Render one compact legend glyph onto a 22x16 canvas."""
+    if kind == "station":
+        ic.create_line(1, 8, 21, 8, fill="#00A1DE", width=3)
+        ic.create_oval(7, 4, 15, 12, fill="#FFFFFF", outline="#00A1DE", width=1.6)
+    elif kind == "transfer":
+        ic.create_line(5, 8, 17, 8, fill="#0F172A", width=9, capstyle=tk.ROUND)
+        ic.create_line(5, 8, 17, 8, fill="#FFFFFF", width=6, capstyle=tk.ROUND)
+    elif kind == "train":
+        ic.create_oval(4, 2, 16, 14, fill="#C60C30", outline="#FFFFFF", width=1.5)
+        ic.create_polygon(21, 8, 15, 4, 15, 12, fill="#0F172A", outline="")
+    elif kind == "counter":
+        ic.create_oval(4, 1, 18, 15, fill="#009B3A", outline="#FFFFFF", width=1.2)
+        ic.create_text(11, 8, text="12", fill="#FFFFFF", font=("Segoe UI", 6, "bold"))
+    elif kind == "delayed":
+        ic.create_oval(3, 1, 17, 15, fill="", outline=COLOR_DELAYED, width=2)
+        ic.create_oval(6, 4, 14, 12, fill="#64748B", outline="#FFFFFF", width=1)
+    elif kind == "holding":
+        ic.create_oval(3, 1, 17, 15, fill="", outline=COLOR_HOLDING, width=2, dash=(3, 2))
+        ic.create_oval(6, 4, 14, 12, fill="#64748B", outline="#FFFFFF", width=1)
+    elif kind == "nearest":
+        ic.create_oval(4, 1, 18, 15, fill="", outline="#0EA5E9", width=2, dash=(3, 2))
+    elif kind == "next":
+        ic.create_oval(4, 1, 18, 15, fill="", outline="#16A34A", width=2, dash=(3, 2))
+
+
 def build_map_key_bar(parent: tk.Frame) -> tk.Frame:
     """Create the compact Map Key bar docked below the Chicago map canvas."""
     bar = tk.Frame(
@@ -48,31 +74,7 @@ def build_map_key_bar(parent: tk.Frame) -> tk.Frame:
         cell.grid(row=row, column=col, sticky=tk.W, padx=(0, 14), pady=1)
         ic = tk.Canvas(cell, bg="#F8FAFC", width=22, height=16, highlightthickness=0)
         ic.pack(side=tk.LEFT, padx=(0, 4))
-        if kind == "station":
-            ic.create_line(1, 8, 21, 8, fill="#00A1DE", width=3)
-            ic.create_oval(7, 4, 15, 12, fill="#FFFFFF", outline="#00A1DE", width=1.6)
-        elif kind == "transfer":
-            ic.create_line(5, 8, 17, 8, fill="#0F172A", width=9, capstyle=tk.ROUND)
-            ic.create_line(5, 8, 17, 8, fill="#FFFFFF", width=6, capstyle=tk.ROUND)
-        elif kind == "train":
-            ic.create_oval(4, 2, 16, 14, fill="#C60C30", outline="#FFFFFF", width=1.5)
-            ic.create_polygon(21, 8, 15, 4, 15, 12, fill="#0F172A", outline="")
-        elif kind == "counter":
-            ic.create_oval(4, 1, 18, 15, fill="#009B3A", outline="#FFFFFF", width=1.2)
-            ic.create_text(11, 8, text="12", fill="#FFFFFF", font=("Segoe UI", 6, "bold"))
-        elif kind == "delayed":
-            ic.create_oval(3, 1, 17, 15, fill="", outline=COLOR_DELAYED, width=2)
-            ic.create_oval(6, 4, 14, 12, fill="#64748B", outline="#FFFFFF", width=1)
-        elif kind == "holding":
-            ic.create_oval(3, 1, 17, 15, fill="", outline=COLOR_HOLDING, width=2, dash=(3, 2))
-            ic.create_oval(6, 4, 14, 12, fill="#64748B", outline="#FFFFFF", width=1)
-        elif kind == "selected":
-            ic.create_oval(3, 1, 17, 15, fill="", outline="#0F172A", width=2)
-            ic.create_oval(6, 4, 14, 12, fill="#64748B", outline="#FFFFFF", width=1)
-        elif kind == "nearest":
-            ic.create_oval(4, 1, 18, 15, fill="", outline="#0EA5E9", width=2, dash=(3, 2))
-        elif kind == "next":
-            ic.create_oval(4, 1, 18, 15, fill="", outline="#16A34A", width=2, dash=(3, 2))
+        _draw_key_icon(ic, kind)
         tk.Label(
             cell,
             text=text,

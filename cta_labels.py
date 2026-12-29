@@ -131,13 +131,11 @@ def segment_intersects_rect(
     return t0 <= t1
 
 
-def determine_station_axis(
-    station_id: str,
+def _compute_all_station_axes(
     route_polys: Dict[str, List[List[Tuple[float, float]]]],
-) -> str:
-    """Return ``'ew'`` if tracks through ``station_id`` run east/west, else ``'ns'``."""
-    total_dx = 0.0
-    total_dy = 0.0
+) -> Dict[str, str]:
+    """Compute ``'ew'`` / ``'ns'`` track axis for every station in a single O(nodes) pass."""
+    totals: Dict[str, List[float]] = {}
     for code, seqs in DISPLAY_TRACK_SEQUENCES.items():
         polys = route_polys.get(code)
         if not polys:
@@ -146,18 +144,33 @@ def determine_station_axis(
             if s_idx >= len(polys):
                 continue
             pts = getattr(polys[s_idx], "raw_points", polys[s_idx])
+            n_pts = len(pts)
+            n_seq = len(seq)
             for i, nid in enumerate(seq):
-                if nid != station_id or i >= len(pts):
+                if i >= n_pts or nid.startswith("_"):
                     continue
+                acc = totals.get(nid)
+                if acc is None:
+                    acc = [0.0, 0.0]
+                    totals[nid] = acc
                 if i > 0:
-                    total_dx += abs(pts[i][0] - pts[i - 1][0])
-                    total_dy += abs(pts[i][1] - pts[i - 1][1])
-                if i < len(seq) - 1 and (i + 1) < len(pts):
-                    total_dx += abs(pts[i + 1][0] - pts[i][0])
-                    total_dy += abs(pts[i + 1][1] - pts[i][1])
-    if total_dx == 0.0 and total_dy == 0.0:
-        return "ns"
-    return "ew" if total_dx >= total_dy else "ns"
+                    acc[0] += abs(pts[i][0] - pts[i - 1][0])
+                    acc[1] += abs(pts[i][1] - pts[i - 1][1])
+                if i < n_seq - 1 and (i + 1) < n_pts:
+                    acc[0] += abs(pts[i + 1][0] - pts[i][0])
+                    acc[1] += abs(pts[i + 1][1] - pts[i][1])
+    return {
+        sid: ("ns" if (dx == 0.0 and dy == 0.0) else ("ew" if dx >= dy else "ns"))
+        for sid, (dx, dy) in totals.items()
+    }
+
+
+def determine_station_axis(
+    station_id: str,
+    route_polys: Dict[str, List[List[Tuple[float, float]]]],
+) -> str:
+    """Return ``'ew'`` if tracks through ``station_id`` run east/west, else ``'ns'``."""
+    return _compute_all_station_axes(route_polys).get(station_id, "ns")
 
 
 def select_labeled_stations(
@@ -269,6 +282,53 @@ def _point_to_box_distance(px: float, py: float, box: BBox) -> float:
     return math.hypot(px - cx, py - cy)
 
 
+_TrackEntry = Tuple[Tuple[float, float], Tuple[float, float], float, float, float, float]
+
+
+def _build_collision_grids(
+    route_polys: Dict[str, List[List[Tuple[float, float]]]],
+    node_boxes: Sequence[BBox],
+    track_clearance: float,
+    viewport_w: int,
+    viewport_h: int,
+) -> Tuple[Dict[Tuple[int, int], List[_TrackEntry]], Dict[Tuple[int, int], List[BBox]]]:
+    """Build 64px viewport-clamped spatial grids for track segments and station nodes."""
+    margin = MAX_LEADER_REACH_PX + 120.0
+    max_gx = (viewport_w >> 6) + 1
+    max_gy = (viewport_h >> 6) + 1
+
+    track_grid: Dict[Tuple[int, int], List[_TrackEntry]] = {}
+    for polys in route_polys.values():
+        for poly in polys:
+            for i in range(len(poly) - 1):
+                p1, p2 = poly[i], poly[i + 1]
+                minx, maxx = (p1[0], p2[0]) if p1[0] <= p2[0] else (p2[0], p1[0])
+                miny, maxy = (p1[1], p2[1]) if p1[1] <= p2[1] else (p2[1], p1[1])
+                if maxx < -margin or minx > viewport_w + margin or maxy < -margin or miny > viewport_h + margin:
+                    continue
+                sminx = minx - track_clearance
+                sminy = miny - track_clearance
+                smaxx = maxx + track_clearance
+                smaxy = maxy + track_clearance
+                entry: _TrackEntry = (p1, p2, sminx, sminy, smaxx, smaxy)
+                gx0, gx1 = max(0, int(sminx) >> 6), min(max_gx, int(smaxx) >> 6)
+                gy0, gy1 = max(0, int(sminy) >> 6), min(max_gy, int(smaxy) >> 6)
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        track_grid.setdefault((gx, gy), []).append(entry)
+
+    node_grid: Dict[Tuple[int, int], List[BBox]] = {}
+    for nb in node_boxes:
+        nx0, ny0, nx1, ny1 = nb
+        gx0, gx1 = max(0, int(nx0) >> 6), min(max_gx, int(nx1) >> 6)
+        gy0, gy1 = max(0, int(ny0) >> 6), min(max_gy, int(ny1) >> 6)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                node_grid.setdefault((gx, gy), []).append(nb)
+
+    return track_grid, node_grid
+
+
 def compute_station_label_layout(
     visible_stations: Sequence[StationLabelInput],
     route_polys: Dict[str, List[List[Tuple[float, float]]]],
@@ -285,44 +345,12 @@ def compute_station_label_layout(
     if not chosen_stations:
         return LabelLayoutResult(items=[], total_candidates=0, hidden_count=0)
 
-    # Spatial grid (64px cells, clamped to viewport) for O(1) collision checks.
+    # Spatial grid (64px cells, clamped to viewport) + single-pass station axes.
     track_clearance = max(4.0, line_width * 0.85 + 2.0)
-    margin = MAX_LEADER_REACH_PX + 120.0
-    max_gx = (viewport_w >> 6) + 1
-    max_gy = (viewport_h >> 6) + 1
-    track_grid: Dict[Tuple[int, int], List[Tuple[Tuple[float, float], Tuple[float, float], float, float, float, float]]] = {}
-    for polys in route_polys.values():
-        for poly in polys:
-            for i in range(len(poly) - 1):
-                p1, p2 = poly[i], poly[i + 1]
-                minx, maxx = (p1[0], p2[0]) if p1[0] <= p2[0] else (p2[0], p1[0])
-                miny, maxy = (p1[1], p2[1]) if p1[1] <= p2[1] else (p2[1], p1[1])
-                if maxx < -margin or minx > viewport_w + margin or maxy < -margin or miny > viewport_h + margin:
-                    continue
-                sminx = minx - track_clearance
-                sminy = miny - track_clearance
-                smaxx = maxx + track_clearance
-                smaxy = maxy + track_clearance
-                entry = (p1, p2, sminx, sminy, smaxx, smaxy)
-                gx0 = max(0, int(sminx) >> 6)
-                gx1 = min(max_gx, int(smaxx) >> 6)
-                gy0 = max(0, int(sminy) >> 6)
-                gy1 = min(max_gy, int(smaxy) >> 6)
-                for gx in range(gx0, gx1 + 1):
-                    for gy in range(gy0, gy1 + 1):
-                        track_grid.setdefault((gx, gy), []).append(entry)
-
-    node_grid: Dict[Tuple[int, int], List[BBox]] = {}
-    for nb in node_boxes:
-        nx0, ny0, nx1, ny1 = nb
-        gx0 = max(0, int(nx0) >> 6)
-        gx1 = min(max_gx, int(nx1) >> 6)
-        gy0 = max(0, int(ny0) >> 6)
-        gy1 = min(max_gy, int(ny1) >> 6)
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                node_grid.setdefault((gx, gy), []).append(nb)
-
+    track_grid, node_grid = _build_collision_grids(
+        route_polys, node_boxes, track_clearance, viewport_w, viewport_h
+    )
+    station_axes = _compute_all_station_axes(route_polys)
     placed_grid: Dict[Tuple[int, int], List[BBox]] = {}
 
     # Tighter clustering radius so only truly adjacent different-line stops stack.
@@ -492,7 +520,7 @@ def compute_station_label_layout(
                     for shift in (0.0, 20.0, -20.0, 36.0, -36.0):
                         _add_horiz(forced_side, dist, shift)
         else:
-            axis = determine_station_axis(group[0].station_id, route_polys)
+            axis = station_axes.get(group[0].station_id, "ns")
             parity = axis_counters[axis]
             axis_counters[axis] += 1
 
@@ -634,13 +662,9 @@ def choose_callout_box(
         penalty = overlap_area + track_hits * 450.0
         return penalty, is_clear
 
-    best_box: BBox = (
-        max(margin, min(max_x0, anchor_x + 18.0)),
-        max(margin, min(max_y0, anchor_y - box_h * 0.5)),
-        0.0,
-        0.0,
-    )
-    best_box = (best_box[0], best_box[1], best_box[0] + box_w, best_box[1] + box_h)
+    init_x0 = max(margin, min(max_x0, anchor_x + 18.0))
+    init_y0 = max(margin, min(max_y0, anchor_y - box_h * 0.5))
+    best_box: BBox = (init_x0, init_y0, init_x0 + box_w, init_y0 + box_h)
     best_score = float("inf")
     seen_candidates: set[Tuple[int, int]] = set()
 

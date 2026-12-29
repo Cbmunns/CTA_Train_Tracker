@@ -27,7 +27,7 @@ import time
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from cta_api import (
     CTAAPIError,
@@ -41,6 +41,7 @@ from cta_api import (
     TrainPosition,
     format_age_timer,
     format_arrival_countdown,
+    train_key,
 )
 from cta_data import (
     ALL_ROUTE_CODES,
@@ -64,13 +65,10 @@ from cta_data import (
 )
 from cta_labels import (
     LEADER_MIN_DISP_PX,
+    LabelLayoutResult,
     StationLabelInput,
-    box_overlap_area,
     choose_callout_box,
-    cluster_close_disjoint_stations,
     compute_station_label_layout,
-    determine_station_axis,
-    segment_intersects_rect,
 )
 from cta_motion import SmoothMotionController, SmoothMotionResult, format_smooth_offset
 from cta_rate_limiter import MAX_TX_PER_DAY, MAX_TX_PER_MINUTE, RateLimiter
@@ -90,9 +88,8 @@ from cta_widgets import (
 TRAIN_COUNTER_MIN_ZOOM = 2.2
 TRAIN_SIZE_SCALE = 1.25
 HALF_CIRCLE_SIZE_SCALE = 1.50
-
-# Alias retained for any callers referencing the underscore name.
-_box_overlap_area = box_overlap_area
+_TRACK_DRAW_ORDER: Tuple[str, ...] = ("blue", "red", "y", "brn", "p", "g", "org", "pink")
+_CHICAGO_COS_LAT = math.cos(math.radians(41.88))
 
 
 def compute_train_radius(line_width: int) -> float:
@@ -119,17 +116,25 @@ def find_overlapping_same_line_indices(
     touch_margin: float = 1.0,
 ) -> Set[int]:
     """Return indices of trains visually touching/overlapping another train on the same line."""
+    by_route: Dict[str, List[Tuple[int, float, float, float]]] = {}
+    for idx, (code, x, y, r) in enumerate(items):
+        by_route.setdefault(code, []).append((idx, x, y, r))
+
     overlapping: Set[int] = set()
-    n = len(items)
-    for i in range(n):
-        code_i, xi, yi, ri = items[i]
-        for j in range(i + 1, n):
-            code_j, xj, yj, rj = items[j]
-            if code_i != code_j:
-                continue
-            if math.hypot(xj - xi, yj - yi) <= (ri + rj + touch_margin):
-                overlapping.add(i)
-                overlapping.add(j)
+    for group in by_route.values():
+        n = len(group)
+        if n < 2:
+            continue
+        for i in range(n):
+            idx_i, xi, yi, ri = group[i]
+            for j in range(i + 1, n):
+                idx_j, xj, yj, rj = group[j]
+                limit = ri + rj + touch_margin
+                dx = xj - xi
+                dy = yj - yi
+                if dx * dx + dy * dy <= limit * limit:
+                    overlapping.add(idx_i)
+                    overlapping.add(idx_j)
     return overlapping
 
 
@@ -191,7 +196,7 @@ class CTAMapApp(tk.Tk):
         self.center_lat = (MAP_LAT_MIN + MAP_LAT_MAX) / 2.0
         self.center_lon = (MAP_LON_MIN + MAP_LON_MAX) / 2.0
         self.zoom = 1.0
-        self._cos_lat = math.cos(math.radians(41.88))
+        self._cos_lat = _CHICAGO_COS_LAT
         # (start_x, start_y, start_lat, start_lon, last_x, last_y)
         self._drag_state: Optional[Tuple[int, int, float, float, int, int]] = None
 
@@ -271,7 +276,23 @@ class CTAMapApp(tk.Tk):
         return self.simulator.build_ctatt_json(now=datetime.now())
 
     def _train_key(self, tr: TrainPosition) -> str:
-        return f"{tr.route_code}:{tr.run_number}"
+        return train_key(tr)
+
+    def _find_train_by_key(self, key: Optional[str]) -> Optional[TrainPosition]:
+        if not key:
+            return None
+        for tr in self.trains:
+            if train_key(tr) == key:
+                return tr
+        return None
+
+    def _get_cached_seg_match(self, tr: TrainPosition) -> Tuple[int, int, float, float]:
+        cache_k = (tr.route_code, tr.lat, tr.lon, tr.heading)
+        seg_match = self._train_seg_cache.get(cache_k)
+        if seg_match is None:
+            seg_match = match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
+            self._train_seg_cache[cache_k] = seg_match
+        return seg_match
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -519,6 +540,7 @@ class CTAMapApp(tk.Tk):
     def _toggle_mode(self) -> None:
         self.simulation_mode = not self.simulation_mode
         self.selected_train_key = None
+        self.hovered_train_key = None
         self.trains = []
         self._train_seg_cache.clear()
         self._motion_ctrl.reset()
@@ -552,12 +574,7 @@ class CTAMapApp(tk.Tk):
             self._motion_ctrl.reset()
             if self.trains:
                 self._motion_ctrl.sync_trains(self.trains, now, initialize_at_eta=True)
-                self._smooth_results = dict(self._motion_ctrl.step_all(0.0, now))
-                # Ensure immediate snapshot exists even when dt=0
-                self._smooth_results = {
-                    k: r for k in (self._train_key(t) for t in self.trains)
-                    if (r := self._motion_ctrl.get_result(k)) is not None
-                }
+                self._smooth_results = self._motion_ctrl.snapshot_results()
             if self._tick_after_id is not None:
                 try:
                     self.after_cancel(self._tick_after_id)
@@ -612,27 +629,43 @@ class CTAMapApp(tk.Tk):
     # ------------------------------------------------------------------
     # Projection, Smooth Pan & Zoom
     # ------------------------------------------------------------------
-    def _base_scale(self) -> float:
-        w = max(200, self.canvas.winfo_width())
-        h = max(200, self.canvas.winfo_height())
+    def _base_scale_for(self, w: int, h: int) -> float:
         lon_span = (MAP_LON_MAX - MAP_LON_MIN) * self._cos_lat
         lat_span = MAP_LAT_MAX - MAP_LAT_MIN
         return min((w - 80) / lon_span, (h - 70) / lat_span)
 
+    def _base_scale(self) -> float:
+        return self._base_scale_for(max(200, self.canvas.winfo_width()), max(200, self.canvas.winfo_height()))
+
+    def _make_projector(self, w: int, h: int) -> Callable[[float, float], Tuple[float, float]]:
+        """Return a fast zero-Tcl-call ``(lat, lon) -> (x, y)`` closure for one redraw."""
+        cw, ch = max(200, w), max(200, h)
+        scale = self._base_scale_for(cw, ch) * self.zoom
+        lon_scale = self._cos_lat * scale
+        half_w = cw * 0.5
+        half_h = ch * 0.5
+        c_lat = self.center_lat
+        c_lon = self.center_lon
+
+        def _proj(lat: float, lon: float) -> Tuple[float, float]:
+            return (half_w + (lon - c_lon) * lon_scale, half_h - (lat - c_lat) * scale)
+
+        return _proj
+
     def _geo_to_screen(self, lat: float, lon: float) -> Tuple[float, float]:
         w = max(200, self.canvas.winfo_width())
         h = max(200, self.canvas.winfo_height())
-        scale = self._base_scale() * self.zoom
-        x = w / 2.0 + (lon - self.center_lon) * self._cos_lat * scale
-        y = h / 2.0 - (lat - self.center_lat) * scale
+        scale = self._base_scale_for(w, h) * self.zoom
+        x = w * 0.5 + (lon - self.center_lon) * self._cos_lat * scale
+        y = h * 0.5 - (lat - self.center_lat) * scale
         return x, y
 
     def _screen_to_geo(self, x: float, y: float) -> Tuple[float, float]:
         w = max(200, self.canvas.winfo_width())
         h = max(200, self.canvas.winfo_height())
-        scale = self._base_scale() * self.zoom
-        lon = self.center_lon + (x - w / 2.0) / (self._cos_lat * scale)
-        lat = self.center_lat - (y - h / 2.0) / scale
+        scale = self._base_scale_for(w, h) * self.zoom
+        lon = self.center_lon + (x - w * 0.5) / (self._cos_lat * scale)
+        lat = self.center_lat - (y - h * 0.5) / scale
         return lat, lon
 
     def _fit_map_to_network(self) -> None:
@@ -757,18 +790,17 @@ class CTAMapApp(tk.Tk):
             return
         key = sel[0]
         self.selected_train_key = key
-        for tr in self.trains:
-            if self._train_key(tr) == key:
-                d_lat, d_lon = (
-                    get_display_latlon(tr.nearest_station_id)
-                    if tr.nearest_station_id in STATION_BY_ID
-                    else (tr.snapped_lat, tr.snapped_lon)
-                )
-                self.center_lat = (tr.snapped_lat + d_lat) * 0.5
-                self.center_lon = (tr.snapped_lon + d_lon) * 0.5
-                if self.zoom < 2.2:
-                    self.zoom = 2.6
-                break
+        tr = self._find_train_by_key(key)
+        if tr is not None:
+            d_lat, d_lon = (
+                get_display_latlon(tr.nearest_station_id)
+                if tr.nearest_station_id in STATION_BY_ID
+                else (tr.snapped_lat, tr.snapped_lon)
+            )
+            self.center_lat = (tr.snapped_lat + d_lat) * 0.5
+            self.center_lon = (tr.snapped_lon + d_lon) * 0.5
+            if self.zoom < 2.2:
+                self.zoom = 2.6
         self._redraw_map()
         self._update_detail_card()
 
@@ -782,7 +814,7 @@ class CTAMapApp(tk.Tk):
     # ------------------------------------------------------------------
     def _tick_loop(self) -> None:
         frame_start_mono = time.monotonic()
-        self._drain_results()
+        did_redraw = self._drain_results()
 
         now_mono = time.monotonic()
         if self.polling_active and not self._fetch_in_flight and now_mono >= self.next_poll_at:
@@ -791,9 +823,10 @@ class CTAMapApp(tk.Tk):
         if self.smooth_mode and self.trains:
             dt = max(0.0, now_mono - self._last_anim_mono)
             self._last_anim_mono = now_mono
-            self._smooth_results = dict(self._motion_ctrl.step_all(dt, datetime.now()))
+            self._smooth_results = self._motion_ctrl.step_all(dt, datetime.now())
             if self._drag_state is None:
                 self._redraw_map()
+                did_redraw = True
         else:
             self._last_anim_mono = now_mono
 
@@ -805,7 +838,7 @@ class CTAMapApp(tk.Tk):
             if self.sidebar_visible:
                 self._refresh_sidebar()
                 self._update_detail_card()
-            if not self.smooth_mode and self.trains and self._drag_state is None:
+            if not did_redraw and not self.smooth_mode and self.trains and self._drag_state is None:
                 self._redraw_map()
 
         if self.smooth_mode:
@@ -851,7 +884,9 @@ class CTAMapApp(tk.Tk):
             self.status_message = "Requesting updated train positions..."
             self.status_is_error = False
 
-    def _drain_results(self) -> None:
+    def _drain_results(self) -> bool:
+        """Process completed background fetch results. Returns True if map redrew."""
+        did_redraw = False
         while True:
             try:
                 kind, payload = self._result_queue.get_nowait()
@@ -866,10 +901,7 @@ class CTAMapApp(tk.Tk):
                 self.last_response_ts = payload.response_timestamp or datetime.now()
                 if self.smooth_mode:
                     self._motion_ctrl.sync_trains(self.trains, datetime.now(), initialize_at_eta=False)
-                    self._smooth_results = {
-                        k: r for k in (self._train_key(t) for t in self.trains)
-                        if (r := self._motion_ctrl.get_result(k)) is not None
-                    }
+                    self._smooth_results = self._motion_ctrl.snapshot_results()
                 mode_word = "Simulated" if self.simulation_mode else "Live"
                 ts_txt = self.last_response_ts.strftime("%H:%M:%S")
                 sched_note = (
@@ -882,7 +914,9 @@ class CTAMapApp(tk.Tk):
                     f"across all 8 lines (1 API transaction{sched_note})."
                 )
                 self.status_is_error = False
-                self._redraw_map()
+                if not self.smooth_mode:
+                    self._redraw_map()
+                    did_redraw = True
                 if self.sidebar_visible:
                     self._refresh_sidebar()
                     self._update_detail_card()
@@ -903,6 +937,7 @@ class CTAMapApp(tk.Tk):
             else:
                 self.status_message = f"Unexpected error: {payload}"
                 self.status_is_error = True
+        return did_redraw
 
     def _update_telemetry_bar(self) -> None:
         limiter = self.sim_rate_limiter if self.simulation_mode else self.rate_limiter
@@ -999,15 +1034,17 @@ class CTAMapApp(tk.Tk):
         return items
 
     def _refresh_sidebar(self) -> None:
+        if not self.sidebar_visible:
+            return
         now = datetime.now()
         visible = self._filtered_trains(now=now)
         self.train_count_lbl.configure(text=f"Active Trains ({len(visible)})")
 
-        existing = set(self.train_tree.get_children())
-        seen: Set[str] = set()
         current_order = list(self.train_tree.get_children())
+        existing = set(current_order)
+        seen: Set[str] = set()
         for idx, tr in enumerate(visible):
-            key = self._train_key(tr)
+            key = train_key(tr)
             seen.add(key)
             arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
             age_txt, age_sec = format_age_timer(tr.prediction_time, now)
@@ -1035,10 +1072,12 @@ class CTAMapApp(tk.Tk):
             self.train_tree.delete(old_key)
 
     def _update_detail_card(self) -> None:
+        if not self.sidebar_visible:
+            return
         if not self.selected_train_key:
             self.detail_text.configure(text="Click any train circle on the map or row above to inspect.")
             return
-        match = next((t for t in self.trains if self._train_key(t) == self.selected_train_key), None)
+        match = self._find_train_by_key(self.selected_train_key)
         if match is None:
             self.detail_text.configure(text="Selected train is no longer active.")
             return
@@ -1100,6 +1139,7 @@ class CTAMapApp(tk.Tk):
         if w < 50 or h < 50:
             return
 
+        proj = self._make_projector(w, h)
         visible_routes = tuple(code for code in ALL_ROUTE_CODES if self.visible_lines[code].get())
         sta_mode = self.station_label_mode.get()
         static_key: Tuple[object, ...] = (
@@ -1110,49 +1150,45 @@ class CTAMapApp(tk.Tk):
         if force_static or static_key != self._static_layer_key:
             c.delete("all")
             self._static_layer_key = static_key
-            self._draw_static_map_layer(w, h, visible_routes, sta_mode)
+            self._draw_static_map_layer(w, h, visible_routes, sta_mode, proj)
         else:
             c.delete("dynamic")
 
-        self._draw_dynamic_train_layer(w, h)
+        self._draw_dynamic_train_layer(w, h, proj)
 
-    def _draw_static_map_layer(
+    def _draw_background_and_water(
         self,
+        c: tk.Canvas,
         w: int,
         h: int,
-        visible_routes: Tuple[str, ...],
-        sta_mode: str,
-    ) -> None:
-        c = self.canvas
-
-        # 1. Subtle Chicago background grid
+        proj: Callable[[float, float], Tuple[float, float]],
+    ) -> List[Tuple[float, float, float, float]]:
+        """Draw subtle coordinate grid, Lake Michigan, Chicago River, and geo labels."""
         grid_step = 0.05
         lon_g = math.floor(MAP_LON_MIN / grid_step) * grid_step
         while lon_g <= MAP_LON_MAX + 0.08:
-            x, _ = self._geo_to_screen(MAP_LAT_MIN, lon_g)
+            x, _ = proj(MAP_LAT_MIN, lon_g)
             if -20 <= x <= w + 20:
                 c.create_line(x, 0, x, h, fill="#F3F4F6", width=1, tags="static")
             lon_g += grid_step
         lat_g = math.floor(MAP_LAT_MIN / grid_step) * grid_step
         while lat_g <= MAP_LAT_MAX + 0.08:
-            _, y = self._geo_to_screen(lat_g, MAP_LON_MIN)
+            _, y = proj(lat_g, MAP_LON_MIN)
             if -20 <= y <= h + 20:
                 c.create_line(0, y, w, y, fill="#F3F4F6", width=1, tags="static")
             lat_g += grid_step
 
-        # 2. Lake Michigan & Chicago River
-        lake_pts = [coord for lat, lon in LAKE_MICHIGAN_POLYGON for coord in self._geo_to_screen(lat, lon)]
+        lake_pts = [coord for lat, lon in LAKE_MICHIGAN_POLYGON for coord in proj(lat, lon)]
         c.create_polygon(lake_pts, fill="#EAF4FB", outline="#BCDDF4", width=1.5, tags="static")
 
         river_w = max(2, int(2.5 * min(2.0, self.zoom ** 0.4)))
         for river in CHICAGO_RIVER_LINES:
-            rpts = [coord for lat, lon in river for coord in self._geo_to_screen(lat, lon)]
+            rpts = [coord for lat, lon in river for coord in proj(lat, lon)]
             c.create_line(rpts, fill="#D5EAF7", width=river_w, capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static")
 
-        # 3. Soft geographic reference labels (track bboxes to keep callouts clear)
         geo_label_boxes: List[Tuple[float, float, float, float]] = []
         for text, lat, lon, fsize in GEO_LABELS:
-            x, y = self._geo_to_screen(lat, lon)
+            x, y = proj(lat, lon)
             if -40 <= x <= w + 40 and -20 <= y <= h + 20:
                 tid = c.create_text(
                     x, y, text=text,
@@ -1162,25 +1198,16 @@ class CTAMapApp(tk.Tk):
                 gbb = c.bbox(tid)
                 if gbb:
                     geo_label_boxes.append((float(gbb[0]), float(gbb[1]), float(gbb[2]), float(gbb[3])))
+        return geo_label_boxes
 
-        # 4. Normalized, dense, concentric-rounded CTA 'L' track lanes
-        line_width = max(3, min(6, int(round(3.0 + 0.42 * min(6.0, self.zoom)))))
-        self._last_line_width = line_width
-        lane_gap_px = float(line_width) + (1.5 if self.zoom < 3.0 else 2.1)
-        corner_radius_px = max(7.0, min(26.0, 8.0 + self.zoom * 2.5))
-
-        route_polys, station_line_pos, _edge_orders = compute_corridor_lanes(
-            visible_routes=visible_routes,
-            geo_to_screen=self._geo_to_screen,
-            lane_gap_px=lane_gap_px,
-            corner_radius_px=corner_radius_px,
-        )
-        self._last_screen_polylines = route_polys
-        self._last_station_line_pos = station_line_pos
-
-        # Two-pass rendering per route (all white halos first, then all colored strokes)
-        # using Y-merge trimmed slices so every Loop entry/exit melds seamlessly at 1.0x width.
-        for code in ("blue", "red", "y", "brn", "p", "g", "org", "pink"):
+    @staticmethod
+    def _draw_track_lanes(
+        c: tk.Canvas,
+        route_polys: Dict[str, List[List[Tuple[float, float]]]],
+        line_width: int,
+    ) -> None:
+        """Two-pass per-route rendering (white halos then colored strokes) using Y-merge trims."""
+        for code in _TRACK_DRAW_ORDER:
             if code not in route_polys:
                 continue
             line = CTA_LINES[code]
@@ -1218,15 +1245,15 @@ class CTAMapApp(tk.Tk):
                         capstyle=tk.ROUND, joinstyle=tk.ROUND, tags="static",
                     )
 
-        # 4b. Crisp white one-way direction chevrons on the 4 one-way Loop lines
-        #     (Brown CCW; Purple, Orange, Pink CW — Green/Red/Blue remain two-way).
-        if self.zoom >= 2.8:
-            self._draw_loop_direction_arrows(c, route_polys, line_width)
-
-        # 4c. Subtle interior Loop transfer links (Jackson solid tunnel + Lake-Washington Pedway)
-        self._draw_loop_transfer_links(c, station_line_pos, visible_routes, line_width)
-
-        # 5. Station nodes (centered circles or multi-line oval pills)
+    def _draw_station_nodes(
+        self,
+        c: tk.Canvas,
+        w: int,
+        h: int,
+        station_line_pos: Dict[str, Dict[str, Tuple[float, float]]],
+        line_width: int,
+    ) -> Tuple[List[StationLabelInput], List[Tuple[float, float, float, float]]]:
+        """Render single-line circles and multi-line transfer pills, recording hit targets."""
         node_r = max(2.8, min(5.4, line_width * 0.78))
         station_inputs: List[StationLabelInput] = []
         node_boxes: List[Tuple[float, float, float, float]] = []
@@ -1269,28 +1296,11 @@ class CTAMapApp(tk.Tk):
                     cx=cx, cy=cy, bbox=bbox,
                 )
             )
+        return station_inputs, node_boxes
 
-        # 5b. Anti-bunching collision-free station labels (via cta_labels)
-        layout = compute_station_label_layout(
-            visible_stations=station_inputs,
-            route_polys=route_polys,
-            node_boxes=node_boxes,
-            sta_mode=sta_mode,
-            zoom=self.zoom,
-            line_width=line_width,
-            viewport_w=w,
-            viewport_h=h,
-            measure_fn=self._measure_label_text,
-        )
-
-        # Subtle toolbar note when crowded low-zoom All hides stops to avoid bunching.
-        if sta_mode == "All" and layout.hidden_count > 0:
-            shown = layout.total_candidates - layout.hidden_count
-            self.hint_lbl.configure(text=f"Showing {shown}/{layout.total_candidates} stops — zoom in for more")
-        else:
-            self.hint_lbl.configure(text="Hover/click train for details")
-
-        # Leader lines first (only for short displaced labels > 14px, <= 42px)
+    @staticmethod
+    def _draw_station_labels(c: tk.Canvas, layout: LabelLayoutResult) -> None:
+        """Render short leader lines and crisp horizontal / 45-deg station labels."""
         for item in layout.items:
             if item.displacement <= LEADER_MIN_DISP_PX:
                 continue
@@ -1301,7 +1311,6 @@ class CTAMapApp(tk.Tk):
                 fill="#94A3B8", width=1, dash=(2, 2), tags="static",
             )
 
-        # Crisp text labels (45-deg rotated on E/W tracks, horizontal on N/S & Loop)
         for item in layout.items:
             if item.angle != 0.0:
                 row = item.rows[0]
@@ -1341,9 +1350,16 @@ class CTAMapApp(tk.Tk):
                         tags="static",
                     )
 
-        # Cache static visual boxes & per-route viewport track segments so
-        # highlighted train callout placement only avoids its own color's tracks
-        # and runs in sub-millisecond time even at 60 fps Smooth Mode.
+    def _cache_static_obstacles(
+        self,
+        w: int,
+        h: int,
+        node_boxes: List[Tuple[float, float, float, float]],
+        geo_label_boxes: List[Tuple[float, float, float, float]],
+        layout: LabelLayoutResult,
+        route_polys: Dict[str, List[List[Tuple[float, float]]]],
+    ) -> None:
+        """Cache static visual boxes & per-route viewport track segments for fast callout placement."""
         self._static_visual_boxes = list(node_boxes) + geo_label_boxes + [item.box for item in layout.items]
         self._static_track_segs_by_route = {}
         for r_code, polys in route_polys.items():
@@ -1358,6 +1374,58 @@ class CTAMapApp(tk.Tk):
                         continue
                     segs_here.append((p1, p2))
             self._static_track_segs_by_route[r_code] = segs_here
+
+    def _draw_static_map_layer(
+        self,
+        w: int,
+        h: int,
+        visible_routes: Tuple[str, ...],
+        sta_mode: str,
+        proj: Callable[[float, float], Tuple[float, float]],
+    ) -> None:
+        c = self.canvas
+        geo_label_boxes = self._draw_background_and_water(c, w, h, proj)
+
+        line_width = max(3, min(6, int(round(3.0 + 0.42 * min(6.0, self.zoom)))))
+        self._last_line_width = line_width
+        lane_gap_px = float(line_width) + (1.5 if self.zoom < 3.0 else 2.1)
+        corner_radius_px = max(7.0, min(26.0, 8.0 + self.zoom * 2.5))
+
+        route_polys, station_line_pos, _edge_orders = compute_corridor_lanes(
+            visible_routes=visible_routes,
+            geo_to_screen=proj,
+            lane_gap_px=lane_gap_px,
+            corner_radius_px=corner_radius_px,
+        )
+        self._last_screen_polylines = route_polys
+        self._last_station_line_pos = station_line_pos
+
+        self._draw_track_lanes(c, route_polys, line_width)
+        if self.zoom >= 2.8:
+            self._draw_loop_direction_arrows(c, route_polys, line_width)
+        self._draw_loop_transfer_links(c, station_line_pos, visible_routes, line_width)
+
+        station_inputs, node_boxes = self._draw_station_nodes(c, w, h, station_line_pos, line_width)
+        layout = compute_station_label_layout(
+            visible_stations=station_inputs,
+            route_polys=route_polys,
+            node_boxes=node_boxes,
+            sta_mode=sta_mode,
+            zoom=self.zoom,
+            line_width=line_width,
+            viewport_w=w,
+            viewport_h=h,
+            measure_fn=self._measure_label_text,
+        )
+
+        if sta_mode == "All" and layout.hidden_count > 0:
+            shown = layout.total_candidates - layout.hidden_count
+            self.hint_lbl.configure(text=f"Showing {shown}/{layout.total_candidates} stops — zoom in for more")
+        else:
+            self.hint_lbl.configure(text="Hover/click train for details")
+
+        self._draw_station_labels(c, layout)
+        self._cache_static_obstacles(w, h, node_boxes, geo_label_boxes, layout, route_polys)
 
     @staticmethod
     def _draw_loop_direction_arrows(
@@ -1454,6 +1522,23 @@ class CTAMapApp(tk.Tk):
                 tags=("static", "loop_transfer_link"),
             )
 
+    @staticmethod
+    def _ring_style(
+        is_sel: bool,
+        is_hov: bool,
+        is_holding: bool,
+        is_delayed: bool,
+        is_half: bool,
+    ) -> Optional[Tuple[float, str, float, Tuple[int, ...]]]:
+        """Return ``(pad_px, outline_color, width, dash)`` for a train's outer status ring."""
+        if is_sel or is_hov:
+            return (3.5 if is_half else 4.0, "#0F172A", 2.5, ())
+        if is_holding:
+            return (2.8 if is_half else 3.5, COLOR_HOLDING, 2.2, (3, 2))
+        if is_delayed:
+            return (2.5 if is_half else 3.0, COLOR_DELAYED, 2.0, ())
+        return None
+
     def _draw_train_marker(
         self,
         tr: TrainPosition,
@@ -1473,32 +1558,22 @@ class CTAMapApp(tk.Tk):
         rad = math.radians(lane_heading)
         dx, dy = math.sin(rad), -math.cos(rad)
         px, py = right_side_unit_vector(lane_heading)
+        ring = self._ring_style(is_sel, is_hov, is_holding, tr.is_delayed, is_half)
 
         if is_half:
             eff_r = r * HALF_CIRCLE_SIZE_SCALE
             htx, hty = tx + px * 0.8, ty + py * 0.8
             arc_start = right_half_circle_arc_start(lane_heading)
-            if is_sel or is_hov:
-                hr = eff_r + 3.5
-                c.create_arc(
-                    htx - hr, hty - hr, htx + hr, hty + hr,
-                    start=arc_start, extent=-180, style=tk.CHORD,
-                    fill="", outline="#0F172A", width=2.5, tags="dynamic",
-                )
-            elif is_holding:
-                hr = eff_r + 2.8
-                c.create_arc(
-                    htx - hr, hty - hr, htx + hr, hty + hr,
-                    start=arc_start, extent=-180, style=tk.CHORD,
-                    fill="", outline=COLOR_HOLDING, width=2.2, dash=(3, 2), tags="dynamic",
-                )
-            elif tr.is_delayed:
-                hr = eff_r + 2.5
-                c.create_arc(
-                    htx - hr, hty - hr, htx + hr, hty + hr,
-                    start=arc_start, extent=-180, style=tk.CHORD,
-                    fill="", outline=COLOR_DELAYED, width=2.0, tags="dynamic",
-                )
+            if ring is not None:
+                pad_px, col, wid, dash = ring
+                hr = eff_r + pad_px
+                ring_kw: Dict[str, object] = {
+                    "start": arc_start, "extent": -180, "style": tk.CHORD,
+                    "fill": "", "outline": col, "width": wid, "tags": "dynamic",
+                }
+                if dash:
+                    ring_kw["dash"] = dash
+                c.create_arc(htx - hr, hty - hr, htx + hr, hty + hr, **ring_kw)
             c.create_arc(
                 htx - eff_r, hty - eff_r, htx + eff_r, hty + eff_r,
                 start=arc_start, extent=-180, style=tk.CHORD,
@@ -1520,12 +1595,13 @@ class CTAMapApp(tk.Tk):
             counter_max_w = (eff_r - 1.5) * 1.15
             counter_size = 8 if eff_r >= 15.0 else (7 if eff_r >= 11.5 else 6)
         else:
-            if is_sel or is_hov:
-                c.create_oval(tx - r - 4, ty - r - 4, tx + r + 4, ty + r + 4, fill="", outline="#0F172A", width=2.5, tags="dynamic")
-            elif is_holding:
-                c.create_oval(tx - r - 3.5, ty - r - 3.5, tx + r + 3.5, ty + r + 3.5, fill="", outline=COLOR_HOLDING, width=2.2, dash=(3, 2), tags="dynamic")
-            elif tr.is_delayed:
-                c.create_oval(tx - r - 3, ty - r - 3, tx + r + 3, ty + r + 3, fill="", outline=COLOR_DELAYED, width=2.0, tags="dynamic")
+            if ring is not None:
+                pad_px, col, wid, dash = ring
+                rr = r + pad_px
+                ring_kw = {"fill": "", "outline": col, "width": wid, "tags": "dynamic"}
+                if dash:
+                    ring_kw["dash"] = dash
+                c.create_oval(tx - rr, ty - rr, tx + rr, ty + rr, **ring_kw)
             c.create_oval(tx - r, ty - r, tx + r, ty + r, fill=tr.line_color, outline="#FFFFFF", width=2.0, tags="dynamic")
             arrow_len = max(5.5, r * 0.62)
             arrow_w = max(4.2, r * 0.48)
@@ -1551,39 +1627,182 @@ class CTAMapApp(tk.Tk):
                         fill=tr.text_color, font=("Segoe UI", counter_size, "bold"), tags="dynamic",
                     )
 
-    def _draw_dynamic_train_layer(self, w: int, h: int) -> None:
+    def _draw_selected_station_highlights(
+        self,
+        c: tk.Canvas,
+        selected_train: TrainPosition,
+        station_line_pos: Dict[str, Dict[str, Tuple[float, float]]],
+        line_width: int,
+        proj: Callable[[float, float], Tuple[float, float]],
+    ) -> None:
+        """Draw blue (nearest) and green (next) station rings for the selected train."""
+        for sid, ring_color in (
+            (selected_train.nearest_station_id, "#0EA5E9"),
+            (selected_train.next_station_id, "#16A34A"),
+        ):
+            per_line = station_line_pos.get(sid)
+            if per_line:
+                p_a, p_b, _ = self._station_capsule_endpoints(list(per_line.values()))
+                for col, wid, dash in (
+                    (ring_color, max(20.0, line_width + 13.0), (4, 3)),
+                    ("#FFFFFF", max(15.0, line_width + 8.0), ()),
+                    ("#0F172A", max(8.0, line_width + 4.0), ()),
+                    ("#FFFFFF", max(5.0, line_width + 1.0), ()),
+                ):
+                    kwargs: Dict[str, object] = {"fill": col, "width": wid, "capstyle": tk.ROUND, "tags": "dynamic"}
+                    if dash:
+                        kwargs["dash"] = dash
+                    c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], **kwargs)
+            elif sid in STATION_BY_ID:
+                sx, sy = proj(*get_display_latlon(sid))
+                c.create_oval(sx - 11, sy - 11, sx + 11, sy + 11, outline=ring_color, width=2.5, dash=(3, 2), tags="dynamic")
+
+    def _draw_off_mode_station_pins(
+        self,
+        c: tk.Canvas,
+        w: int,
+        station_line_pos: Dict[str, Dict[str, Tuple[float, float]]],
+        line_width: int,
+    ) -> List[Tuple[float, float, float, float]]:
+        """Render interactive hovered and pinned station callouts while Stations == 'Off'."""
+        dynamic_label_boxes: List[Tuple[float, float, float, float]] = []
+        if self.station_label_mode.get() != "Off":
+            return dynamic_label_boxes
+
+        active_sids = [sid for sid in sorted(self.pinned_station_ids) if sid in station_line_pos]
+        if (
+            self.hovered_station_id
+            and self.hovered_station_id in station_line_pos
+            and self.hovered_station_id not in active_sids
+        ):
+            active_sids.append(self.hovered_station_id)
+
+        for sid in active_sids:
+            sta = STATION_BY_ID.get(sid)
+            per_line = station_line_pos.get(sid)
+            if sta is None or not per_line:
+                continue
+            is_pinned = sid in self.pinned_station_ids
+            p_a, p_b, (scx, scy) = self._station_capsule_endpoints(list(per_line.values()))
+            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#0F172A" if is_pinned else "#475569", width=max(12.0, line_width + 7.0), capstyle=tk.ROUND, tags="dynamic")
+            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#FFFFFF", width=max(8.0, line_width + 3.0), capstyle=tk.ROUND, tags="dynamic")
+            lbl_anchor = tk.SW if scx < w - 180 else tk.SE
+            lbl_x = max(p_a[0], p_b[0]) + 10.0 if scx < w - 180 else min(p_a[0], p_b[0]) - 10.0
+            lbl_y = max(20.0, scy - 8.0)
+            t_id = c.create_text(
+                lbl_x, lbl_y, text=sta.name, anchor=lbl_anchor,
+                fill="#0F172A", font=("Segoe UI", 8, "bold" if is_pinned else "normal"), tags="dynamic",
+            )
+            bb = c.bbox(t_id)
+            if bb:
+                rbox = (bb[0] - 5, bb[1] - 2, bb[2] + 5, bb[3] + 2)
+                rect = c.create_rectangle(
+                    *rbox,
+                    fill="#FFFFFF", outline="#0F172A" if is_pinned else "#64748B",
+                    width=1.5 if is_pinned else 1.0, tags="dynamic",
+                )
+                c.tag_lower(rect, t_id)
+                dynamic_label_boxes.append((float(rbox[0]), float(rbox[1]), float(rbox[2]), float(rbox[3])))
+        return dynamic_label_boxes
+
+    def _draw_train_callout(
+        self,
+        c: tk.Canvas,
+        w: int,
+        h: int,
+        callout_target: Tuple[TrainPosition, float, float, float],
+        positioned: List[Tuple[TrainPosition, str, float, float, float, float, bool, bool, bool]],
+        overlapping_idxs: Set[int],
+        dynamic_label_boxes: List[Tuple[float, float, float, float]],
+        line_width: int,
+        now: datetime,
+    ) -> None:
+        """Draw obstacle-free floating detail card for the hovered/selected train."""
+        tr, tx, ty, lane_heading = callout_target
+        arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
+        age_txt, _ = format_age_timer(tr.prediction_time, now)
+        cardinal = compass_label(lane_heading)
+        smooth_line = ""
+        if self.smooth_mode:
+            sm = self._smooth_results.get(train_key(tr))
+            if sm is not None:
+                off_txt = format_smooth_offset(sm.offset_from_true_miles)
+                if sm.holding_station_name:
+                    smooth_line = f"\nSmooth: Holding at {sm.holding_station_name} (Δ {off_txt} vs true)"
+                else:
+                    smooth_line = f"\nSmooth: {sm.speed_mph:.1f} mph ({sm.phase}, Δ {off_txt} vs true)"
+        card_txt = (
+            f"Train #{tr.run_number} — {tr.line_name}\n"
+            f"Dir: [{cardinal}] {tr.direction_label}\n"
+            f"Nearest: {tr.nearest_station_name} ({tr.nearest_station_miles:.2f} mi)\n"
+            f"Next: {tr.next_station_name}\n"
+            f"ETA: {arr_txt}\n"
+            f"Location Age: {age_txt}{smooth_line}"
+        )
+        card_fnt = self._get_label_font(8, True)
+        lines = card_txt.split("\n")
+        text_w = max(float(card_fnt.measure(ln)) for ln in lines)
+        text_h = float(card_fnt.metrics("linespace")) * len(lines)
+        box_w = text_w + 18.0
+        box_h = text_h + 14.0
+
+        # Avoid covering static nodes, station/geo labels, pinned callouts, AND
+        # trains/tracks of the SAME color line (other-color trains & lines may be covered).
+        same_color_train_boxes: List[Tuple[float, float, float, float]] = []
+        for idx_t, (tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
+            if tr_t.route_code != tr.route_code:
+                continue
+            pad_r = (pr_t * HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t) + 8.0
+            same_color_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
+
+        obstacles = self._static_visual_boxes + dynamic_label_boxes + same_color_train_boxes
+        bx0, by0, bx1, by1 = choose_callout_box(
+            anchor_x=tx,
+            anchor_y=ty,
+            box_w=box_w,
+            box_h=box_h,
+            viewport_w=w,
+            viewport_h=h,
+            obstacle_boxes=obstacles,
+            track_segments=self._static_track_segs_by_route.get(tr.route_code, ()),
+            track_pad=max(4.0, line_width * 0.85 + 2.0),
+        )[0]
+
+        lx = max(bx0, min(bx1, tx))
+        ly = max(by0, min(by1, ty))
+        if math.hypot(lx - tx, ly - ty) > 6.0:
+            c.create_line(
+                tx, ty, lx, ly,
+                fill=tr.line_color, width=1.4, dash=(3, 2), tags="dynamic",
+            )
+
+        c.create_rectangle(
+            bx0, by0, bx1, by1,
+            fill="#FFFFFF", outline=tr.line_color, width=2.5,
+            tags=("dynamic", "train_callout"),
+        )
+        c.create_text(
+            bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
+            fill="#0F172A", font=("Segoe UI", 8, "bold"),
+            tags=("dynamic", "train_callout_text"),
+        )
+
+    def _draw_dynamic_train_layer(
+        self,
+        w: int,
+        h: int,
+        proj: Callable[[float, float], Tuple[float, float]],
+    ) -> None:
         c = self.canvas
         route_polys = self._last_screen_polylines
         station_line_pos = self._last_station_line_pos
         line_width = self._last_line_width
         self._train_hit_targets = []
 
-        # 6. Highlight nearest & next station when a train is selected
-        if self.selected_train_key:
-            selected_train = next((t for t in self.trains if self._train_key(t) == self.selected_train_key), None)
-            if selected_train is not None:
-                for sid, ring_color in (
-                    (selected_train.nearest_station_id, "#0EA5E9"),
-                    (selected_train.next_station_id, "#16A34A"),
-                ):
-                    per_line = station_line_pos.get(sid)
-                    if per_line:
-                        p_a, p_b, _ = self._station_capsule_endpoints(list(per_line.values()))
-                        for col, wid, dash in (
-                            (ring_color, max(20.0, line_width + 13.0), (4, 3)),
-                            ("#FFFFFF", max(15.0, line_width + 8.0), ()),
-                            ("#0F172A", max(8.0, line_width + 4.0), ()),
-                            ("#FFFFFF", max(5.0, line_width + 1.0), ()),
-                        ):
-                            kwargs: Dict[str, object] = {"fill": col, "width": wid, "capstyle": tk.ROUND, "tags": "dynamic"}
-                            if dash:
-                                kwargs["dash"] = dash
-                            c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], **kwargs)
-                    elif sid in STATION_BY_ID:
-                        sx, sy = self._geo_to_screen(*get_display_latlon(sid))
-                        c.create_oval(sx - 11, sy - 11, sx + 11, sy + 11, outline=ring_color, width=2.5, dash=(3, 2), tags="dynamic")
+        selected_train = self._find_train_by_key(self.selected_train_key)
+        if selected_train is not None:
+            self._draw_selected_station_highlights(c, selected_train, station_line_pos, line_width, proj)
 
-        # 7. Active live trains (with cached real-segment matching!)
         now = datetime.now()
         train_r = compute_train_radius(line_width)
         callout_target: Optional[Tuple[TrainPosition, float, float, float]] = None
@@ -1593,7 +1812,7 @@ class CTAMapApp(tk.Tk):
         for tr in self.trains:
             if not self.visible_lines[tr.route_code].get():
                 continue
-            key = self._train_key(tr)
+            key = train_key(tr)
             is_holding = False
             if self.smooth_mode:
                 sm = self._smooth_results.get(key)
@@ -1601,18 +1820,14 @@ class CTAMapApp(tk.Tk):
                     seg_match = sm.cached_match
                     is_holding = sm.holding_station_id is not None
                 else:
-                    seg_match = match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
+                    seg_match = self._get_cached_seg_match(tr)
             else:
-                cache_k = (tr.route_code, tr.lat, tr.lon, tr.heading)
-                seg_match = self._train_seg_cache.get(cache_k)
-                if seg_match is None:
-                    seg_match = match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
-                    self._train_seg_cache[cache_k] = seg_match
+                seg_match = self._get_cached_seg_match(tr)
 
             tx, ty, lane_heading = project_train_to_screen_lane(
                 raw_lat=tr.lat, raw_lon=tr.lon, route_code=tr.route_code,
                 heading_deg=tr.heading, route_screen_polylines=route_polys,
-                geo_to_screen=self._geo_to_screen, cached_match=seg_match,
+                geo_to_screen=proj, cached_match=seg_match,
             )
             if tx < -40 or tx > w + 40 or ty < -40 or ty > h + 40:
                 continue
@@ -1632,115 +1847,12 @@ class CTAMapApp(tk.Tk):
             if is_sel or is_hov:
                 callout_target = (tr, tx, ty, lane_heading)
 
-        # 7b. Interactive hovered / pinned station names while Stations == "Off"
-        dynamic_label_boxes: List[Tuple[float, float, float, float]] = []
-        if self.station_label_mode.get() == "Off":
-            active_sids = [sid for sid in sorted(self.pinned_station_ids) if sid in station_line_pos]
-            if (
-                self.hovered_station_id
-                and self.hovered_station_id in station_line_pos
-                and self.hovered_station_id not in active_sids
-            ):
-                active_sids.append(self.hovered_station_id)
+        dynamic_label_boxes = self._draw_off_mode_station_pins(c, w, station_line_pos, line_width)
 
-            for sid in active_sids:
-                sta = STATION_BY_ID.get(sid)
-                per_line = station_line_pos.get(sid)
-                if sta is None or not per_line:
-                    continue
-                is_pinned = sid in self.pinned_station_ids
-                p_a, p_b, (scx, scy) = self._station_capsule_endpoints(list(per_line.values()))
-                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#0F172A" if is_pinned else "#475569", width=max(12.0, line_width + 7.0), capstyle=tk.ROUND, tags="dynamic")
-                c.create_line(p_a[0], p_a[1], p_b[0], p_b[1], fill="#FFFFFF", width=max(8.0, line_width + 3.0), capstyle=tk.ROUND, tags="dynamic")
-                lbl_anchor = tk.SW if scx < w - 180 else tk.SE
-                lbl_x = max(p_a[0], p_b[0]) + 10.0 if scx < w - 180 else min(p_a[0], p_b[0]) - 10.0
-                lbl_y = max(20.0, scy - 8.0)
-                t_id = c.create_text(
-                    lbl_x, lbl_y, text=sta.name, anchor=lbl_anchor,
-                    fill="#0F172A", font=("Segoe UI", 8, "bold" if is_pinned else "normal"), tags="dynamic",
-                )
-                bb = c.bbox(t_id)
-                if bb:
-                    rbox = (bb[0] - 5, bb[1] - 2, bb[2] + 5, bb[3] + 2)
-                    rect = c.create_rectangle(
-                        *rbox,
-                        fill="#FFFFFF", outline="#0F172A" if is_pinned else "#64748B",
-                        width=1.5 if is_pinned else 1.0, tags="dynamic",
-                    )
-                    c.tag_lower(rect, t_id)
-                    dynamic_label_boxes.append((float(rbox[0]), float(rbox[1]), float(rbox[2]), float(rbox[3])))
-
-        # 8. Obstacle-free floating callout card ONLY for hovered / selected train
         if callout_target is not None:
-            tr, tx, ty, lane_heading = callout_target
-            arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
-            age_txt, _ = format_age_timer(tr.prediction_time, now)
-            cardinal = compass_label(lane_heading)
-            smooth_line = ""
-            if self.smooth_mode:
-                sm = self._smooth_results.get(self._train_key(tr))
-                if sm is not None:
-                    off_txt = format_smooth_offset(sm.offset_from_true_miles)
-                    if sm.holding_station_name:
-                        smooth_line = f"\nSmooth: Holding at {sm.holding_station_name} (Δ {off_txt} vs true)"
-                    else:
-                        smooth_line = f"\nSmooth: {sm.speed_mph:.1f} mph ({sm.phase}, Δ {off_txt} vs true)"
-            card_txt = (
-                f"Train #{tr.run_number} — {tr.line_name}\n"
-                f"Dir: [{cardinal}] {tr.direction_label}\n"
-                f"Nearest: {tr.nearest_station_name} ({tr.nearest_station_miles:.2f} mi)\n"
-                f"Next: {tr.next_station_name}\n"
-                f"ETA: {arr_txt}\n"
-                f"Location Age: {age_txt}{smooth_line}"
-            )
-            # Measure card footprint accurately before choosing an obstacle-free spot.
-            card_fnt = self._get_label_font(8, True)
-            lines = card_txt.split("\n")
-            text_w = max(float(card_fnt.measure(ln)) for ln in lines)
-            text_h = float(card_fnt.metrics("linespace")) * len(lines)
-            box_w = text_w + 18.0
-            box_h = text_h + 14.0
-
-            # Avoid covering static nodes, station/geo labels, pinned callouts, AND
-            # trains/tracks of the SAME color line (other-color trains & lines may be covered).
-            same_color_train_boxes: List[Tuple[float, float, float, float]] = []
-            for idx_t, (tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
-                if tr_t.route_code != tr.route_code:
-                    continue
-                pad_r = (pr_t * HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t) + 8.0
-                same_color_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
-
-            obstacles = self._static_visual_boxes + dynamic_label_boxes + same_color_train_boxes
-            bx0, by0, bx1, by1 = choose_callout_box(
-                anchor_x=tx,
-                anchor_y=ty,
-                box_w=box_w,
-                box_h=box_h,
-                viewport_w=w,
-                viewport_h=h,
-                obstacle_boxes=obstacles,
-                track_segments=self._static_track_segs_by_route.get(tr.route_code, ()),
-                track_pad=max(4.0, line_width * 0.85 + 2.0),
-            )[0]
-
-            # Thin pointer leader line from train center to nearest point on the callout card.
-            lx = max(bx0, min(bx1, tx))
-            ly = max(by0, min(by1, ty))
-            if math.hypot(lx - tx, ly - ty) > 6.0:
-                c.create_line(
-                    tx, ty, lx, ly,
-                    fill=tr.line_color, width=1.4, dash=(3, 2), tags="dynamic",
-                )
-
-            c.create_rectangle(
-                bx0, by0, bx1, by1,
-                fill="#FFFFFF", outline=tr.line_color, width=2.5,
-                tags=("dynamic", "train_callout"),
-            )
-            c.create_text(
-                bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
-                fill="#0F172A", font=("Segoe UI", 8, "bold"),
-                tags=("dynamic", "train_callout_text"),
+            self._draw_train_callout(
+                c, w, h, callout_target, positioned, overlapping_idxs,
+                dynamic_label_boxes, line_width, now,
             )
 
 
