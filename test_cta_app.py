@@ -1318,7 +1318,8 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
             ]
             self.assertEqual(len(card_texts), 1)
             self.assertIn("Dir: [", card_texts[0])
-            self.assertIn("Location Age:", card_texts[0])
+            self.assertIn("Prediction Time:", card_texts[0])
+            self.assertIn("Last Moved:", card_texts[0])
         finally:
             app.destroy()
 
@@ -1756,6 +1757,135 @@ class TestSmoothModeMotion(unittest.TestCase):
         self.assertEqual(snap["red:801"], ctrl.get_result("red:801"))
         snap.clear()
         self.assertIsNotNone(ctrl.get_result("red:801"))
+
+    def test_movement_tracking_and_timestamp_labels(self) -> None:
+        from cta_map_app import CTAMapApp, MOVEMENT_EPS_DEG
+
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.update_idletasks()
+            s_sox = STATION_BY_ID["40190"]
+            t0 = datetime(2026, 12, 29, 12, 0, 0)
+            t1 = t0 + timedelta(seconds=15)
+            t2 = t0 + timedelta(seconds=35)
+
+            # First poll initializes movement timestamp to t0
+            tr0 = self._make_red_train(
+                lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+                prdt=t0, arr_t=t0 + timedelta(seconds=90),
+            )
+            tr_other = self._make_red_train(
+                lat=s_sox.lat + 0.01, lon=s_sox.lon, next_sid="41230",
+                prdt=t0, arr_t=t0 + timedelta(seconds=90), run_number="803",
+            )
+            app._update_train_movement([tr0, tr_other], t0)
+            self.assertEqual(app._train_movement["red:801"][2], t0)
+            self.assertIn("red:803", app._train_movement)
+
+            # Same coordinates (or sub-threshold jitter) keep original last-moved time even with newer tmst
+            tr1 = self._make_red_train(
+                lat=s_sox.lat + MOVEMENT_EPS_DEG * 0.5, lon=s_sox.lon, next_sid="41230",
+                prdt=t1, arr_t=t1 + timedelta(seconds=80),
+            )
+            app._update_train_movement([tr1], t1)
+            self.assertEqual(app._train_movement["red:801"][2], t0)
+            # Dropped train is pruned
+            self.assertNotIn("red:803", app._train_movement)
+
+            # Meaningful coordinate change bumps last-moved timestamp to t2
+            tr2 = self._make_red_train(
+                lat=s_sox.lat - 0.002, lon=s_sox.lon, next_sid="41230",
+                prdt=t2, arr_t=t2 + timedelta(seconds=60),
+            )
+            app.trains = [tr2]
+            app.last_response_ts = t2
+            app.selected_train_key = "red:801"
+            app._update_train_movement(app.trains, t2)
+            self.assertEqual(app._train_movement["red:801"][2], t2)
+
+            # Sidebar detail card clearly distinguishes all three timestamps
+            app._update_detail_card()
+            detail = app.detail_text.cget("text")
+            self.assertIn("Prediction Time (prdt):", detail)
+            self.assertIn("Last Moved (lat/lon):", detail)
+            self.assertIn("API Feed (tmst):", detail)
+            self.assertIn(t2.strftime("%H:%M:%S"), detail)
+            self.assertNotIn("Location Timestamp:", detail)
+
+            # In-dot counter reflects last-moved age, not prediction age, when zoomed in
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.station_label_mode.set("Off")
+            app.update()
+            now_real = datetime.now()
+            tr_counter = self._make_red_train(
+                lat=s_sox.lat - 0.002, lon=s_sox.lon, next_sid="41230",
+                prdt=now_real - timedelta(seconds=5),
+                arr_t=now_real + timedelta(seconds=60),
+            )
+            app.trains = [tr_counter]
+            app._train_movement = {"red:801": (tr_counter.lat, tr_counter.lon, now_real - timedelta(seconds=42))}
+            app.selected_train_key = None
+            app.center_lat = tr_counter.lat
+            app.center_lon = tr_counter.lon
+            app.zoom = 6.0
+            app._redraw_map()
+            dot_texts = [
+                app.canvas.itemcget(i, "text")
+                for i in app.canvas.find_all()
+                if app.canvas.type(i) == "text"
+                and app.canvas.itemcget(i, "text").isdigit()
+            ]
+            self.assertEqual(len(dot_texts), 1)
+            self.assertGreaterEqual(int(dot_texts[0]), 40)
+
+            # Hover/selected callout shows predicted time clock value and last moved age
+            app.selected_train_key = "red:801"
+            app._redraw_map()
+            card_texts = [
+                app.canvas.itemcget(i, "text")
+                for i in app.canvas.find_all()
+                if app.canvas.type(i) == "text" and "Train #801" in app.canvas.itemcget(i, "text")
+            ]
+            self.assertEqual(len(card_texts), 1)
+            self.assertIn(f"Prediction Time: {tr_counter.prediction_time.strftime('%H:%M:%S')}", card_texts[0])
+            self.assertIn("Last Moved:", card_texts[0])
+
+            # Sidebar Age column displays, sorts, and tags rows using last-moved age
+            tr_fresh_moved = self._make_red_train(
+                lat=s_sox.lat + 0.01, lon=s_sox.lon, next_sid="41230",
+                prdt=now_real - timedelta(seconds=100),  # stale prdt
+                arr_t=now_real + timedelta(seconds=120),
+                run_number="805",
+            )
+            tr_stale_moved = self._make_red_train(
+                lat=s_sox.lat - 0.002, lon=s_sox.lon, next_sid="41230",
+                prdt=now_real - timedelta(seconds=3),    # fresh prdt
+                arr_t=now_real + timedelta(seconds=120),
+                run_number="801",
+            )
+            app.trains = [tr_stale_moved, tr_fresh_moved]
+            app._train_movement = {
+                "red:801": (tr_stale_moved.lat, tr_stale_moved.lon, now_real - timedelta(seconds=95)),
+                "red:805": (tr_fresh_moved.lat, tr_fresh_moved.lon, now_real - timedelta(seconds=8)),
+            }
+            app._sort_column = "age"
+            app._sort_reverse = False
+            app._refresh_sidebar()
+            order = list(app.train_tree.get_children())
+            self.assertEqual(order, ["red:805", "red:801"])
+            self.assertEqual(app.train_tree.item("red:805", "tags"), ("fresh",))
+            self.assertEqual(app.train_tree.item("red:801", "tags"), ("stale",))
+            age_col_805 = app.train_tree.item("red:805", "values")[5]
+            age_col_801 = app.train_tree.item("red:801", "values")[5]
+            self.assertTrue(age_col_805.endswith("s ago") and int(age_col_805.split("s")[0]) < 20)
+            self.assertIn(":", age_col_801)  # >= 95s -> formatted as m:ss ago
+
+            # Mode switch clears movement history
+            app._toggle_mode()
+            self.assertEqual(app._train_movement, {})
+        finally:
+            app.destroy()
 
 
 if __name__ == "__main__":

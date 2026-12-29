@@ -63,7 +63,7 @@ def build_map_key_bar(parent: tk.Frame) -> tk.Frame:
         (0, 1, "station", "Single-line station"),
         (0, 2, "transfer", "Transfer station (multi-line)"),
         (0, 3, "train", "Active live train + heading"),
-        (0, 4, "counter", "Age (sec) inside dot (zoomed)"),
+        (0, 4, "counter", "Last-moved age (s) in dot (zoomed)"),
         (1, 1, "delayed", "Purple ring = Delayed"),
         (1, 2, "holding", "Amber ring = Holding (Smooth)"),
         (1, 3, "nearest", "Blue dashed = Nearest station"),

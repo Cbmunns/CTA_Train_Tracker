@@ -88,6 +88,7 @@ from cta_widgets import (
 TRAIN_COUNTER_MIN_ZOOM = 2.2
 TRAIN_SIZE_SCALE = 1.25
 HALF_CIRCLE_SIZE_SCALE = 1.50
+MOVEMENT_EPS_DEG = 1e-5  # ~1m threshold to treat reported lat/lon as moved
 _TRACK_DRAW_ORDER: Tuple[str, ...] = ("blue", "red", "y", "brn", "p", "g", "org", "pink")
 _CHICAGO_COS_LAT = math.cos(math.radians(41.88))
 
@@ -139,7 +140,7 @@ def find_overlapping_same_line_indices(
 
 
 def format_center_age_counter(age_seconds: int) -> str:
-    """Format compact in-dot counter showing seconds since last location timestamp."""
+    """Format compact in-dot counter showing seconds since last observed movement."""
     if age_seconds < 0:
         return ""
     if age_seconds < 1000:
@@ -185,9 +186,10 @@ class CTAMapApp(tk.Tk):
         self._fetch_in_flight = False
         self._result_queue: "queue.Queue[Tuple[str, object]]" = queue.Queue()
 
-        # Train state & cached real-segment matches (cleared on fresh poll)
+        # Train state, cached real-segment matches & client-side movement tracking
         self.trains: List[TrainPosition] = []
         self._train_seg_cache: Dict[Tuple[str, float, float, float], Tuple[int, int, float, float]] = {}
+        self._train_movement: Dict[str, Tuple[float, float, datetime]] = {}
         self.last_response_ts: Optional[datetime] = None
         self.status_message: str = "Initializing..."
         self.status_is_error: bool = False
@@ -543,6 +545,7 @@ class CTAMapApp(tk.Tk):
         self.hovered_train_key = None
         self.trains = []
         self._train_seg_cache.clear()
+        self._train_movement.clear()
         self._motion_ctrl.reset()
         self._smooth_results = {}
         self._update_mode_badge()
@@ -899,6 +902,7 @@ class CTAMapApp(tk.Tk):
                 self.trains = payload.trains
                 self._train_seg_cache.clear()
                 self.last_response_ts = payload.response_timestamp or datetime.now()
+                self._update_train_movement(self.trains, self.last_response_ts)
                 if self.smooth_mode:
                     self._motion_ctrl.sync_trains(self.trains, datetime.now(), initialize_at_eta=False)
                     self._smooth_results = self._motion_ctrl.snapshot_results()
@@ -938,6 +942,35 @@ class CTAMapApp(tk.Tk):
                 self.status_message = f"Unexpected error: {payload}"
                 self.status_is_error = True
         return did_redraw
+
+    def _update_train_movement(self, trains: List[TrainPosition], obs_ts: datetime) -> None:
+        """Record the timestamp when each train's reported lat/lon last changed."""
+        updated: Dict[str, Tuple[float, float, datetime]] = {}
+        for tr in trains:
+            key = train_key(tr)
+            prev = self._train_movement.get(key)
+            if prev is None:
+                updated[key] = (tr.lat, tr.lon, obs_ts)
+            else:
+                plat, plon, _moved_ts = prev
+                if abs(tr.lat - plat) > MOVEMENT_EPS_DEG or abs(tr.lon - plon) > MOVEMENT_EPS_DEG:
+                    updated[key] = (tr.lat, tr.lon, obs_ts)
+                else:
+                    updated[key] = prev
+        self._train_movement = updated
+
+    def _last_moved_ts(self, key: str) -> Optional[datetime]:
+        """Return timestamp when the train's reported lat/lon last changed."""
+        entry = self._train_movement.get(key)
+        return entry[2] if entry is not None else None
+
+    def _format_last_moved(self, key: str, now: datetime) -> str:
+        """Format last observed coordinate change timestamp and age."""
+        moved_ts = self._last_moved_ts(key)
+        if moved_ts is None:
+            return "N/A"
+        age_txt, _ = format_age_timer(moved_ts, now)
+        return f"{moved_ts.strftime('%H:%M:%S')} ({age_txt})"
 
     def _update_telemetry_bar(self) -> None:
         limiter = self.sim_rate_limiter if self.simulation_mode else self.rate_limiter
@@ -995,7 +1028,7 @@ class CTAMapApp(tk.Tk):
                 eta = float("inf")
             return (eta, tr.next_station_name.lower(), tr.run_number.zfill(4))
         if col == "age":
-            _txt, age_sec = format_age_timer(tr.prediction_time, now)
+            _txt, age_sec = format_age_timer(self._last_moved_ts(train_key(tr)), now)
             return (age_sec if age_sec >= 0 else 10**9, tr.line_name.lower(), tr.run_number.zfill(4))
         return (tr.route_code, tr.run_number.zfill(4))
 
@@ -1047,7 +1080,7 @@ class CTAMapApp(tk.Tk):
             key = train_key(tr)
             seen.add(key)
             arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
-            age_txt, age_sec = format_age_timer(tr.prediction_time, now)
+            age_txt, age_sec = format_age_timer(self._last_moved_ts(key), now)
             values = (
                 tr.run_number,
                 CTA_LINES[tr.route_code].short_name,
@@ -1086,6 +1119,8 @@ class CTAMapApp(tk.Tk):
         arr_txt = format_arrival_countdown(match.arrival_time, now, match.is_approaching, match.is_delayed)
         age_txt, _ = format_age_timer(match.prediction_time, now)
         prdt_txt = match.prediction_time.strftime("%H:%M:%S") if match.prediction_time else "N/A"
+        api_ts_txt = self.last_response_ts.strftime("%H:%M:%S") if self.last_response_ts else "N/A"
+        moved_txt = self._format_last_moved(self.selected_train_key, now)
         flags_txt = [f for f, cond in (("APPROACHING", match.is_approaching), ("DELAYED", match.is_delayed)) if cond]
         status_line = " · ".join(flags_txt) if flags_txt else "In service"
         smooth_extra = ""
@@ -1108,7 +1143,9 @@ class CTAMapApp(tk.Tk):
                 f"Nearest Station: {match.nearest_station_name} ({match.nearest_station_miles:.2f} mi)\n"
                 f"Next Station: {match.next_station_name}\n"
                 f"Projected Arrival: {arr_txt}\n"
-                f"Location Timestamp: {prdt_txt}  (Age: {age_txt})\n"
+                f"Prediction Time (prdt): {prdt_txt}  (Age: {age_txt})\n"
+                f"Last Moved (lat/lon): {moved_txt}\n"
+                f"API Feed (tmst): {api_ts_txt}\n"
                 f"Status: {status_line}{smooth_extra}"
             )
         )
@@ -1617,7 +1654,7 @@ class CTAMapApp(tk.Tk):
             counter_size = 8 if r >= 12.0 else (7 if r >= 9.5 else 6)
 
         if self.zoom >= TRAIN_COUNTER_MIN_ZOOM:
-            _age_txt, age_sec = format_age_timer(tr.prediction_time, now)
+            _age_txt, age_sec = format_age_timer(self._last_moved_ts(key), now)
             counter_txt = format_center_age_counter(age_sec)
             if counter_txt:
                 tw, th = self._measure_label_text(counter_txt, counter_size, True)
@@ -1721,6 +1758,8 @@ class CTAMapApp(tk.Tk):
         tr, tx, ty, lane_heading = callout_target
         arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
         age_txt, _ = format_age_timer(tr.prediction_time, now)
+        prdt_txt = tr.prediction_time.strftime("%H:%M:%S") if tr.prediction_time else "N/A"
+        moved_age_txt, _ = format_age_timer(self._last_moved_ts(train_key(tr)), now)
         cardinal = compass_label(lane_heading)
         smooth_line = ""
         if self.smooth_mode:
@@ -1737,7 +1776,8 @@ class CTAMapApp(tk.Tk):
             f"Nearest: {tr.nearest_station_name} ({tr.nearest_station_miles:.2f} mi)\n"
             f"Next: {tr.next_station_name}\n"
             f"ETA: {arr_txt}\n"
-            f"Location Age: {age_txt}{smooth_line}"
+            f"Prediction Time: {prdt_txt} ({age_txt})\n"
+            f"Last Moved: {moved_age_txt}{smooth_line}"
         )
         card_fnt = self._get_label_font(8, True)
         lines = card_txt.split("\n")
