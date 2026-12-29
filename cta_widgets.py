@@ -8,9 +8,9 @@ import tkinter as tk
 COLOR_FRESH = "#15803D"    # Green  (< 45s)
 COLOR_AGING = "#CA8A04"    # Yellow (45-89s)
 COLOR_STALE = "#DC2626"    # Red    (>= 90s)
-COLOR_DELAYED = "#7E22CE"  # Purple (isDly=1)
-COLOR_DUE = "#0891B2"      # Cyan   (isApp=1 or ETA <= 30s)
-COLOR_HOLDING = "#D97706"  # Amber  (Smooth Mode: awaiting live confirmation)
+COLOR_DELAYED = "#7E22CE"      # Purple (isDly=1)
+COLOR_HOLDING = "#D97706"      # Amber  (Smooth Mode: awaiting live confirmation)
+COLOR_BUNCHING = "#EFFF00"     # Neon yellow (Bunching: 2+ same-dir trains on edge)
 
 
 def _draw_key_icon(ic: tk.Canvas, kind: str) -> None:
@@ -23,7 +23,7 @@ def _draw_key_icon(ic: tk.Canvas, kind: str) -> None:
         ic.create_line(5, 8, 17, 8, fill="#FFFFFF", width=6, capstyle=tk.ROUND)
     elif kind == "train":
         ic.create_oval(4, 2, 16, 14, fill="#C60C30", outline="#FFFFFF", width=1.5)
-        ic.create_polygon(21, 8, 15, 4, 15, 12, fill="#0F172A", outline="")
+        ic.create_polygon(21, 8, 15, 4, 15, 12, fill=COLOR_FRESH, outline="#FFFFFF", width=0.8)
     elif kind == "counter":
         ic.create_oval(4, 1, 18, 15, fill="#009B3A", outline="#FFFFFF", width=1.2)
         ic.create_text(11, 8, text="12", fill="#FFFFFF", font=("Segoe UI", 6, "bold"))
@@ -37,6 +37,12 @@ def _draw_key_icon(ic: tk.Canvas, kind: str) -> None:
         ic.create_oval(4, 1, 18, 15, fill="", outline="#0EA5E9", width=2, dash=(3, 2))
     elif kind == "next":
         ic.create_oval(4, 1, 18, 15, fill="", outline="#16A34A", width=2, dash=(3, 2))
+    elif kind == "bunching":
+        ic.create_line(1, 10, 21, 10, fill="#0F172A", width=11, capstyle=tk.ROUND)
+        ic.create_line(1, 10, 21, 10, fill=COLOR_BUNCHING, width=9, capstyle=tk.ROUND)
+        ic.create_line(1, 10, 21, 10, fill="#FFFFFF", width=5, capstyle=tk.ROUND)
+        ic.create_line(1, 10, 21, 10, fill="#C60C30", width=2.5, capstyle=tk.ROUND)
+        ic.create_line(11, 1, 11, 7, fill="#0F172A", width=2, arrow=tk.LAST, arrowshape=(4, 5, 2.5))
 
 
 def build_map_key_bar(parent: tk.Frame) -> tk.Frame:
@@ -62,12 +68,13 @@ def build_map_key_bar(parent: tk.Frame) -> tk.Frame:
     items = (
         (0, 1, "station", "Single-line station"),
         (0, 2, "transfer", "Transfer station (multi-line)"),
-        (0, 3, "train", "Active live train + heading"),
+        (0, 3, "train", "Train + G/Y/R moved arrow"),
         (0, 4, "counter", "Last-moved age (s) in dot (zoomed)"),
         (1, 1, "delayed", "Purple ring = Delayed"),
         (1, 2, "holding", "Amber ring = Holding (Smooth)"),
         (1, 3, "nearest", "Blue dashed = Nearest station"),
         (1, 4, "next", "Green dashed = Next station"),
+        (0, 5, "bunching", "Neon yellow = Bunching (2+)"),
     )
     for row, col, kind, text in items:
         cell = tk.Frame(bar, bg="#F8FAFC")
@@ -100,10 +107,10 @@ def build_sidebar_key_table(parent: tk.Frame) -> tk.LabelFrame:
     key_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
 
     entries = (
-        (0, 0, COLOR_FRESH, "● Fresh", "Green (< 45s old)"),
-        (0, 1, COLOR_AGING, "● Aging", "Yellow (45–89s old)"),
-        (1, 0, COLOR_STALE, "● Stale", "Red (≥ 90s old)"),
-        (1, 1, COLOR_DUE, "● Due", "Cyan (≤ 30s / app.)"),
+        (0, 0, COLOR_FRESH, "● Fresh", "Green (moved < 45s)"),
+        (0, 1, COLOR_AGING, "● Aging", "Yellow (moved 45–89s)"),
+        (1, 0, COLOR_STALE, "● Stale", "Red (moved ≥ 90s)"),
+        (1, 1, "#475569", "Due col.", "≤ 30s / approaching"),
         (2, 0, COLOR_DELAYED, "● Delayed", "Purple (isDly=1)"),
         (2, 1, "#475569", "Live only", "Scheduled excluded"),
     )

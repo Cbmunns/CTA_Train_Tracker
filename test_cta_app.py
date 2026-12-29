@@ -694,7 +694,6 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
         from cta_map_app import (
             COLOR_AGING,
             COLOR_DELAYED,
-            COLOR_DUE,
             COLOR_FRESH,
             COLOR_STALE,
             CTAMapApp,
@@ -711,7 +710,7 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
             self.assertGreater(len(app.trains), 10)
 
             # Verify every column header sorts ascending & toggles descending cleanly
-            for col in ("run", "line", "dir", "nearest", "next_arr", "age"):
+            for col in ("run", "line", "dir", "nearest", "next_arr", "due", "age"):
                 app._sort_by_column(col)
                 self.assertEqual(app._sort_column, col)
                 self.assertFalse(app._sort_reverse)
@@ -728,14 +727,14 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
             runs = [int(app.train_tree.item(iid, "values")[0]) for iid in app.train_tree.get_children()]
             self.assertEqual(runs, sorted(runs))
 
-            # Verify updated color palette constants
+            # Verify updated color palette constants (Due is a column, not a color tag)
             self.assertEqual(str(app.train_tree.tag_configure("fresh", "foreground")), COLOR_FRESH)
             self.assertEqual(str(app.train_tree.tag_configure("aging", "foreground")), COLOR_AGING)
             self.assertEqual(str(app.train_tree.tag_configure("stale", "foreground")), COLOR_STALE)
             self.assertEqual(str(app.train_tree.tag_configure("delayed", "foreground")), COLOR_DELAYED)
-            self.assertEqual(str(app.train_tree.tag_configure("due", "foreground")), COLOR_DUE)
+            self.assertEqual(str(app.train_tree.tag_configure("due", "foreground")), "")
 
-            # Verify tag classification priority: delayed > due > stale > aging > fresh
+            # Verify tag classification priority: delayed > stale > aging > fresh
             now = datetime(2026, 12, 28, 18, 0, 0)
             base = app.trains[0]
             from dataclasses import replace
@@ -745,8 +744,11 @@ class TestParserGeometryAndSimulator(unittest.TestCase):
             self.assertEqual(app._classify_train_tag(t_fresh, now, 10), "fresh")
             self.assertEqual(app._classify_train_tag(t_fresh, now, 60), "aging")
             self.assertEqual(app._classify_train_tag(t_fresh, now, 95), "stale")
-            self.assertEqual(app._classify_train_tag(t_due, now, 10), "due")
+            self.assertEqual(app._classify_train_tag(t_due, now, 10), "fresh")
+            self.assertEqual(app._classify_train_tag(t_due, now, 95), "stale")
             self.assertEqual(app._classify_train_tag(t_dly, now, 10), "delayed")
+            self.assertFalse(app._is_train_due(t_fresh, now))
+            self.assertTrue(app._is_train_due(t_due, now))
         finally:
             app.destroy()
 
@@ -1408,8 +1410,8 @@ class TestSmoothModeMotion(unittest.TestCase):
         now = datetime(2026, 12, 28, 20, 0, 0)
         ctrl = SmoothMotionController()
         tr = self._make_red_train(
-            lat=s_cermak.lat,
-            lon=s_cermak.lon,
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.02,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.02,
             next_sid="40190",
             prdt=now,
             arr_t=now + timedelta(seconds=100),
@@ -1489,7 +1491,9 @@ class TestSmoothModeMotion(unittest.TestCase):
 
         ctrl_fast = SmoothMotionController()
         tr_fast = self._make_red_train(
-            lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
             prdt=now, arr_t=now + timedelta(seconds=30), heading=180.0,
         )
         ctrl_fast.sync_trains([tr_fast], now)
@@ -1502,7 +1506,9 @@ class TestSmoothModeMotion(unittest.TestCase):
 
         ctrl_pad = SmoothMotionController()
         tr_pad = self._make_red_train(
-            lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
             prdt=now, arr_t=now + timedelta(seconds=420), heading=180.0,
         )
         ctrl_pad.sync_trains([tr_pad], now)
@@ -1583,7 +1589,9 @@ class TestSmoothModeMotion(unittest.TestCase):
         now = datetime(2026, 12, 28, 20, 0, 0)
         ctrl = SmoothMotionController()
         tr = self._make_red_train(
-            lat=s_cermak.lat, lon=s_cermak.lon, next_sid="40190",
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.02,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.02,
+            next_sid="40190",
             prdt=now, arr_t=now + timedelta(seconds=90), heading=180.0,
         )
         ctrl.sync_trains([tr], now)
@@ -1673,7 +1681,9 @@ class TestSmoothModeMotion(unittest.TestCase):
         now = datetime(2026, 12, 28, 20, 0, 0)
         ctrl = SmoothMotionController()
         tr_start = self._make_red_train(
-            lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
             prdt=now, arr_t=now + timedelta(seconds=160), heading=180.0,
         )
         ctrl.sync_trains([tr_start], now)
@@ -1698,7 +1708,9 @@ class TestSmoothModeMotion(unittest.TestCase):
         # 2. Positive delta (smooth ahead of true GPS) -> actively slows down below cruise!
         ctrl2 = SmoothMotionController()
         tr2 = self._make_red_train(
-            lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
             prdt=now, arr_t=now + timedelta(seconds=160), heading=180.0,
         )
         ctrl2.sync_trains([tr2], now)
@@ -1876,14 +1888,403 @@ class TestSmoothModeMotion(unittest.TestCase):
             self.assertEqual(order, ["red:805", "red:801"])
             self.assertEqual(app.train_tree.item("red:805", "tags"), ("fresh",))
             self.assertEqual(app.train_tree.item("red:801", "tags"), ("stale",))
-            age_col_805 = app.train_tree.item("red:805", "values")[5]
-            age_col_801 = app.train_tree.item("red:801", "values")[5]
+            self.assertEqual(app.train_tree.item("red:805", "values")[5], "")
+            self.assertEqual(app.train_tree.item("red:801", "values")[5], "")
+            age_col_805 = app.train_tree.item("red:805", "values")[6]
+            age_col_801 = app.train_tree.item("red:801", "values")[6]
             self.assertTrue(age_col_805.endswith("s ago") and int(age_col_805.split("s")[0]) < 20)
             self.assertIn(":", age_col_801)  # >= 95s -> formatted as m:ss ago
+
+            # Due appears in its own column without overriding row location-age color
+            from dataclasses import replace as _replace
+            tr_due_stale = _replace(tr_stale_moved, is_approaching=True, arrival_time=now_real + timedelta(seconds=12))
+            app.trains = [tr_due_stale, tr_fresh_moved]
+            app._sort_column = "due"
+            app._sort_reverse = False
+            app._refresh_sidebar()
+            self.assertEqual(list(app.train_tree.get_children()), ["red:801", "red:805"])
+            self.assertEqual(app.train_tree.item("red:801", "values")[5], "Due")
+            self.assertEqual(app.train_tree.item("red:801", "tags"), ("stale",))
+
+            # Direction arrows use G/Y/R strictly from last-moved age (both full & half circles)
+            from cta_map_app import ARROW_SIZE_SCALE
+            from cta_widgets import COLOR_AGING, COLOR_FRESH, COLOR_STALE
+            self.assertEqual(ARROW_SIZE_SCALE, 1.50)
+            app.selected_train_key = None
+            app.center_lat = tr_counter.lat
+            app.center_lon = tr_counter.lon
+            app.zoom = 6.0
+            for moved_sec, expected_color, is_half in (
+                (10, COLOR_FRESH, False),
+                (60, COLOR_AGING, False),
+                (95, COLOR_STALE, True),
+            ):
+                app.trains = [tr_due_stale] if not is_half else [
+                    tr_due_stale,
+                    _replace(tr_due_stale, run_number="809"),
+                ]
+                app._train_movement = {
+                    "red:801": (tr_due_stale.lat, tr_due_stale.lon, now_real - timedelta(seconds=moved_sec)),
+                    "red:809": (tr_due_stale.lat, tr_due_stale.lon, now_real - timedelta(seconds=moved_sec)),
+                }
+                app._redraw_map()
+                arrow_ids = list(app.canvas.find_withtag("train_arrow"))
+                self.assertEqual(len(arrow_ids), 2 if is_half else 1)
+                for aid in arrow_ids:
+                    self.assertEqual(str(app.canvas.itemcget(aid, "fill")), expected_color)
 
             # Mode switch clears movement history
             app._toggle_mode()
             self.assertEqual(app._train_movement, {})
+        finally:
+            app.destroy()
+
+    def test_strict_gate_and_anti_pass_lead_buffer(self) -> None:
+        from cta_motion import LEAD_PASS_BUFFER_MILES, _resolve_gate_station
+
+        s_cermak = STATION_BY_ID["41000"]
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        geom = TRACK_GEOMETRIES[("red", 0)]
+        idx_cermak = geom.station_ids.index("41000")
+        idx_sox = geom.station_ids.index("40190")
+        sox_s = geom.station_s[idx_sox]
+
+        # 1. Strict Rule 1: next_station_id jumping ahead to 47th (41230) must NOT skip
+        # Sox-35th (40190) while last-moved location is still before Sox-35th.
+        gate_idx, _gs, gate_sid = _resolve_gate_station(
+            geom,
+            edge_idx=idx_cermak,
+            verified_s=sox_s - 0.15,
+            dir_sign=+1,
+            next_station_id="41230",
+        )
+        self.assertEqual(gate_idx, idx_sox)
+        self.assertEqual(gate_sid, "40190")
+
+        # At Sox-35th (0.00 mi) or within +/-0.02 mi (e.g. +0.01 mi) -> still AT Sox-35th!
+        for offset in (0.0, 0.01):
+            gate_idx_at, _gs_at, gate_sid_at = _resolve_gate_station(
+                geom,
+                edge_idx=idx_cermak,
+                verified_s=sox_s + offset,
+                dir_sign=+1,
+                next_station_id="41230",
+            )
+            self.assertEqual(gate_idx_at, idx_sox)
+            self.assertEqual(gate_sid_at, "40190")
+
+        # Strictly AFTER Sox-35th (> +0.02 mi) -> gate advances to 47th.
+        gate_idx2, _gs2, gate_sid2 = _resolve_gate_station(
+            geom,
+            edge_idx=idx_cermak,
+            verified_s=sox_s + 0.03,
+            dir_sign=+1,
+            next_station_id="41230",
+        )
+        self.assertEqual(gate_idx2, idx_sox + 1)
+        self.assertEqual(gate_sid2, "41230")
+
+        # End-to-end: train holding at Sox-35th receiving a poll AT Sox-35th stays held!
+        t_hold_chk = datetime(2026, 12, 29, 11, 55, 0)
+        ctrl_at = SmoothMotionController()
+        tr_before = self._make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.90,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.90,
+            next_sid="40190",
+            prdt=t_hold_chk, arr_t=t_hold_chk + timedelta(seconds=10),
+            heading=180.0, run_number="801",
+        )
+        ctrl_at.sync_trains([tr_before], t_hold_chk)
+        for i in range(150):
+            ctrl_at.step_all(0.2, t_hold_chk + timedelta(seconds=i * 0.2))
+        tr_exactly_at = self._make_red_train(
+            lat=s_sox.lat, lon=s_sox.lon,
+            next_sid="41230",
+            prdt=t_hold_chk + timedelta(seconds=30),
+            arr_t=t_hold_chk + timedelta(seconds=105),
+            heading=180.0, run_number="801",
+        )
+        ctrl_at.sync_trains([tr_exactly_at], t_hold_chk + timedelta(seconds=30))
+        self.assertEqual(ctrl_at.get_state("red:801").gate_station_id, "40190")
+        res_at = ctrl_at.step_all(0.2, t_hold_chk + timedelta(seconds=30.2))["red:801"]
+        self.assertEqual(res_at.holding_station_id, "40190")
+        self.assertAlmostEqual(res_at.speed_mph, 0.0, places=3)
+
+        # Once strictly AFTER Sox-35th -> gate unlocks to 47th!
+        tr_past = self._make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.05,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.05,
+            next_sid="41230",
+            prdt=t_hold_chk + timedelta(seconds=40),
+            arr_t=t_hold_chk + timedelta(seconds=115),
+            heading=180.0, run_number="801",
+        )
+        ctrl_at.sync_trains([tr_past], t_hold_chk + timedelta(seconds=40))
+        self.assertEqual(ctrl_at.get_state("red:801").gate_station_id, "41230")
+
+        # 2. Rule 2: faster-updating chasing train pushes held train at most +0.05 mi
+        now = datetime(2026, 12, 29, 12, 0, 0)
+        ctrl = SmoothMotionController()
+        lead_tr = self._make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.90,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.90,
+            next_sid="41230",  # even with premature API next_sid!
+            prdt=now, arr_t=now + timedelta(seconds=10),
+            heading=180.0, run_number="801",
+        )
+        chaser_start = self._make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.72,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.72,
+            next_sid="40190",
+            prdt=now, arr_t=now + timedelta(seconds=60),
+            heading=180.0, run_number="802",
+        )
+        ctrl.sync_trains([lead_tr, chaser_start], now)
+
+        # Equal update frequency: lead must remain strictly held at Sox-35th even as chaser approaches
+        for i in range(60):
+            ctrl.step_all(0.2, now + timedelta(seconds=i * 0.2))
+        self.assertLessEqual(ctrl.get_state("red:801").s_miles, sox_s + STATION_STOP_EPS_MILES)
+
+        # Advance lead to hold right at Sox-35th with NO movement update; chaser updates twice!
+        t1 = now + timedelta(seconds=15)
+        chaser_mid = self._make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.85,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.85,
+            next_sid="40190",
+            prdt=t1, arr_t=t1 + timedelta(seconds=25),
+            heading=180.0, run_number="802",
+        )
+        ctrl.sync_trains([lead_tr, chaser_mid], t1)
+        for i in range(25):
+            ctrl.step_all(0.2, t1 + timedelta(seconds=i * 0.2))
+        # Chaser is still behind Sox-35th - 0.05 mi -> lead must NOT leave Sox-35th yet!
+        self.assertLessEqual(ctrl.get_state("red:801").s_miles, sox_s + STATION_STOP_EPS_MILES)
+
+        # Chaser updates past Sox-35th onto [Sox-35th, 47th] while lead stays unmoved
+        t2 = now + timedelta(seconds=30)
+        chaser_past = self._make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.22,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.22,
+            next_sid="41230",
+            prdt=t2, arr_t=t2 + timedelta(seconds=80),
+            heading=180.0, run_number="802",
+        )
+        ctrl.sync_trains([lead_tr, chaser_past], t2)
+        for i in range(300):
+            ctrl.step_all(0.2, t2 + timedelta(seconds=i * 0.2))
+            st_l = ctrl.get_state("red:801")
+            st_c = ctrl.get_state("red:802")
+            if st_l.s_miles > sox_s + STATION_STOP_EPS_MILES:
+                # Whenever pushed past Sox-35th, lead stays at most 0.05 mi ahead of chaser!
+                self.assertLessEqual(
+                    st_l.s_miles - st_c.s_miles,
+                    LEAD_PASS_BUFFER_MILES + STATION_STOP_EPS_MILES,
+                )
+
+        st_lead_after = ctrl.get_state("red:801")
+        st_chaser_after = ctrl.get_state("red:802")
+        self.assertGreater(st_lead_after.s_miles, sox_s + 0.02)
+        self.assertLessEqual(
+            st_lead_after.s_miles - st_chaser_after.s_miles,
+            LEAD_PASS_BUFFER_MILES + STATION_STOP_EPS_MILES,
+        )
+
+        # Once lead's own last-moved location updates, anti-pass push state clears
+        t3 = now + timedelta(seconds=90)
+        lead_moved = self._make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.30,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.30,
+            next_sid="41230",
+            prdt=t3, arr_t=t3 + timedelta(seconds=70),
+            heading=180.0, run_number="801",
+        )
+        ctrl.sync_trains([lead_moved, chaser_past], t3)
+        self.assertEqual(ctrl.get_state("red:801").active_pushers, set())
+        self.assertIsNone(ctrl.get_state("red:801").push_limit_s_miles)
+
+    def test_bunching_highlight_arrow_and_toggle(self) -> None:
+        from cta_data import get_real_edge_bearing
+        from cta_map_app import CTAMapApp, find_bunched_edges
+        from cta_widgets import COLOR_BUNCHING
+
+        # Edge 25 on Red Line is Sox-35th (40190) -> 47th (41230)
+        e_idx = LINE_TRACKS["red"][0].index("40190")
+        fwd = get_real_edge_bearing("red", 0, e_idx)
+        rev = (fwd + 180.0) % 360.0
+
+        # 1. Two trains strictly between same stations heading same direction -> bunching
+        self.assertEqual(
+            find_bunched_edges([
+                ("red", 0, e_idx, 0.2, fwd),
+                ("red", 0, e_idx, 0.7, fwd),
+            ]),
+            [("red", 0, e_idx)],
+        )
+
+        # 2. Opposite directions on same edge -> NOT bunching
+        self.assertEqual(
+            find_bunched_edges([
+                ("red", 0, e_idx, 0.2, fwd),
+                ("red", 0, e_idx, 0.7, rev),
+            ]),
+            [],
+        )
+
+        # 3. One train within +/-0.02 mi of start node (on previous edge) + one between nodes -> bunching
+        from cta_data import AT_STATION_MILES, get_real_edge_miles
+        self.assertEqual(AT_STATION_MILES, 0.02)
+        prev_len = get_real_edge_miles("red", 0, e_idx - 1)
+        t_within = 1.0 - (0.015 / prev_len)   # 0.015 mi before node -> AT station
+        t_outside = 1.0 - (0.030 / prev_len)  # 0.030 mi before node -> NOT at station
+        self.assertEqual(
+            find_bunched_edges([
+                ("red", 0, e_idx - 1, t_within, fwd),
+                ("red", 0, e_idx, 0.4, fwd),
+            ]),
+            [("red", 0, e_idx)],
+        )
+        self.assertEqual(
+            find_bunched_edges([
+                ("red", 0, e_idx - 1, t_outside, fwd),
+                ("red", 0, e_idx, 0.4, fwd),
+            ]),
+            [],
+        )
+
+        # 4. End-to-end GUI check: neon yellow highlight, pointer arrow, and toolbar toggle
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        now = datetime.now()
+        t_a = self._make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.25,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.25,
+            next_sid="41230", prdt=now, arr_t=now + timedelta(seconds=90),
+            heading=180.0, run_number="801",
+        )
+        t_b = self._make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.65,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.65,
+            next_sid="41230", prdt=now, arr_t=now + timedelta(seconds=40),
+            heading=180.0, run_number="802",
+        )
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.update()
+            self.assertTrue(app.show_bunching)
+            self.assertEqual(app.bunching_btn.cget("text"), "Bunching: On")
+
+            app.trains = [t_a, t_b]
+            app._update_bunching_state(app.trains)
+            app._redraw_map()
+            hl = list(app.canvas.find_withtag("bunching_highlight"))
+            self.assertGreaterEqual(len(hl), 4)
+            hl_fills = [str(app.canvas.itemcget(i, "fill")).upper() for i in hl]
+            self.assertIn(COLOR_BUNCHING.upper(), hl_fills)
+            arrows = list(app.canvas.find_withtag("bunching_arrow"))
+            self.assertEqual(len(arrows), 1)
+            self.assertEqual(str(app.canvas.itemcget(arrows[0], "fill")).upper(), COLOR_BUNCHING.upper())
+
+            # Novel event counter: edge & paired (fwd, rear) train counts increment ONCE while flag stays raised
+            dir_edge = ("red", "40190", "41230")
+            pair_key = ("red:802", "red:801")  # 802 is at 0.65 (forward), 801 is at 0.25 (rear)
+            self.assertEqual(app._edge_bunching_counts, {dir_edge: 1})
+            self.assertEqual(app._train_pair_bunching_counts, {pair_key: 1})
+            self.assertEqual(app._pair_last_edge, {pair_key: dir_edge})
+            self.assertEqual(app.bunching_log_btn.cget("text"), "Bunching Log (1E · 1P)")
+
+            # Repeated poll while still bunched does NOT double-count
+            app._update_bunching_state([t_a, t_b])
+            self.assertEqual(app._edge_bunching_counts[dir_edge], 1)
+            self.assertEqual(app._train_pair_bunching_counts, {pair_key: 1})
+
+            # Smooth Mode moving trains onto a different edge does NOT change bunching state
+            from cta_motion import SmoothMotionResult
+            app.smooth_mode = True
+            app._smooth_results = {
+                "red:801": SmoothMotionResult(
+                    seg_idx=0, edge_idx=e_idx + 1, t=0.5, heading_deg=180.0,
+                    speed_mph=30.0, phase="Cruising", holding_station_id=None, holding_station_name=None,
+                ),
+                "red:802": SmoothMotionResult(
+                    seg_idx=0, edge_idx=e_idx + 2, t=0.5, heading_deg=180.0,
+                    speed_mph=30.0, phase="Cruising", holding_station_id=None, holding_station_name=None,
+                ),
+            }
+            app._update_bunching_state([t_a, t_b])
+            self.assertIn(dir_edge, app._active_bunched_edges)
+            self.assertEqual(app._edge_bunching_counts[dir_edge], 1)
+            app.smooth_mode = False
+            app._smooth_results = {}
+
+            # Toggle Bunching OFF -> removes both highlight and arrow (preserves counts & flag)
+            app._toggle_bunching()
+            self.assertFalse(app.show_bunching)
+            self.assertEqual(app.bunching_btn.cget("text"), "Bunching: Off")
+            self.assertEqual(len(app.canvas.find_withtag("bunching_highlight")), 0)
+            self.assertEqual(len(app.canvas.find_withtag("bunching_arrow")), 0)
+            self.assertEqual(app._edge_bunching_counts[dir_edge], 1)
+
+            # Toggle Bunching back ON -> restores highlight and arrow
+            app._toggle_bunching()
+            self.assertTrue(app.show_bunching)
+            self.assertEqual(app.bunching_btn.cget("text"), "Bunching: On")
+            self.assertGreaterEqual(len(app.canvas.find_withtag("bunching_highlight")), 4)
+            self.assertEqual(len(app.canvas.find_withtag("bunching_arrow")), 1)
+
+            # Flip second train to opposite direction -> flag clears & highlight disappears
+            from dataclasses import replace as _replace
+            app.trains = [t_a, _replace(t_b, heading=0.0)]
+            app._update_bunching_state(app.trains)
+            app._redraw_map()
+            self.assertEqual(len(app.canvas.find_withtag("bunching_highlight")), 0)
+            self.assertEqual(len(app.canvas.find_withtag("bunching_arrow")), 0)
+            self.assertNotIn(dir_edge, app._active_bunched_edges)
+
+            # Retrigger after clearing -> counts increment to 2!
+            app.trains = [t_a, t_b]
+            app._update_bunching_state(app.trains)
+            self.assertEqual(app._edge_bunching_counts[dir_edge], 2)
+            self.assertEqual(app._train_pair_bunching_counts, {pair_key: 2})
+
+            # Bunching Log window populates edge & paired train tables and jumps map on click
+            app._open_bunching_log()
+            self.assertEqual(list(app._bunching_edge_tree.get_children()), ["red|40190|41230"])
+            self.assertEqual(list(app._bunching_train_tree.get_children()), ["red:802|red:801"])
+            pair_text = app._bunching_train_tree.item("red:802|red:801", "values")[0]
+            self.assertIn("(Fwd)", pair_text)
+            self.assertIn("(Rear)", pair_text)
+
+            # Clicking edge navigates map to midpoint of Sox-35th & 47th and zooms in
+            from cta_data import get_display_latlon
+            app.zoom = 1.0
+            app.center_lat = 41.95
+            app.visible_lines["red"].set(False)
+            app._focus_bunched_edge(dir_edge)
+            self.assertTrue(app.visible_lines["red"].get())
+            self.assertGreaterEqual(app.zoom, 4.5)
+            la, lo = get_display_latlon("40190")
+            lb, lo_b = get_display_latlon("41230")
+            self.assertAlmostEqual(app.center_lat, (la + lb) * 0.5, places=4)
+            self.assertAlmostEqual(app.center_lon, (lo + lo_b) * 0.5, places=4)
+
+            # Clicking train pair centers on the pair and selects forward train
+            app.zoom = 1.0
+            app.center_lat = 41.95
+            app.selected_train_key = None
+            app._focus_train_pair(pair_key)
+            self.assertGreaterEqual(app.zoom, 4.5)
+            self.assertEqual(app.selected_train_key, "red:802")
+            self.assertAlmostEqual(app.center_lat, (t_a.snapped_lat + t_b.snapped_lat) * 0.5, places=4)
+
+            app._reset_bunching_counts()
+            self.assertEqual(app._edge_bunching_counts, {})
+            self.assertEqual(app._train_pair_bunching_counts, {})
+            self.assertEqual(app._pair_last_edge, {})
+            self.assertIn(dir_edge, app._active_bunched_edges)
         finally:
             app.destroy()
 

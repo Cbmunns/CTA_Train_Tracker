@@ -9,10 +9,10 @@ Every flowchart below maps directly to the current production source code across
 | 1 | Startup & Main Event Loop | `cta_map_app.py` | Bootstrapping, thread coordination, polling schedule, `16 ms` / `1000 ms` tick loop |
 | 2 | Hard Rate Limiter | `cta_rate_limiter.py` | Monotonic `<= 30 tx/min` window, UTC `<= 50,000 tx/day` cap, atomic persistence |
 | 3 | API Client, Parser & Simulator | `cta_api.py`, `cta_simulator.py` | Pre-quota validation, HTTP or mock transport, live-only filtering, track snapping |
-| 4 | Corridor Geometry & Projection | `cta_geometry.py`, `cta_network.py` | Parallel lane offsets, Y-merge trims, rounded corners, GPS-to-screen projection |
-| 5 | Smooth Mode Kinematics | `cta_motion.py` | ETA pacing, bidirectional `0.00 mi` delta trim, linear braking, station-gate holding |
+| 4 | Corridor Geometry & Projection | `cta_geometry.py`, `cta_network.py` | Parallel lane offsets, Y-merge trims, rounded corners, `AT_STATION_MILES = 0.02`, edge bearings/miles, GPS-to-screen projection |
+| 5 | Smooth Mode Kinematics | `cta_motion.py` | ETA pacing, bidirectional `0.00 mi` delta trim, strict `> 0.02 mi` station gate, `+0.05 mi` anti-pass lead cap |
 | 6 | Label & Callout Solver | `cta_labels.py` | Progressive zoom tiers, clustering, 64 px spatial grids, 45° E/W labels, callout avoidance |
-| 7 | Two-Layer Rendering & UI | `cta_map_app.py`, `cta_widgets.py` | Static cache vs dynamic layer, overlap half-circles, pan/zoom/pins, sortable sidebar |
+| 7 | Two-Layer Rendering & UI | `cta_map_app.py`, `cta_widgets.py` | Static cache vs dynamic layer, real-GPS Bunching neon yellow + arrows + log, G/Y/R `1.5×` arrows, `Due` column, last-moved `Age` |
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TD
         M --> N{"smooth_mode?"}
         N -- "Yes" --> O["sync_trains(initialize_at_eta=False) and snapshot_results()"]
         N -- "No" --> P["_redraw_map() immediately"]
-        O --> Q["Update status message; refresh sidebar if visible"]
+        O --> Q["Update movement & real-GPS bunching state; status & sidebar if visible"]
         P --> Q
         L -- "ratelimit" --> R["Push next_poll_at >= now + retry_after; show error"]
         L -- "creds / apierr / err" --> S["Set status_is_error = True; show message"]
@@ -169,7 +169,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     subgraph Import["Module Import Precomputation (cta_geometry.py)"]
-        A1["Load LINE_TRACKS, DISPLAY_COORDS, VIRTUAL_NODES, DISPLAY_TRACK_SEQUENCES"] --> A2["Build _REAL_TRACK_EDGES (projected lat/lon, dx, dy, len_sq, bearing)"]
+        A1["Load LINE_TRACKS, DISPLAY_COORDS, VIRTUAL_NODES, DISPLAY_TRACK_SEQUENCES"] --> A2["Build _REAL_TRACK_EDGES, _REAL_EDGE_BEARINGS, _REAL_EDGE_MILES (AT_STATION_MILES = 0.02)"]
         A2 --> A3["Build _REAL_TO_DISPLAY_SLICE monotonic map for Loop-safe O(1) lookup"]
         A3 --> A4["validate_map_data() guards topology, Y-merges, and arrow definitions"]
     end
@@ -207,16 +207,16 @@ flowchart TD
     subgraph Sync["sync_trains() (on poll arrival or Smooth toggle)"]
         A1["Match each train via match_train_to_real_segment() -> verified_s"] --> A2["Lookup TrackSegmentGeometry (precomputed cumulative miles)"]
         A2 --> A3["_infer_direction_sign(+1 or -1) from heading + unambiguous next_station_id"]
-        A3 --> A4["_resolve_gate_station() with max_station_skip=4 (Loop hub guard)"]
+        A3 --> A4["_resolve_gate_station(): immediate next station; unlocks only strictly > AT_STATION_MILES (0.02 mi) past"]
         A4 --> A5{"Existing state on same route/seg/dir within 3.5 mi?"}
         A5 -- "No (new or hard reset)" --> A6{"initialize_at_eta?"}
         A6 -- "Yes" --> A7["estimate_eta_position() clamped in [verified_s, gate_s]"]
         A6 -- "No" --> A8["start_s = verified_s"]
-        A7 --> A9["Init SmoothTrainState (Holding if at gate, else smooth initial speed)"]
+        A7 --> A9["Init SmoothTrainState (last_lat/lon, last_moved_at, move_times)"]
         A8 --> A9
-        A5 -- "Yes (keep smoothly)" --> A10["Keep current s_miles & speed_mps; update verified_s monotonically"]
-        A10 --> A11{"New gate_s strictly ahead of old gate?"}
-        A11 -- "Yes" --> A12["Advance gate; release Holding -> Accelerating"]
+        A5 -- "Yes (keep smoothly)" --> A10["Check coord movement (> 1e-5 deg); prune move_times (180s window)"]
+        A10 --> A11{"Moved AND verified_s > gate_s + 0.02 mi AND new gate ahead?"}
+        A11 -- "Yes" --> A12["Clear pushers; advance gate; release Holding -> Accelerating"]
         A11 -- "No" --> A13["Keep holding gate unchanged"]
         A9 --> A14["_store_result() via bisect_right edge_and_t()"]
         A12 --> A14
@@ -225,10 +225,14 @@ flowchart TD
     end
 
     subgraph Step["step_all(dt_seconds, now) (every ~16 ms frame)"]
-        B1["Clamp dt to [0, 0.25s]"] --> B2["Compute remaining = (gate_s - s_miles) * dir_sign"]
+        B1["Clamp dt to [0, 0.25s]; compute _compute_anti_pass_ceilings()"] --> B1B{"Chaser behind updates more often & more recently?"}
+        B1B -- "Yes" --> B1C["Rule 2: eff_gate = min(track_end, max(gate_s, chaser.s + 0.05 mi))"]
+        B1B -- "No" --> B1D["Rule 1: eff_gate = gate_s (strictly held at station)"]
+        B1C --> B2["Compute remaining = (eff_gate - s_miles) * dir_sign"]
+        B1D --> B2
         B2 --> B3{"remaining <= 0.0002 mi and nearly stopped?"}
-        B3 -- "Yes" --> B4["Snap to gate_s, speed=0, phase='Holding' (never pass unverified gate)"]
-        B3 -- "No" --> B5["_compute_target_cruise_mps()"]
+        B3 -- "Yes" --> B4["Hold at eff_gate (never snap backward), speed=0, phase='Holding'"]
+        B3 -- "No" --> B5["_compute_target_cruise_mps(effective_gate_s=eff_gate)"]
         B5 --> B6["1. ETA baseline: Catching up (<=55 mph) or Padding (>=12 mph)"]
         B6 --> B7["2. Bidirectional delta trim: delta = (s - verified_s) * dir_sign"]
         B7 -- "delta < -0.005 mi (behind)" --> B8["Boost toward 55 mph over 8s catchup horizon"]
@@ -238,8 +242,8 @@ flowchart TD
         B9 --> B11
         B10 --> B11
         B11 --> B12["Ramp speed linearly at <= 2.8 mph/s; trapezoidal ds = 0.5*(v0+v1)*dt"]
-        B12 --> B13{"ds reaches gate?"}
-        B13 -- "Yes" --> B14["Clamp at gate_s; decel linearly to Holding"]
+        B12 --> B13{"ds reaches eff_gate?"}
+        B13 -- "Yes" --> B14["Clamp at eff_gate; decel linearly to Holding"]
         B13 -- "No" --> B15["Advance s_miles; classify Accelerating / Braking / Cruising / Padding / Catching up"]
         B4 --> B16["_store_result(): (seg, edge, t, heading, speed, phase, hold, offset_mi)"]
         B14 --> B16
@@ -312,18 +316,31 @@ flowchart TD
 
         A12 --> A13["If train selected: _draw_selected_station_highlights() (blue nearest, green next)"]
         A13 --> A14["Project visible trains (Smooth match or _train_seg_cache) onto lane"]
-        A14 --> A15["find_overlapping_same_line_indices() grouped by route (squared distance)"]
-        A15 --> A16["_draw_train_marker(): full dot or 1.5x right-side half-circle + heading chevron"]
-        A16 --> A17["Apply _ring_style() (sel/hov > holding > delayed); zoom >= 2.2 age counter"]
+        A14 --> A14B["If show_bunching: _draw_bunching_highlights() neon yellow + outward arrow (real GPS only)"]
+        A14B --> A15["find_overlapping_same_line_indices() grouped by route (squared distance)"]
+        A15 --> A16["_draw_train_marker(): full dot or 1.5x right-side half-circle + 1.5x G/Y/R moved arrow"]
+        A16 --> A17["Apply _ring_style() (sel/hov > holding > delayed); zoom >= 2.2 last-moved age counter"]
         A17 --> A18["If Stations=='Off': _draw_off_mode_station_pins()"]
-        A18 --> A19["If hovered or selected train: _draw_train_callout() with dashed leader"]
+        A18 --> A19["If hovered or selected train: _draw_train_callout() (Prediction Time + Last Moved)"]
+    end
+
+    subgraph Bunching["Real-GPS Bunching State Machine (_update_bunching_state)"]
+        K1["On poll arrival: match real (lat, lon, heading) ignoring Smooth Mode"] --> K2["find_bunched_edge_details(): within +/- 0.02 mi counts on both adjacent edges"]
+        K2 --> K3{"Directed edge already in _active_bunched_edges?"}
+        K3 -- "No (novel event)" --> K4["Raise flag; increment _edge_bunching_counts[dir_edge]"]
+        K4 --> K5["Order trains forward->rear; increment _train_pair_bunching_counts[(fwd, rear)]"]
+        K3 -- "Yes (still active)" --> K6["Keep flag raised (do not double-count)"]
+        K2 -- "Edge cleared (< 2 trains)" --> K7["Clear flag so next bunching event can retrigger"]
+        K5 --> K8["Update Bunching Log (XE · YP) button & popup; click row to focus/zoom map"]
+        K6 --> K8
+        K7 --> K8
     end
 
     subgraph Sidebar["Sidebar & Legends (cta_widgets.py + cta_map_app.py)"]
         S1["build_map_key_bar() & build_sidebar_key_table() define status colors once"]
-        S2["_refresh_sidebar() (skipped if collapsed): filter by line + search, sort by column"]
-        S3["Tag priority: delayed (purple) > due (cyan) > stale (red) > aging (yellow) > fresh (green)"]
-        S4["_update_detail_card(): run, heading, nearest/next, ETA, age, Smooth speed & delta"]
+        S2["_refresh_sidebar() (skipped if collapsed): filter by line + search, sort 7 cols (incl. Due & last-moved Age)"]
+        S3["Tag priority: delayed (purple) > stale (red) > aging (yellow) > fresh (green) from last-moved age"]
+        S4["_update_detail_card(): run, heading, nearest/next, ETA, prdt, Last Moved, tmst, Smooth speed & delta"]
     end
 
     subgraph User["User Interaction Events"]
@@ -331,6 +348,6 @@ flowchart TD
         U2["Mouse up (drag): _redraw_map(force_static=True)"]
         U3["Mouse up (click): select train & sync Treeview, or toggle Off-mode station pin"]
         U4["Mouse move: hit-test trains / Off-mode stations; update cursor & redraw dynamic"]
-        U5["Toggle Smooth / Mode / Lines / Collapse Sidebar -> reset or refresh targeted state"]
+        U5["Toggle Smooth / Bunching / Mode / Lines / Bunching Log / Collapse Sidebar"]
     end
 ```

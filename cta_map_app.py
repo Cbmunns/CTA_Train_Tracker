@@ -45,11 +45,13 @@ from cta_api import (
 )
 from cta_data import (
     ALL_ROUTE_CODES,
+    AT_STATION_MILES,
     CHICAGO_RIVER_LINES,
     CTA_LINES,
     DISPLAY_TRACK_SEQUENCES,
     GEO_LABELS,
     LAKE_MICHIGAN_POLYGON,
+    LINE_TRACKS,
     LOOP_ONE_WAY_ARROWS,
     MAP_LAT_MAX,
     MAP_LAT_MIN,
@@ -60,6 +62,9 @@ from cta_data import (
     compass_label,
     compute_corridor_lanes,
     get_display_latlon,
+    get_real_edge_bearing,
+    get_real_edge_display_points,
+    get_real_edge_miles,
     match_train_to_real_segment,
     project_train_to_screen_lane,
 )
@@ -75,8 +80,8 @@ from cta_rate_limiter import MAX_TX_PER_DAY, MAX_TX_PER_MINUTE, RateLimiter
 from cta_simulator import CTATrainSimulator
 from cta_widgets import (
     COLOR_AGING,
+    COLOR_BUNCHING,
     COLOR_DELAYED,
-    COLOR_DUE,
     COLOR_FRESH,
     COLOR_HOLDING,
     COLOR_STALE,
@@ -88,6 +93,7 @@ from cta_widgets import (
 TRAIN_COUNTER_MIN_ZOOM = 2.2
 TRAIN_SIZE_SCALE = 1.25
 HALF_CIRCLE_SIZE_SCALE = 1.50
+ARROW_SIZE_SCALE = 1.50
 MOVEMENT_EPS_DEG = 1e-5  # ~1m threshold to treat reported lat/lon as moved
 _TRACK_DRAW_ORDER: Tuple[str, ...] = ("blue", "red", "y", "brn", "p", "g", "org", "pink")
 _CHICAGO_COS_LAT = math.cos(math.radians(41.88))
@@ -139,6 +145,72 @@ def find_overlapping_same_line_indices(
     return overlapping
 
 
+def find_bunched_edge_details(
+    matches: List[Tuple[str, str, str, int, int, float, float]],
+) -> Dict[Tuple[str, str, str], Tuple[Tuple[str, int, int], Set[str]]]:
+    """Return active bunched directed edges mapped to ``(draw_ref, train_keys)``.
+
+    Each input tuple is ``(train_key, route_code, seg_idx, edge_idx, t, aligned_heading)``.
+    Bunching occurs when 2+ trains on the same line heading the same direction
+    are both at or between the same station nodes. A train is considered **at**
+    a station when within ``±AT_STATION_MILES`` (0.02 mi) of that station node,
+    counting toward both edges meeting that node.
+    """
+    edge_trains: Dict[Tuple[str, str, str], Set[str]] = {}
+    draw_refs: Dict[Tuple[str, str, str], Tuple[str, int, int]] = {}
+
+    for t_key, code, seg_idx, edge_idx, t, aligned_hdg in matches:
+        segs = LINE_TRACKS.get(code)
+        if not segs or seg_idx < 0 or seg_idx >= len(segs):
+            continue
+        seq = segs[seg_idx]
+        n_edges = len(seq) - 1
+        if edge_idx < 0 or edge_idx >= n_edges:
+            continue
+
+        fwd_brng = get_real_edge_bearing(code, seg_idx, edge_idx)
+        if fwd_brng is None:
+            dir_sign = 1
+        else:
+            diff = abs(((fwd_brng - aligned_hdg + 180.0) % 360.0) - 180.0)
+            dir_sign = 1 if diff <= 90.0 else -1
+
+        edges_here = [edge_idx]
+        edge_miles = get_real_edge_miles(code, seg_idx, edge_idx)
+        if edge_miles is not None:
+            if t * edge_miles <= AT_STATION_MILES and edge_idx > 0:
+                edges_here.append(edge_idx - 1)
+            if (1.0 - t) * edge_miles <= AT_STATION_MILES and edge_idx + 1 < n_edges:
+                edges_here.append(edge_idx + 1)
+
+        for e_idx in edges_here:
+            a_id, b_id = seq[e_idx], seq[e_idx + 1]
+            dir_edge = (code, a_id, b_id) if dir_sign >= 0 else (code, b_id, a_id)
+            edge_trains.setdefault(dir_edge, set()).add(t_key)
+            draw_refs.setdefault(dir_edge, (code, seg_idx, e_idx))
+
+    return {
+        dir_edge: (draw_refs[dir_edge], t_keys)
+        for dir_edge, t_keys in edge_trains.items()
+        if len(t_keys) >= 2
+    }
+
+
+def find_bunched_edges(
+    matches: List[Tuple[str, int, int, float, float]],
+) -> List[Tuple[str, int, int]]:
+    """Return ``(route_code, seg_idx, edge_idx)`` edges experiencing bunching.
+
+    Thin wrapper over ``find_bunched_edge_details`` for anonymous 5-tuple inputs
+    ``(route_code, seg_idx, edge_idx, t, aligned_heading)``.
+    """
+    tagged = [
+        (f"_anon:{idx}", code, seg_idx, edge_idx, t, hdg)
+        for idx, (code, seg_idx, edge_idx, t, hdg) in enumerate(matches)
+    ]
+    return [draw_ref for draw_ref, _tkeys in find_bunched_edge_details(tagged).values()]
+
+
 def format_center_age_counter(age_seconds: int) -> str:
     """Format compact in-dot counter showing seconds since last observed movement."""
     if age_seconds < 0:
@@ -186,10 +258,17 @@ class CTAMapApp(tk.Tk):
         self._fetch_in_flight = False
         self._result_queue: "queue.Queue[Tuple[str, object]]" = queue.Queue()
 
-        # Train state, cached real-segment matches & client-side movement tracking
+        # Train state, cached real-segment matches, movement tracking & bunching state
         self.trains: List[TrainPosition] = []
         self._train_seg_cache: Dict[Tuple[str, float, float, float], Tuple[int, int, float, float]] = {}
         self._train_movement: Dict[str, Tuple[float, float, datetime]] = {}
+        self._active_bunched_edges: Dict[Tuple[str, str, str], Tuple[str, int, int]] = {}
+        self._edge_bunching_counts: Dict[Tuple[str, str, str], int] = {}
+        self._train_pair_bunching_counts: Dict[Tuple[str, str], int] = {}
+        self._pair_last_edge: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+        self._bunching_win: Optional[tk.Toplevel] = None
+        self._bunching_edge_tree: Optional[ttk.Treeview] = None
+        self._bunching_train_tree: Optional[ttk.Treeview] = None
         self.last_response_ts: Optional[datetime] = None
         self.status_message: str = "Initializing..."
         self.status_is_error: bool = False
@@ -218,6 +297,7 @@ class CTAMapApp(tk.Tk):
 
         # Smooth Mode ETA-guided motion state (zero impact on API rate limiting)
         self.smooth_mode: bool = False
+        self.show_bunching: bool = True
         self._motion_ctrl = SmoothMotionController()
         self._smooth_results: Dict[str, SmoothMotionResult] = {}
         self._last_anim_mono: float = time.monotonic()
@@ -249,6 +329,12 @@ class CTAMapApp(tk.Tk):
         self._tick_after_id = self.after(200, self._tick_loop)
 
     def destroy(self) -> None:
+        if self._bunching_win is not None:
+            try:
+                self._bunching_win.destroy()
+            except tk.TclError:
+                pass
+            self._bunching_win = None
         if self._tick_after_id is not None:
             try:
                 self.after_cancel(self._tick_after_id)
@@ -368,6 +454,21 @@ class CTAMapApp(tk.Tk):
         )
         self.smooth_btn.pack(side=tk.LEFT, padx=3, pady=6)
 
+        self.bunching_btn = tk.Button(
+            toolbar, text="Bunching: On", command=self._toggle_bunching,
+            bg=COLOR_BUNCHING, fg="#0F172A",
+            activebackground="#D9EB00", activeforeground="#0F172A",
+            relief=tk.GROOVE, padx=9, pady=3, font=("Segoe UI", 9, "bold"), cursor="hand2",
+        )
+        self.bunching_btn.pack(side=tk.LEFT, padx=3, pady=6)
+
+        self.bunching_log_btn = tk.Button(
+            toolbar, text="Bunching Log (0)", command=self._open_bunching_log,
+            bg="#F1F5F9", fg="#0F172A", relief=tk.GROOVE, padx=8, pady=3,
+            font=("Segoe UI", 9), cursor="hand2",
+        )
+        self.bunching_log_btn.pack(side=tk.LEFT, padx=3, pady=6)
+
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8, pady=6)
 
         for label, cmd in (
@@ -436,8 +537,8 @@ class CTAMapApp(tk.Tk):
         )
         self.sidebar_tab_btn.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.sidebar = tk.Frame(self.paned, bg="#F8FAFC", width=490)
-        self.paned.add(self.sidebar, minsize=380, width=490)
+        self.sidebar = tk.Frame(self.paned, bg="#F8FAFC", width=520)
+        self.paned.add(self.sidebar, minsize=400, width=520)
 
         sb_header = tk.Frame(self.sidebar, bg="#F8FAFC", padx=10, pady=8)
         sb_header.pack(fill=tk.X)
@@ -452,19 +553,25 @@ class CTAMapApp(tk.Tk):
         table_frame = tk.Frame(self.sidebar, bg="#FFFFFF", highlightbackground="#E2E8F0", highlightthickness=1)
         table_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
 
-        columns = ("run", "line", "dir", "nearest", "next_arr", "age")
+        columns = ("run", "line", "dir", "nearest", "next_arr", "due", "age")
         self.train_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         self._tree_headings: Dict[str, Tuple[str, int]] = {
-            "run": ("Run", 48),
-            "line": ("Line", 54),
-            "dir": ("Direction / Dest", 104),
-            "nearest": ("Nearest Sta", 92),
-            "next_arr": ("Next Sta & ETA", 136),
+            "run": ("Run", 46),
+            "line": ("Line", 50),
+            "dir": ("Direction / Dest", 100),
+            "nearest": ("Nearest Sta", 90),
+            "next_arr": ("Next Sta & ETA", 132),
+            "due": ("Due", 42),
             "age": ("Age", 60),
         }
         for col, (label, width) in self._tree_headings.items():
             self.train_tree.heading(col, text=label, command=lambda c=col: self._sort_by_column(c))
-            self.train_tree.column(col, width=width, anchor=tk.W, stretch=(col in {"dir", "next_arr"}))
+            self.train_tree.column(
+                col,
+                width=width,
+                anchor=tk.CENTER if col == "due" else tk.W,
+                stretch=(col in {"dir", "next_arr"}),
+            )
         self._update_sort_headings()
 
         # Configure status row tag colors ONCE at startup (not every second).
@@ -472,7 +579,6 @@ class CTAMapApp(tk.Tk):
         self.train_tree.tag_configure("aging", foreground=COLOR_AGING)
         self.train_tree.tag_configure("stale", foreground=COLOR_STALE)
         self.train_tree.tag_configure("delayed", foreground=COLOR_DELAYED)
-        self.train_tree.tag_configure("due", foreground=COLOR_DUE)
 
         vsb = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.train_tree.yview)
         self.train_tree.configure(yscrollcommand=vsb.set)
@@ -524,7 +630,7 @@ class CTAMapApp(tk.Tk):
             self.sidebar_visible = False
             self.sidebar_tab_btn.configure(text="\u25C0\nT\nr\na\ni\nn\ns")
         else:
-            self.paned.add(self.sidebar, minsize=380, width=490)
+            self.paned.add(self.sidebar, minsize=400, width=520)
             self.sidebar_visible = True
             self.sidebar_tab_btn.configure(text="\u25B6\nT\nr\na\ni\nn\ns")
             self._refresh_sidebar()
@@ -546,6 +652,11 @@ class CTAMapApp(tk.Tk):
         self.trains = []
         self._train_seg_cache.clear()
         self._train_movement.clear()
+        self._active_bunched_edges.clear()
+        self._edge_bunching_counts.clear()
+        self._train_pair_bunching_counts.clear()
+        self._pair_last_edge.clear()
+        self._refresh_bunching_log()
         self._motion_ctrl.reset()
         self._smooth_results = {}
         self._update_mode_badge()
@@ -564,6 +675,263 @@ class CTAMapApp(tk.Tk):
         self.pause_btn.configure(text="Pause" if self.polling_active else "Resume")
         if self.polling_active:
             self.next_poll_at = time.monotonic() + 0.1
+
+    def _toggle_bunching(self) -> None:
+        self.show_bunching = not self.show_bunching
+        if self.show_bunching:
+            self.bunching_btn.configure(
+                text="Bunching: On", bg=COLOR_BUNCHING, fg="#0F172A",
+                activebackground="#D9EB00", activeforeground="#0F172A",
+            )
+        else:
+            self.bunching_btn.configure(
+                text="Bunching: Off", bg="#F1F5F9", fg="#0F172A",
+                activebackground="#E2E8F0", activeforeground="#0F172A",
+            )
+        self._redraw_map()
+
+    @staticmethod
+    def _format_edge_label(dir_edge: Tuple[str, str, str]) -> str:
+        code, a_id, b_id = dir_edge
+        line_short = CTA_LINES[code].short_name if code in CTA_LINES else code
+        a_nm = STATION_BY_ID[a_id].name if a_id in STATION_BY_ID else a_id
+        b_nm = STATION_BY_ID[b_id].name if b_id in STATION_BY_ID else b_id
+        return f"{line_short}: {a_nm} → {b_nm}"
+
+    @staticmethod
+    def _format_train_label(t_key: str) -> str:
+        code, run_no = t_key.split(":", 1) if ":" in t_key else ("?", t_key)
+        line_short = CTA_LINES[code].short_name if code in CTA_LINES else code
+        return f"{line_short} #{run_no}"
+
+    @staticmethod
+    def _format_train_pair_label(pair: Tuple[str, str]) -> str:
+        fwd_key, rear_key = pair
+        return f"{CTAMapApp._format_train_label(fwd_key)} (Fwd) ↔ {CTAMapApp._format_train_label(rear_key)} (Rear)"
+
+    @staticmethod
+    def _order_edge_trains_fwd_to_rear(
+        dir_edge: Tuple[str, str, str],
+        t_keys: Set[str],
+        trains_by_key: Dict[str, TrainPosition],
+    ) -> List[str]:
+        """Order participating trains strictly from forward (lead) to rear along ``dir_edge``."""
+        _code, from_id, to_id = dir_edge
+        if from_id not in STATION_BY_ID or to_id not in STATION_BY_ID:
+            return sorted(t_keys)
+        a = STATION_BY_ID[from_id]
+        b = STATION_BY_ID[to_id]
+        dx = (b.lon - a.lon) * _CHICAGO_COS_LAT
+        dy = b.lat - a.lat
+
+        def _proj(tk_id: str) -> float:
+            tr = trains_by_key.get(tk_id)
+            if tr is None:
+                return 0.0
+            return ((tr.lon - a.lon) * _CHICAGO_COS_LAT) * dx + (tr.lat - a.lat) * dy
+
+        return sorted(t_keys, key=lambda k: (-_proj(k), k))
+
+    def _update_bunching_state(self, trains: List[TrainPosition]) -> None:
+        """Evaluate bunching strictly from real last-location GPS coordinates.
+
+        Each directed edge raises a flag when 2+ same-direction trains occupy it
+        (counting novel events only once until the edge clears and retriggers).
+        Pairs consecutive (forward, rear) trains together for the separate train
+        trigger counter.
+        """
+        real_matches: List[Tuple[str, str, int, int, float, float]] = []
+        trains_by_key: Dict[str, TrainPosition] = {}
+        for tr in trains:
+            t_key = train_key(tr)
+            trains_by_key[t_key] = tr
+            seg_idx, edge_idx, t, aligned_hdg = self._get_cached_seg_match(tr)
+            real_matches.append((t_key, tr.route_code, seg_idx, edge_idx, t, aligned_hdg))
+
+        details = find_bunched_edge_details(real_matches)
+        new_active: Dict[Tuple[str, str, str], Tuple[str, int, int]] = {}
+        for dir_edge, (draw_ref, t_keys) in details.items():
+            new_active[dir_edge] = draw_ref
+            if dir_edge not in self._active_bunched_edges:
+                self._edge_bunching_counts[dir_edge] = self._edge_bunching_counts.get(dir_edge, 0) + 1
+                ordered = self._order_edge_trains_fwd_to_rear(dir_edge, t_keys, trains_by_key)
+                for i in range(len(ordered) - 1):
+                    pair = (ordered[i], ordered[i + 1])
+                    self._train_pair_bunching_counts[pair] = (
+                        self._train_pair_bunching_counts.get(pair, 0) + 1
+                    )
+                    self._pair_last_edge[pair] = dir_edge
+
+        self._active_bunched_edges = new_active
+        self._refresh_bunching_log()
+
+    def _reset_bunching_counts(self) -> None:
+        self._edge_bunching_counts.clear()
+        self._train_pair_bunching_counts.clear()
+        self._pair_last_edge.clear()
+        self._refresh_bunching_log()
+
+    def _focus_bunched_edge(self, dir_edge: Tuple[str, str, str]) -> None:
+        """Center and zoom the map onto a directed track edge."""
+        code, from_id, to_id = dir_edge
+        if code in self.visible_lines and not self.visible_lines[code].get():
+            self.visible_lines[code].set(True)
+        if from_id in STATION_BY_ID and to_id in STATION_BY_ID:
+            lat_a, lon_a = get_display_latlon(from_id)
+            lat_b, lon_b = get_display_latlon(to_id)
+            self.center_lat = (lat_a + lat_b) * 0.5
+            self.center_lon = (lon_a + lon_b) * 0.5
+        elif from_id in STATION_BY_ID:
+            self.center_lat, self.center_lon = get_display_latlon(from_id)
+        if self.zoom < 4.5:
+            self.zoom = 5.0
+        self._redraw_map(force_static=True)
+
+    def _focus_train_pair(self, pair: Tuple[str, str]) -> None:
+        """Center and zoom the map onto a bunched (forward, rear) train pair."""
+        fwd_key, rear_key = pair
+        tr_fwd = self._find_train_by_key(fwd_key)
+        tr_rear = self._find_train_by_key(rear_key)
+        if tr_fwd is not None and tr_rear is not None:
+            for code in (tr_fwd.route_code, tr_rear.route_code):
+                if code in self.visible_lines and not self.visible_lines[code].get():
+                    self.visible_lines[code].set(True)
+            self.center_lat = (tr_fwd.snapped_lat + tr_rear.snapped_lat) * 0.5
+            self.center_lon = (tr_fwd.snapped_lon + tr_rear.snapped_lon) * 0.5
+            self.selected_train_key = fwd_key
+            self._sync_tree_selection(fwd_key)
+            if self.zoom < 4.5:
+                self.zoom = 5.0
+            self._redraw_map(force_static=True)
+            self._update_detail_card()
+            return
+        last_edge = self._pair_last_edge.get(pair)
+        if last_edge is not None:
+            self._focus_bunched_edge(last_edge)
+
+    def _refresh_bunching_log(self) -> None:
+        total_events = sum(self._edge_bunching_counts.values())
+        n_pairs = len(self._train_pair_bunching_counts)
+        if hasattr(self, "bunching_log_btn"):
+            label = (
+                f"Bunching Log ({total_events}E · {n_pairs}P)"
+                if total_events or n_pairs
+                else "Bunching Log (0)"
+            )
+            self.bunching_log_btn.configure(text=label)
+
+        if self._bunching_win is None or not self._bunching_win.winfo_exists():
+            return
+        if self._bunching_edge_tree is not None:
+            for item in self._bunching_edge_tree.get_children():
+                self._bunching_edge_tree.delete(item)
+            sorted_edges = sorted(
+                self._edge_bunching_counts.items(),
+                key=lambda kv: (0 if kv[0] in self._active_bunched_edges else 1, -kv[1], kv[0]),
+            )
+            for dir_edge, count in sorted_edges:
+                active_txt = "ACTIVE" if dir_edge in self._active_bunched_edges else "Cleared"
+                iid = f"{dir_edge[0]}|{dir_edge[1]}|{dir_edge[2]}"
+                self._bunching_edge_tree.insert(
+                    "", tk.END, iid=iid, values=(self._format_edge_label(dir_edge), active_txt, count),
+                )
+        if self._bunching_train_tree is not None:
+            for item in self._bunching_train_tree.get_children():
+                self._bunching_train_tree.delete(item)
+            sorted_pairs = sorted(
+                self._train_pair_bunching_counts.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+            for pair, count in sorted_pairs:
+                iid = f"{pair[0]}|{pair[1]}"
+                self._bunching_train_tree.insert(
+                    "", tk.END, iid=iid, values=(self._format_train_pair_label(pair), count),
+                )
+
+    def _open_bunching_log(self) -> None:
+        if self._bunching_win is not None and self._bunching_win.winfo_exists():
+            self._bunching_win.lift()
+            self._refresh_bunching_log()
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Bunching Event Counters (Real Location Data)")
+        win.geometry("620x460")
+        win.configure(bg="#F8FAFC")
+        self._bunching_win = win
+
+        def _on_close() -> None:
+            self._bunching_win = None
+            self._bunching_edge_tree = None
+            self._bunching_train_tree = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+
+        top = tk.Frame(win, bg="#F8FAFC", padx=10, pady=8)
+        top.pack(fill=tk.X)
+        tk.Label(
+            top,
+            text="Novel Bunching Events — Click Any Row to Jump to Map Location",
+            bg="#F8FAFC", fg="#0F172A", font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            top, text="Reset Counts", command=self._reset_bunching_counts,
+            bg="#FFFFFF", fg="#0F172A", relief=tk.GROOVE, padx=8, pady=2,
+            font=("Segoe UI", 8), cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        panes = tk.PanedWindow(win, orient=tk.VERTICAL, bg="#CBD5E1", sashwidth=4)
+        panes.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        edge_frame = tk.LabelFrame(
+            panes, text=" Edge Novel Bunching Events ",
+            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), padx=6, pady=6,
+        )
+        edge_tree = ttk.Treeview(edge_frame, columns=("edge", "status", "events"), show="headings")
+        edge_tree.heading("edge", text="Directed Edge (Line: From → To)")
+        edge_tree.heading("status", text="Flag")
+        edge_tree.heading("events", text="Events")
+        edge_tree.column("edge", width=380, anchor=tk.W)
+        edge_tree.column("status", width=80, anchor=tk.CENTER)
+        edge_tree.column("events", width=70, anchor=tk.CENTER)
+        edge_tree.pack(fill=tk.BOTH, expand=True)
+        panes.add(edge_frame, minsize=140, stretch="always")
+
+        train_frame = tk.LabelFrame(
+            panes, text=" Bunched Train Pairs (Forward / Rear) ",
+            bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold"), padx=6, pady=6,
+        )
+        train_tree = ttk.Treeview(train_frame, columns=("pair", "events"), show="headings")
+        train_tree.heading("pair", text="Forward / Rear Train Pair")
+        train_tree.heading("events", text="Triggers")
+        train_tree.column("pair", width=440, anchor=tk.W)
+        train_tree.column("events", width=90, anchor=tk.CENTER)
+        train_tree.pack(fill=tk.BOTH, expand=True)
+        panes.add(train_frame, minsize=140, stretch="always")
+
+        def _on_edge_click(event: tk.Event) -> None:
+            iid = edge_tree.identify_row(event.y)
+            if not iid:
+                return
+            parts = iid.split("|")
+            if len(parts) == 3:
+                self._focus_bunched_edge((parts[0], parts[1], parts[2]))
+
+        def _on_pair_click(event: tk.Event) -> None:
+            iid = train_tree.identify_row(event.y)
+            if not iid:
+                return
+            parts = iid.split("|")
+            if len(parts) == 2:
+                self._focus_train_pair((parts[0], parts[1]))
+
+        edge_tree.bind("<ButtonRelease-1>", _on_edge_click)
+        train_tree.bind("<ButtonRelease-1>", _on_pair_click)
+
+        self._bunching_edge_tree = edge_tree
+        self._bunching_train_tree = train_tree
+        self._refresh_bunching_log()
 
     def _toggle_smooth_mode(self) -> None:
         self.smooth_mode = not self.smooth_mode
@@ -903,6 +1271,7 @@ class CTAMapApp(tk.Tk):
                 self._train_seg_cache.clear()
                 self.last_response_ts = payload.response_timestamp or datetime.now()
                 self._update_train_movement(self.trains, self.last_response_ts)
+                self._update_bunching_state(self.trains)
                 if self.smooth_mode:
                     self._motion_ctrl.sync_trains(self.trains, datetime.now(), initialize_at_eta=False)
                     self._smooth_results = self._motion_ctrl.snapshot_results()
@@ -1027,21 +1396,36 @@ class CTAMapApp(tk.Tk):
             else:
                 eta = float("inf")
             return (eta, tr.next_station_name.lower(), tr.run_number.zfill(4))
+        if col == "due":
+            is_due = self._is_train_due(tr, now)
+            eta = (tr.arrival_time - now).total_seconds() if tr.arrival_time is not None else float("inf")
+            return (0 if is_due else 1, eta, tr.line_name.lower(), tr.run_number.zfill(4))
         if col == "age":
             _txt, age_sec = format_age_timer(self._last_moved_ts(train_key(tr)), now)
             return (age_sec if age_sec >= 0 else 10**9, tr.line_name.lower(), tr.run_number.zfill(4))
         return (tr.route_code, tr.run_number.zfill(4))
 
     @staticmethod
+    def _is_train_due(tr: TrainPosition, now: datetime) -> bool:
+        """Return True if train is approaching or projected arrival is <= 30s."""
+        if tr.is_approaching:
+            return True
+        return tr.arrival_time is not None and (tr.arrival_time - now).total_seconds() <= 30.0
+
+    @staticmethod
+    def _age_color(age_sec: int) -> str:
+        """Return Fresh (G), Aging (Y), or Stale (R) color for a last-moved age."""
+        if age_sec >= 90:
+            return COLOR_STALE
+        if age_sec >= 45:
+            return COLOR_AGING
+        return COLOR_FRESH
+
+    @staticmethod
     def _classify_train_tag(tr: TrainPosition, now: datetime, age_sec: int) -> str:
-        """Return display tag priority: delayed > due > stale > aging > fresh."""
+        """Return display tag priority: delayed > stale > aging > fresh."""
         if tr.is_delayed:
             return "delayed"
-        is_due = tr.is_approaching
-        if not is_due and tr.arrival_time is not None:
-            is_due = (tr.arrival_time - now).total_seconds() <= 30.0
-        if is_due:
-            return "due"
         if age_sec >= 90:
             return "stale"
         if age_sec >= 45:
@@ -1081,12 +1465,14 @@ class CTAMapApp(tk.Tk):
             seen.add(key)
             arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
             age_txt, age_sec = format_age_timer(self._last_moved_ts(key), now)
+            due_txt = "Due" if self._is_train_due(tr, now) else ""
             values = (
                 tr.run_number,
                 CTA_LINES[tr.route_code].short_name,
                 tr.direction_label,
                 tr.nearest_station_name,
                 f"{tr.next_station_name} · {arr_txt}",
+                due_txt,
                 age_txt,
             )
             tag = self._classify_train_tag(tr, now, age_sec)
@@ -1596,6 +1982,8 @@ class CTAMapApp(tk.Tk):
         dx, dy = math.sin(rad), -math.cos(rad)
         px, py = right_side_unit_vector(lane_heading)
         ring = self._ring_style(is_sel, is_hov, is_holding, tr.is_delayed, is_half)
+        _age_txt, age_sec = format_age_timer(self._last_moved_ts(key), now)
+        arrow_color = self._age_color(age_sec)
 
         if is_half:
             eff_r = r * HALF_CIRCLE_SIZE_SCALE
@@ -1616,15 +2004,15 @@ class CTAMapApp(tk.Tk):
                 start=arc_start, extent=-180, style=tk.CHORD,
                 fill=tr.line_color, outline="#FFFFFF", width=1.8, tags="dynamic",
             )
-            arrow_len = max(5.5, eff_r * 0.56)
-            arrow_w = max(4.0, eff_r * 0.42)
+            arrow_len = max(5.5, eff_r * 0.56) * ARROW_SIZE_SCALE
+            arrow_w = max(4.0, eff_r * 0.42) * ARROW_SIZE_SCALE
             cx_edge = htx + px * (eff_r * 0.32)
             cy_edge = hty + py * (eff_r * 0.32)
             c.create_polygon(
                 cx_edge + dx * (eff_r + arrow_len * 0.65), cy_edge + dy * (eff_r + arrow_len * 0.65),
                 cx_edge + dx * (eff_r - 2.0) + px * arrow_w, cy_edge + dy * (eff_r - 2.0) + py * arrow_w,
                 cx_edge + dx * (eff_r - 2.0) - px * (arrow_w * 0.6), cy_edge + dy * (eff_r - 2.0) - py * (arrow_w * 0.6),
-                fill="#0F172A", outline="#FFFFFF", width=0.7, tags="dynamic",
+                fill=arrow_color, outline="#FFFFFF", width=0.9, tags=("dynamic", "train_arrow"),
             )
             center_x = htx + px * (eff_r * 0.42)
             center_y = hty + py * (eff_r * 0.42)
@@ -1640,13 +2028,13 @@ class CTAMapApp(tk.Tk):
                     ring_kw["dash"] = dash
                 c.create_oval(tx - rr, ty - rr, tx + rr, ty + rr, **ring_kw)
             c.create_oval(tx - r, ty - r, tx + r, ty + r, fill=tr.line_color, outline="#FFFFFF", width=2.0, tags="dynamic")
-            arrow_len = max(5.5, r * 0.62)
-            arrow_w = max(4.2, r * 0.48)
+            arrow_len = max(5.5, r * 0.62) * ARROW_SIZE_SCALE
+            arrow_w = max(4.2, r * 0.48) * ARROW_SIZE_SCALE
             c.create_polygon(
                 tx + dx * (r + arrow_len), ty + dy * (r + arrow_len),
                 tx + dx * (r - 1.5) + px * arrow_w, ty + dy * (r - 1.5) + py * arrow_w,
                 tx + dx * (r - 1.5) - px * arrow_w, ty + dy * (r - 1.5) - py * arrow_w,
-                fill="#0F172A", outline="#FFFFFF", width=0.7, tags="dynamic",
+                fill=arrow_color, outline="#FFFFFF", width=0.9, tags=("dynamic", "train_arrow"),
             )
             center_x, center_y = tx, ty
             self._train_hit_targets.append((key, tx, ty, r, tr))
@@ -1654,7 +2042,6 @@ class CTAMapApp(tk.Tk):
             counter_size = 8 if r >= 12.0 else (7 if r >= 9.5 else 6)
 
         if self.zoom >= TRAIN_COUNTER_MIN_ZOOM:
-            _age_txt, age_sec = format_age_timer(self._last_moved_ts(key), now)
             counter_txt = format_center_age_counter(age_sec)
             if counter_txt:
                 tw, th = self._measure_label_text(counter_txt, counter_size, True)
@@ -1827,6 +2214,123 @@ class CTAMapApp(tk.Tk):
             tags=("dynamic", "train_callout_text"),
         )
 
+    @staticmethod
+    def _polyline_midpoint_and_normal(
+        pts: List[Tuple[float, float]],
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """Return ``(mx, my, nx, ny)`` at the arc-length midpoint of ``pts``."""
+        if len(pts) < 2:
+            return None
+        seg_lens = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1)]
+        total = sum(seg_lens)
+        if total < 1e-6:
+            return None
+        half = total * 0.5
+        acc = 0.0
+        for i, slen in enumerate(seg_lens):
+            if acc + slen >= half or i == len(seg_lens) - 1:
+                p0, p1 = pts[i], pts[i + 1]
+                t = 0.0 if slen < 1e-6 else (half - acc) / slen
+                mx = p0[0] + (p1[0] - p0[0]) * t
+                my = p0[1] + (p1[1] - p0[1]) * t
+                ux = (p1[0] - p0[0]) / max(slen, 1e-6)
+                uy = (p1[1] - p0[1]) / max(slen, 1e-6)
+                # Consistent outward perpendicular normal (prefers pointing up/right)
+                nx, ny = -uy, ux
+                if ny > 0.25 or (abs(ny) <= 0.25 and nx < 0.0):
+                    nx, ny = -nx, -ny
+                return mx, my, nx, ny
+            acc += slen
+        return None
+
+    @classmethod
+    def _draw_bunching_highlights(
+        cls,
+        c: tk.Canvas,
+        bunched_edges: List[Tuple[str, int, int]],
+        route_polys: Dict[str, List[List[Tuple[float, float]]]],
+        line_width: int,
+    ) -> None:
+        """Highlight bunched edges in neon yellow with an outward pointing arrow."""
+        for code, seg_idx, edge_idx in bunched_edges:
+            pts = get_real_edge_display_points(code, seg_idx, edge_idx, route_polys)
+            if len(pts) < 2:
+                continue
+            flat = [coord for px, py in pts for coord in (round(px), round(py))]
+            line = CTA_LINES[code]
+            # Crisp dark rim keeps neon yellow legible on the white map background.
+            c.create_line(
+                flat,
+                fill="#0F172A",
+                width=line_width + 12,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                tags=("dynamic", "bunching_highlight"),
+            )
+            c.create_line(
+                flat,
+                fill=COLOR_BUNCHING,
+                width=line_width + 10,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                tags=("dynamic", "bunching_highlight"),
+            )
+            c.create_line(
+                flat,
+                fill="#FFFFFF",
+                width=line_width + 2,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                tags=("dynamic", "bunching_highlight"),
+            )
+            if code == "y":
+                c.create_line(
+                    flat,
+                    fill="#9A7B00",
+                    width=line_width,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    tags=("dynamic", "bunching_highlight"),
+                )
+                c.create_line(
+                    flat,
+                    fill=line.color,
+                    width=max(1, line_width - 2),
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    tags=("dynamic", "bunching_highlight"),
+                )
+            else:
+                c.create_line(
+                    flat,
+                    fill=line.color,
+                    width=line_width,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    tags=("dynamic", "bunching_highlight"),
+                )
+
+            mid = cls._polyline_midpoint_and_normal(pts)
+            if mid is not None:
+                mx, my, nx, ny = mid
+                tip_dist = line_width * 0.5 + 6.0
+                tail_dist = tip_dist + 22.0
+                tx_a, ty_a = mx + nx * tip_dist, my + ny * tip_dist
+                sx_a, sy_a = mx + nx * tail_dist, my + ny * tail_dist
+                # Dark outline backing + bright neon-yellow pointer arrow
+                c.create_line(
+                    sx_a, sy_a, tx_a, ty_a,
+                    fill="#0F172A", width=5.0,
+                    arrow=tk.LAST, arrowshape=(10, 12, 5.5),
+                    capstyle=tk.ROUND, tags=("dynamic", "bunching_arrow_outline"),
+                )
+                c.create_line(
+                    sx_a, sy_a, tx_a, ty_a,
+                    fill=COLOR_BUNCHING, width=2.8,
+                    arrow=tk.LAST, arrowshape=(9, 11, 4.2),
+                    capstyle=tk.ROUND, tags=("dynamic", "bunching_arrow"),
+                )
+
     def _draw_dynamic_train_layer(
         self,
         w: int,
@@ -1876,6 +2380,15 @@ class CTAMapApp(tk.Tk):
             r = train_r + (2.5 if (is_sel or is_hov) else 0.0)
             positioned.append((tr, key, tx, ty, lane_heading, r, is_sel, is_hov, is_holding))
             overlap_inputs.append((tr.route_code, tx, ty, r))
+
+        if self.show_bunching and self._active_bunched_edges:
+            visible_bunched = [
+                ref
+                for ref in self._active_bunched_edges.values()
+                if self.visible_lines[ref[0]].get()
+            ]
+            if visible_bunched:
+                self._draw_bunching_highlights(c, visible_bunched, route_polys, line_width)
 
         overlapping_idxs = find_overlapping_same_line_indices(overlap_inputs)
 

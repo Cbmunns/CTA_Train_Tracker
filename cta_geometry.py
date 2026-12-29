@@ -32,6 +32,9 @@ from cta_network import (
 # Cosine of Chicago's central latitude for local equirectangular projections.
 _CHICAGO_COS_LAT = math.cos(math.radians(41.88))
 
+# Real-world distance radius defining when a train is considered "at" a station.
+AT_STATION_MILES = 0.02
+
 
 def get_display_latlon(node_id: str) -> Tuple[float, float]:
     """Return normalized schematic (lat, lon) for drawing tracks & nodes."""
@@ -900,3 +903,46 @@ def _build_real_to_display_slice() -> Dict[Tuple[str, int, int], Tuple[int, int]
 
 _REAL_TRACK_EDGES = _build_real_track_edges()
 _REAL_TO_DISPLAY_SLICE = _build_real_to_display_slice()
+_REAL_EDGE_BEARINGS: Dict[Tuple[str, int, int], float] = {
+    (code, s_idx, e_idx): brng
+    for code, items in _REAL_TRACK_EDGES.items()
+    for s_idx, e_idx, _a_lat, _a_lon, _b_lat, _b_lon, _ax, _dx, _dy, _len_sq, brng in items
+}
+_REAL_EDGE_MILES: Dict[Tuple[str, int, int], float] = {
+    (code, s_idx, e_idx): haversine_miles(a_lat, a_lon, b_lat, b_lon)
+    for code, items in _REAL_TRACK_EDGES.items()
+    for s_idx, e_idx, a_lat, a_lon, b_lat, b_lon, _ax, _dx, _dy, _len_sq, _brng in items
+}
+
+
+def get_real_edge_bearing(route_code: str, seg_idx: int, edge_idx: int) -> Optional[float]:
+    """Return forward compass bearing (deg) of a precomputed real-track edge."""
+    return _REAL_EDGE_BEARINGS.get((route_code, seg_idx, edge_idx))
+
+
+def get_real_edge_miles(route_code: str, seg_idx: int, edge_idx: int) -> Optional[float]:
+    """Return real-world length (statute miles) of a precomputed real-track edge."""
+    return _REAL_EDGE_MILES.get((route_code, seg_idx, edge_idx))
+
+
+def get_real_edge_display_points(
+    route_code: str,
+    seg_idx: int,
+    edge_idx: int,
+    route_screen_polylines: Dict[str, List[List[Tuple[float, float]]]],
+) -> List[Tuple[float, float]]:
+    """Return rounded screen-space points spanning one real-track edge."""
+    screen_polys = route_screen_polylines.get(route_code, ())
+    if seg_idx < 0 or seg_idx >= len(screen_polys):
+        return []
+    disp_span = _REAL_TO_DISPLAY_SLICE.get((route_code, seg_idx, edge_idx))
+    if disp_span is None:
+        return []
+    disp_poly = screen_polys[seg_idx]
+    ia, ib = disp_span
+    node_idxs = getattr(disp_poly, "node_indices", None)
+    if node_idxs is not None and ib < len(node_idxs):
+        p_start, p_stop = node_idxs[ia], node_idxs[ib] + 1
+    else:
+        p_start, p_stop = ia, ib + 1
+    return list(disp_poly[p_start:p_stop])

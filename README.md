@@ -4,12 +4,12 @@ A zero-dependency Python desktop application (standard library + `tkinter`) that
 
 ## Files
 
-- `cta_map_app.py` — Interactive Tkinter desktop map GUI (smooth pan, zoom, line filters, station nodes/labels, directional train circles & right-side overlapping half-circles, centered age counter, **Smooth Mode** toggle, collapsible sortable Active Trains sidebar, live rate-limit telemetry).
-- `cta_motion.py` — Pure ETA-guided smooth train motion engine (linear acceleration/braking ramps, top-speed gap catch-up & timing padding, strict station-gate holding until live confirmation).
+- `cta_map_app.py` — Interactive Tkinter desktop map GUI (smooth pan, zoom, line filters, station nodes/labels, `1.5×` G/Y/R last-moved heading arrows & right-side overlapping half-circles, centered last-moved age counter, client-side movement tracking, **Bunching** neon yellow highlights + pointer arrow + toggle + click-to-jump novel event & `(forward, rear)` pair log, **Smooth Mode** toggle, collapsible 7-column sortable Active Trains sidebar with `Due` column, live rate-limit telemetry).
+- `cta_motion.py` — Pure ETA-guided smooth train motion engine (linear acceleration/braking ramps, top-speed gap catch-up & timing padding, strict station-gate holding until last-moved location is strictly past `±0.02 mi`, `+0.05 mi` anti-pass lead cap for faster-updating chasing trains).
 - `cta_labels.py` — Pure anti-bunching station label placement engine (compact on-map names, 45° rotated East/West corridor labels, alternating corridor sides, spatial-grid collision avoidance, tight leader-line cap, progressive Auto zoom tiers).
-- `cta_widgets.py` — Shared status color palette (`Fresh`, `Aging`, `Stale`, `Delayed`, `Due`) and reusable Map Key / Active Trains Key UI builders.
+- `cta_widgets.py` — Shared status color palette (`Fresh`, `Aging`, `Stale`, `Delayed`, `Holding`, `Bunching`) and reusable Map Key / Active Trains Key UI builders.
 - `cta_network.py` — Static CTA 'L' network data (official line colors/codes, active stations, normalized display coordinates, Loop label side rules, compact name aliases, Lake Michigan / Chicago River outlines).
-- `cta_geometry.py` — Pure corridor lane offsets, non-crossing parallel track solver, cached train-to-lane projection, Haversine nearest-station lookup, and compass formatting.
+- `cta_geometry.py` — Pure corridor lane offsets, non-crossing parallel track solver, `AT_STATION_MILES = 0.02`, precomputed edge bearings/miles/display slices, cached train-to-lane projection, Haversine nearest-station lookup, and compass formatting.
 - `cta_data.py` — Backwards-compatible re-export facade over `cta_network.py` and `cta_geometry.py`.
 - `cta_api.py` — CTA Train Tracker API v1.0 client, credentials loader, and JSON response parser (`ttpositions.aspx?outputType=JSON`, strictly excluding scheduled trains). Requests all 8 lines in **1 transaction per poll**.
 - `cta_rate_limiter.py` — Thread-safe hard rate limiter enforcing:
@@ -18,6 +18,7 @@ A zero-dependency Python desktop application (standard library + `tkinter`) that
 - `cta_simulator.py` — Realistic CTA-format JSON simulator for Demo/Simulation Mode and tests.
 - `test_cta_app.py` — Synchronized validation suite simulating every outbound transaction against the exact production `CTATrainClient` and `RateLimiter`, plus geometry, label-collision, and UI interaction checks.
 - `credentials.example.py` — Template for your private `credentials.py` file (gitignored).
+- `program_flowcharts.md` — Source-verified Mermaid flowcharts breaking the app into 7 core subsystems.
 - `context.md` — Architecture, rate-limit constraints, and project reference (points to optional gitignored `local_env.md` for local machine paths).
 
 ## Setup

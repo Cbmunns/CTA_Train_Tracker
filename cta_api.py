@@ -183,7 +183,7 @@ def format_age_timer(
     prediction_time: Optional[datetime],
     now: datetime,
 ) -> Tuple[str, int]:
-    """Return ``(mm:ss_or_sec_label, age_seconds)`` since ``prdt`` timestamp."""
+    """Return ``(mm:ss_or_sec_label, age_seconds)`` elapsed since a timestamp."""
     if prediction_time is None:
         return "N/A", -1
     age_seconds = max(0, int((now - prediction_time).total_seconds()))

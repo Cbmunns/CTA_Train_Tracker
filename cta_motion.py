@@ -18,13 +18,13 @@ between real-time API polls without jumping or accelerating instantaneously:
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from cta_api import TrainPosition, train_key
-from cta_geometry import bearing_degrees, haversine_miles, match_train_to_real_segment
+from cta_geometry import AT_STATION_MILES, bearing_degrees, haversine_miles, match_train_to_real_segment
 from cta_network import LINE_TRACKS, STATION_BY_ID
 
 # ---------------------------------------------------------------------------
@@ -42,6 +42,9 @@ MIN_CRUISE_MPH = 12.0             # Minimum gentle cruise speed when padding ETA
 STATION_STOP_EPS_MILES = 0.0002   # ~1 ft snap tolerance when holding at a gate
 MAX_DT_SECONDS = 0.25             # Clamp frame delta so pauses never jump trains
 HARD_RESET_GAP_MILES = 3.5        # Re-anchor only on true teleport / new run
+LEAD_PASS_BUFFER_MILES = 0.05     # Max lead ahead of faster-updating chasing train
+MOVEMENT_EPS_DEG = 1e-5           # ~1m threshold to treat lat/lon as moved
+MOVE_WINDOW_SECONDS = 180.0       # Rolling window for comparing update frequency
 
 # Internal kinematic pacing parameters
 _BRAKE_SAFETY_FACTOR = 0.88       # Ensures smooth linear decel to 0 mph right at gate_s
@@ -214,26 +217,23 @@ def _resolve_gate_station(
     next_station_id: str,
     max_station_skip: int = 4,
 ) -> Tuple[int, float, str]:
-    """Return ``(gate_idx, gate_s_miles, gate_station_id)`` ahead of ``verified_s``."""
+    """Return the immediate next station gate ahead of ``verified_s``.
+
+    Trains may NEVER skip past a station until their last-moved location
+    confirms them strictly after that station (more than ``AT_STATION_MILES``,
+    0.02 mi, past the station). ``next_station_id`` and ``max_station_skip`` are
+    accepted for compatibility.
+    """
+    _ = (next_station_id, max_station_skip)
     last_idx = len(geom.station_ids) - 1
-
-    # Use API's next_station_id when it matches a nearby station at or ahead of
-    # the train (bounded by max_station_skip so repeated Loop hub IDs can never
-    # unlock the entire Loop in one step).
-    if next_station_id:
-        cand_idx = geom.find_forward_station_index(next_station_id, edge_idx, dir_sign)
-        if cand_idx is not None:
-            ref_next = min(last_idx, edge_idx + 1) if dir_sign >= 0 else max(0, edge_idx)
-            if abs(cand_idx - ref_next) <= max_station_skip:
-                cand_s = geom.station_s[cand_idx]
-                if (cand_s - verified_s) * dir_sign >= -STATION_STOP_EPS_MILES:
-                    return cand_idx, cand_s, geom.station_ids[cand_idx]
-
-    # Fallback: immediate next station ahead along travel direction.
     if dir_sign >= 0:
         idx = min(last_idx, edge_idx + 1)
+        if idx < last_idx and (verified_s - geom.station_s[idx]) > AT_STATION_MILES:
+            idx += 1
     else:
         idx = max(0, edge_idx)
+        if idx > 0 and (geom.station_s[idx] - verified_s) > AT_STATION_MILES:
+            idx -= 1
     return idx, geom.station_s[idx], geom.station_ids[idx]
 
 
@@ -261,6 +261,12 @@ class SmoothTrainState:
     holding_at_station_id: Optional[str] = None
     phase: str = "Cruising"             # Accelerating | Cruising | Braking | Catching up | Holding | Padding
     target_speed_mph: float = NORMAL_CRUISE_MPH
+    last_lat: float = 0.0
+    last_lon: float = 0.0
+    last_moved_at: Optional[datetime] = None
+    move_times: List[datetime] = field(default_factory=list)
+    active_pushers: Set[str] = field(default_factory=set)
+    push_limit_s_miles: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -401,30 +407,53 @@ class SmoothMotionController:
                     is_delayed=tr.is_delayed,
                     holding_at_station_id=holding_sid,
                     phase=init_phase,
+                    last_lat=tr.lat,
+                    last_lon=tr.lon,
+                    last_moved_at=now,
+                    move_times=[now],
                 )
                 self._states[key] = state
             else:
                 # Preserve smoothed position & velocity (zero jumps!) and advance gate
-                # only when the live report actually verifies progress.
+                # only when the train's last-moved location actually confirms progress.
                 assert existing is not None
                 existing.prediction_time = tr.prediction_time
                 existing.arrival_time = tr.arrival_time
                 existing.is_approaching = tr.is_approaching
                 existing.is_delayed = tr.is_delayed
 
-                # Keep verified_s monotonic along travel direction (never jerk backward).
-                if (verified_s - existing.verified_s_miles) * dir_sign > 0.0:
-                    existing.verified_s_miles = verified_s
+                # Prune rolling movement history relative to current observation time.
+                existing.move_times = [
+                    ts for ts in existing.move_times
+                    if (now - ts).total_seconds() <= MOVE_WINDOW_SECONDS
+                ]
+                moved = (
+                    abs(tr.lat - existing.last_lat) > MOVEMENT_EPS_DEG
+                    or abs(tr.lon - existing.last_lon) > MOVEMENT_EPS_DEG
+                )
+                if moved:
+                    existing.last_lat = tr.lat
+                    existing.last_lon = tr.lon
+                    existing.last_moved_at = now
+                    existing.move_times.append(now)
+                    existing.active_pushers.clear()
+                    existing.push_limit_s_miles = None
 
-                # Advance gate ONLY if the new live gate is strictly ahead of the old gate.
-                gate_advanced = (gate_s - existing.gate_s_miles) * dir_sign > STATION_STOP_EPS_MILES
-                if gate_advanced:
-                    existing.gate_idx = gate_idx
-                    existing.gate_s_miles = gate_s
-                    existing.gate_station_id = gate_sid
-                    if existing.holding_at_station_id is not None:
-                        existing.holding_at_station_id = None
-                        existing.phase = "Accelerating"
+                    # Keep verified_s monotonic along travel direction (never jerk backward).
+                    if (verified_s - existing.verified_s_miles) * dir_sign > 0.0:
+                        existing.verified_s_miles = verified_s
+
+                    # Advance gate ONLY when last-moved location is strictly past the
+                    # gate station's +/- AT_STATION_MILES (0.02 mi) zone.
+                    verified_strictly_past = (verified_s - existing.gate_s_miles) * dir_sign > AT_STATION_MILES
+                    gate_advanced = (gate_s - existing.gate_s_miles) * dir_sign > STATION_STOP_EPS_MILES
+                    if verified_strictly_past and gate_advanced:
+                        existing.gate_idx = gate_idx
+                        existing.gate_s_miles = gate_s
+                        existing.gate_station_id = gate_sid
+                        if existing.holding_at_station_id is not None:
+                            existing.holding_at_station_id = None
+                            existing.phase = "Accelerating"
 
             self._store_result(self._states[key], geom)
 
@@ -433,7 +462,80 @@ class SmoothMotionController:
             self._states.pop(stale_key, None)
             self._results.pop(stale_key, None)
 
-    def _compute_target_cruise_mps(self, state: SmoothTrainState, now: datetime) -> Tuple[float, str]:
+    @staticmethod
+    def _recent_move_count(state: SmoothTrainState, now: datetime) -> int:
+        return sum(
+            1 for ts in state.move_times
+            if (now - ts).total_seconds() <= MOVE_WINDOW_SECONDS
+        )
+
+    def _updates_more_often(
+        self,
+        chaser: SmoothTrainState,
+        lead: SmoothTrainState,
+        now: datetime,
+    ) -> bool:
+        """Return True when ``chaser`` has moved more recently and more often than ``lead``."""
+        if chaser.last_moved_at is None or lead.last_moved_at is None:
+            return False
+        if chaser.last_moved_at <= lead.last_moved_at:
+            return False
+        return self._recent_move_count(chaser, now) > self._recent_move_count(lead, now)
+
+    def _compute_anti_pass_ceilings(
+        self,
+        now: datetime,
+    ) -> Dict[str, Tuple[float, Optional[float]]]:
+        """Compute ``(effective_gate_s, chaser_speed_mps)`` for each train.
+
+        If a chasing train behind a held train is updating more often and about
+        to pass it, the lead train may move past its current station gate, but
+        at most ``LEAD_PASS_BUFFER_MILES`` (0.05 mi) ahead of the chasing train
+        until the lead train's own last-moved location updates.
+        """
+        by_track: Dict[Tuple[str, int, int], List[SmoothTrainState]] = {}
+        for st in self._states.values():
+            by_track.setdefault((st.route_code, st.seg_idx, st.dir_sign), []).append(st)
+
+        ceilings: Dict[str, Tuple[float, Optional[float]]] = {}
+        for (route_code, seg_idx, dir_sign), group in by_track.items():
+            geom = TRACK_GEOMETRIES.get((route_code, seg_idx))
+            max_s = geom.total_miles if geom is not None else float("inf")
+            for lead in group:
+                eff_gate = lead.gate_s_miles
+                pusher_speed: Optional[float] = None
+                for chaser in group:
+                    if chaser.key == lead.key:
+                        continue
+                    if not self._updates_more_often(chaser, lead, now):
+                        continue
+                    # Only trigger for a train closing from behind (or already pushing lead).
+                    closing_from_behind = (
+                        chaser.key in lead.active_pushers
+                        or (chaser.s_miles - lead.s_miles) * dir_sign <= 0.02
+                    )
+                    if not closing_from_behind:
+                        continue
+                    push_s = max(0.0, min(max_s, chaser.s_miles + LEAD_PASS_BUFFER_MILES * dir_sign))
+                    if (push_s - lead.gate_s_miles) * dir_sign > STATION_STOP_EPS_MILES:
+                        lead.active_pushers.add(chaser.key)
+                        if (push_s - eff_gate) * dir_sign > 0.0:
+                            eff_gate = push_s
+                            pusher_speed = chaser.speed_mps
+                lead.push_limit_s_miles = (
+                    eff_gate
+                    if (eff_gate - lead.gate_s_miles) * dir_sign > STATION_STOP_EPS_MILES
+                    else None
+                )
+                ceilings[lead.key] = (eff_gate, pusher_speed)
+        return ceilings
+
+    def _compute_target_cruise_mps(
+        self,
+        state: SmoothTrainState,
+        now: datetime,
+        effective_gate_s: Optional[float] = None,
+    ) -> Tuple[float, str]:
         """Choose desired cruise speed (mph->mps) to actively drive delta -> 0.
 
         Uses proportional speed trimming in BOTH directions:
@@ -441,7 +543,8 @@ class SmoothMotionController:
         - Ahead of true GPS (delta > 0): smoothly trim speed down to let true GPS
           catch back up toward 0.00 mi delta.
         """
-        remaining = (state.gate_s_miles - state.s_miles) * state.dir_sign
+        gate_s = state.gate_s_miles if effective_gate_s is None else effective_gate_s
+        remaining = (gate_s - state.s_miles) * state.dir_sign
         if remaining <= STATION_STOP_EPS_MILES:
             return 0.0, "Holding"
 
@@ -512,16 +615,21 @@ class SmoothMotionController:
         if dt <= 0.0:
             return self._results
 
+        ceilings = self._compute_anti_pass_ceilings(now)
+
         for state in self._states.values():
             geom = TRACK_GEOMETRIES.get((state.route_code, state.seg_idx))
             if geom is None:
                 continue
 
-            remaining = (state.gate_s_miles - state.s_miles) * state.dir_sign
+            eff_gate_s, pusher_speed_mps = ceilings.get(state.key, (state.gate_s_miles, None))
+            remaining = (eff_gate_s - state.s_miles) * state.dir_sign
 
-            # Gate hold: NEVER pass an unverified station!
+            # Gate hold: NEVER pass an unverified station (or +0.05 mi anti-pass cap)!
             if remaining <= STATION_STOP_EPS_MILES and state.speed_mps <= MAX_ACCEL_MPS2 * dt * 1.5:
-                state.s_miles = state.gate_s_miles
+                # Never snap backward if already pushed beyond gate_s_miles.
+                if remaining >= -STATION_STOP_EPS_MILES:
+                    state.s_miles = eff_gate_s
                 state.speed_mps = 0.0
                 state.holding_at_station_id = state.gate_station_id
                 state.phase = "Holding"
@@ -530,11 +638,13 @@ class SmoothMotionController:
                 continue
 
             state.holding_at_station_id = None
-            cruise_mps, cruise_reason = self._compute_target_cruise_mps(state, now)
+            cruise_mps, cruise_reason = self._compute_target_cruise_mps(state, now, effective_gate_s=eff_gate_s)
+            if pusher_speed_mps is not None:
+                cruise_mps = min(MAX_TOP_SPEED_MPH * _MPH_TO_MPS, max(cruise_mps, pusher_speed_mps))
             state.target_speed_mph = cruise_mps / _MPH_TO_MPS
 
             # Kinematic linear braking envelope (_BRAKE_SAFETY_FACTOR guarantees smooth
-            # deceleration all the way down to 0 mph right at gate_s without snapping).
+            # deceleration all the way down to 0 mph right at eff_gate_s without snapping).
             brake_dist = max(0.0, remaining)
             v_brake_cap = math.sqrt(2.0 * (MAX_ACCEL_MPS2 * _BRAKE_SAFETY_FACTOR) * brake_dist)
             v_desired = min(cruise_mps, v_brake_cap)
@@ -551,7 +661,8 @@ class SmoothMotionController:
             # Trapezoidal integration matches constant linear accel exactly.
             ds = 0.5 * (v0 + v1) * dt
             if ds >= remaining - STATION_STOP_EPS_MILES * 0.5:
-                state.s_miles = state.gate_s_miles
+                if remaining >= -STATION_STOP_EPS_MILES:
+                    state.s_miles = eff_gate_s
                 # Clamp velocity step linearly rather than dropping instantaneously.
                 state.speed_mps = max(0.0, v0 - MAX_ACCEL_MPS2 * dt)
                 if state.speed_mps <= 0.05 * _MPH_TO_MPS:

@@ -5,12 +5,16 @@ See ``cta_network.py`` for static lines/stations/track definitions and
 """
 
 from cta_geometry import (
+    AT_STATION_MILES,
     RoundedPolyline,
     bearing_degrees,
     compass_label,
     compute_corridor_lanes,
     format_direction_label,
     get_display_latlon,
+    get_real_edge_bearing,
+    get_real_edge_display_points,
+    get_real_edge_miles,
     haversine_miles,
     match_train_to_real_segment,
     nearest_station,
@@ -54,6 +58,7 @@ from cta_network import (
 
 __all__ = [
     "ALL_ROUTE_CODES",
+    "AT_STATION_MILES",
     "CHICAGO_RIVER_LINES",
     "COMPACT_STATION_NAMES",
     "CTA_LINES",
@@ -88,6 +93,9 @@ __all__ = [
     "compute_corridor_lanes",
     "format_direction_label",
     "get_display_latlon",
+    "get_real_edge_bearing",
+    "get_real_edge_display_points",
+    "get_real_edge_miles",
     "haversine_miles",
     "match_train_to_real_segment",
     "nearest_station",
