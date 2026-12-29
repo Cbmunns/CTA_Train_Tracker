@@ -1,0 +1,382 @@
+"""Pure Tk-free tests for Smooth Mode ETA kinematics, strict station gates, and anti-pass lead cap."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import unittest
+
+from cta_data import STATION_BY_ID
+from cta_motion import (
+    LEAD_PASS_BUFFER_MILES,
+    MAX_ACCEL_MPH_PER_SEC,
+    MAX_TOP_SPEED_MPH,
+    MIN_CRUISE_MPH,
+    NORMAL_CRUISE_MPH,
+    STATION_STOP_EPS_MILES,
+    SmoothMotionController,
+    TRACK_GEOMETRIES,
+    _resolve_gate_station,
+    estimate_eta_position,
+    format_smooth_offset,
+)
+from tests._helpers import make_red_train
+
+
+class TestSmoothModeMotion(unittest.TestCase):
+    """Validates ETA-guided smooth motion, linear accel/decel, and station gating."""
+
+    def test_eta_position_interpolation_clamped_before_gate(self) -> None:
+        t0 = datetime(2026, 12, 28, 20, 0, 0)
+        t_arr = t0 + timedelta(seconds=60)
+        self.assertAlmostEqual(estimate_eta_position(1.0, 2.0, t0, t_arr, t0, +1), 1.0, places=5)
+        self.assertAlmostEqual(
+            estimate_eta_position(1.0, 2.0, t0, t_arr, t0 + timedelta(seconds=30), +1),
+            1.5, places=5,
+        )
+        self.assertAlmostEqual(
+            estimate_eta_position(1.0, 2.0, t0, t_arr, t0 + timedelta(seconds=95), +1),
+            2.0, places=5,
+        )
+        self.assertAlmostEqual(
+            estimate_eta_position(2.0, 1.0, t0, t_arr, t0 + timedelta(seconds=30), -1),
+            1.5, places=5,
+        )
+        self.assertAlmostEqual(
+            estimate_eta_position(2.0, 1.0, t0, t_arr, t0 + timedelta(seconds=120), -1),
+            1.0, places=5,
+        )
+
+    def test_linear_accel_braking_gate_hold_and_smooth_resume(self) -> None:
+        s_cermak = STATION_BY_ID["41000"]
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        geom = TRACK_GEOMETRIES[("red", 0)]
+        idx_sox = geom.station_ids.index("40190")
+        idx_47 = geom.station_ids.index("41230")
+        sox_s = geom.station_s[idx_sox]
+
+        now = datetime(2026, 12, 28, 20, 0, 0)
+        ctrl = SmoothMotionController()
+        tr = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.02,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.02,
+            next_sid="40190",
+            prdt=now,
+            arr_t=now + timedelta(seconds=100),
+            heading=180.0,
+        )
+        ctrl.sync_trains([tr], now, initialize_at_eta=False)
+        key = "red:801"
+
+        dt = 0.2
+        prev_speed = ctrl.get_state(key).speed_mps * 3600.0
+        saw_accel = False
+        saw_brake = False
+        for step in range(1500):
+            cur_t = now + timedelta(seconds=(step + 1) * dt)
+            res = ctrl.step_all(dt, cur_t)[key]
+            st = ctrl.get_state(key)
+            dv = abs(res.speed_mph - prev_speed)
+            self.assertLessEqual(dv, MAX_ACCEL_MPH_PER_SEC * dt + 0.05)
+            if res.phase == "Accelerating":
+                saw_accel = True
+            if res.phase == "Braking":
+                saw_brake = True
+            prev_speed = res.speed_mph
+            self.assertLessEqual(st.s_miles, sox_s + STATION_STOP_EPS_MILES)
+
+        self.assertTrue(saw_accel)
+        self.assertTrue(saw_brake)
+        self.assertEqual(ctrl.get_state(key).holding_at_station_id, "40190")
+        self.assertAlmostEqual(ctrl.get_result(key).speed_mph, 0.0, places=3)
+        self.assertEqual(ctrl.get_result(key).phase, "Holding")
+
+        t_later = now + timedelta(seconds=310)
+        tr_same = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.9,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.9,
+            next_sid="40190",
+            prdt=t_later,
+            arr_t=t_later + timedelta(seconds=5),
+            heading=180.0,
+        )
+        ctrl.sync_trains([tr_same], t_later)
+        res_still = ctrl.step_all(0.2, t_later + timedelta(seconds=0.2))[key]
+        self.assertEqual(res_still.holding_station_id, "40190")
+        self.assertAlmostEqual(res_still.speed_mph, 0.0, places=3)
+
+        t_pass = now + timedelta(seconds=320)
+        tr_passed = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.12,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.12,
+            next_sid="41230",
+            prdt=t_pass,
+            arr_t=t_pass + timedelta(seconds=120),
+            heading=180.0,
+        )
+        ctrl.sync_trains([tr_passed], t_pass)
+        self.assertAlmostEqual(ctrl.get_state(key).s_miles, sox_s, places=3)
+        res_resume = ctrl.step_all(0.2, t_pass + timedelta(seconds=0.2))[key]
+        self.assertIsNone(res_resume.holding_station_id)
+        self.assertGreater(res_resume.speed_mph, 0.0)
+        self.assertLessEqual(res_resume.speed_mph, MAX_ACCEL_MPH_PER_SEC * 0.2 + 0.05)
+        self.assertLess(ctrl.get_state(key).s_miles, geom.station_s[idx_47])
+
+    def test_top_speed_catchup_and_eta_padding(self) -> None:
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        now = datetime(2026, 12, 28, 20, 0, 0)
+
+        ctrl_fast = SmoothMotionController()
+        tr_fast = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
+            prdt=now, arr_t=now + timedelta(seconds=30), heading=180.0,
+        )
+        ctrl_fast.sync_trains([tr_fast], now)
+        max_seen_mph = 0.0
+        for i in range(120):
+            r = ctrl_fast.step_all(0.2, now + timedelta(seconds=i * 0.2))["red:801"]
+            max_seen_mph = max(max_seen_mph, r.speed_mph)
+        self.assertGreater(max_seen_mph, NORMAL_CRUISE_MPH + 5.0)
+        self.assertLessEqual(max_seen_mph, MAX_TOP_SPEED_MPH + 0.01)
+
+        ctrl_pad = SmoothMotionController()
+        tr_pad = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
+            prdt=now, arr_t=now + timedelta(seconds=420), heading=180.0,
+        )
+        ctrl_pad.sync_trains([tr_pad], now)
+        for i in range(80):
+            r = ctrl_pad.step_all(0.2, now + timedelta(seconds=i * 0.2))["red:801"]
+        self.assertLess(r.speed_mph, NORMAL_CRUISE_MPH - 8.0)
+        self.assertGreaterEqual(r.speed_mph, MIN_CRUISE_MPH - 0.1)
+
+    def test_loop_repeated_hub_station_never_unlocks_entire_loop(self) -> None:
+        geom = TRACK_GEOMETRIES[("brn", 0)]
+        self.assertEqual(geom.station_ids[18], "40460")
+        self.assertEqual(geom.station_ids[27], "40460")
+        gate_at, _gs_at, _sid_at = _resolve_gate_station(
+            geom, edge_idx=18, verified_s=geom.station_s[18] + 0.02,
+            dir_sign=+1, next_station_id="40460",
+        )
+        self.assertEqual(gate_at, 18)
+        gate_idx, _gs, gate_sid = _resolve_gate_station(
+            geom, edge_idx=18, verified_s=geom.station_s[18] + 0.03,
+            dir_sign=+1, next_station_id="40460",
+        )
+        self.assertEqual(gate_idx, 19)
+        self.assertEqual(gate_sid, geom.station_ids[19])
+
+    def test_smooth_signed_offset_distance_and_snapshot_copy(self) -> None:
+        self.assertEqual(format_smooth_offset(0.0), "+0.00 mi")
+        self.assertEqual(format_smooth_offset(0.146), "+0.15 mi")
+        self.assertEqual(format_smooth_offset(-0.072), "-0.07 mi")
+
+        s_cermak = STATION_BY_ID["41000"]
+        s_sox = STATION_BY_ID["40190"]
+        now = datetime(2026, 12, 28, 20, 0, 0)
+        ctrl = SmoothMotionController()
+        tr = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.02,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.02,
+            next_sid="40190",
+            prdt=now, arr_t=now + timedelta(seconds=90), heading=180.0,
+        )
+        ctrl.sync_trains([tr], now)
+        for i in range(41):
+            res = ctrl.step_all(0.25, now + timedelta(seconds=(i + 1) * 0.25))["red:801"]
+        self.assertGreater(res.offset_from_true_miles, 0.01)
+
+        t2 = now + timedelta(seconds=15)
+        tr_ahead = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.75,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.75,
+            next_sid="40190",
+            prdt=t2, arr_t=t2 + timedelta(seconds=40), heading=180.0,
+        )
+        ctrl.sync_trains([tr_ahead], t2)
+        self.assertLess(ctrl.get_result("red:801").offset_from_true_miles, -0.05)
+
+        snap = ctrl.snapshot_results()
+        self.assertEqual(set(snap.keys()), {"red:801"})
+        self.assertEqual(snap["red:801"], ctrl.get_result("red:801"))
+        snap.clear()
+        self.assertIsNotNone(ctrl.get_result("red:801"))
+
+    def test_smooth_trains_actively_converge_delta_toward_zero(self) -> None:
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        now = datetime(2026, 12, 28, 20, 0, 0)
+        ctrl = SmoothMotionController()
+        tr_start = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
+            prdt=now, arr_t=now + timedelta(seconds=160), heading=180.0,
+        )
+        ctrl.sync_trains([tr_start], now)
+        tr_ahead = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.28,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.28,
+            next_sid="41230",
+            prdt=now + timedelta(seconds=1), arr_t=now + timedelta(seconds=130), heading=180.0,
+        )
+        ctrl.sync_trains([tr_ahead], now + timedelta(seconds=1))
+        delta_before = ctrl.get_result("red:801").offset_from_true_miles
+        self.assertLess(delta_before, -0.25)
+        max_mph = 0.0
+        for i in range(100):
+            r = ctrl.step_all(0.2, now + timedelta(seconds=1 + i * 0.2))["red:801"]
+            max_mph = max(max_mph, r.speed_mph)
+        delta_after = ctrl.get_result("red:801").offset_from_true_miles
+        self.assertGreater(max_mph, NORMAL_CRUISE_MPH + 15.0)
+        self.assertLess(abs(delta_after), abs(delta_before) * 0.45)
+
+        ctrl2 = SmoothMotionController()
+        tr2 = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
+            prdt=now, arr_t=now + timedelta(seconds=160), heading=180.0,
+        )
+        ctrl2.sync_trains([tr2], now)
+        st2 = ctrl2.get_state("red:801")
+        st2.s_miles = st2.verified_s_miles + 0.30
+        st2.speed_mps = NORMAL_CRUISE_MPH / 3600.0
+        for i in range(60):
+            r2 = ctrl2.step_all(0.2, now + timedelta(seconds=i * 0.2))["red:801"]
+        self.assertEqual(r2.phase, "Padding")
+        self.assertLess(r2.speed_mph, MIN_CRUISE_MPH)
+
+    def test_strict_gate_and_anti_pass_lead_buffer(self) -> None:
+        s_cermak = STATION_BY_ID["41000"]
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        geom = TRACK_GEOMETRIES[("red", 0)]
+        idx_cermak = geom.station_ids.index("41000")
+        idx_sox = geom.station_ids.index("40190")
+        sox_s = geom.station_s[idx_sox]
+
+        gate_idx, _gs, gate_sid = _resolve_gate_station(
+            geom, edge_idx=idx_cermak, verified_s=sox_s - 0.15, dir_sign=+1, next_station_id="41230",
+        )
+        self.assertEqual(gate_idx, idx_sox)
+        self.assertEqual(gate_sid, "40190")
+
+        for e_test, offset in ((idx_cermak, 0.0), (idx_cermak, 0.01), (idx_sox, 0.0), (idx_sox, 0.01)):
+            gate_idx_at, _gs_at, gate_sid_at = _resolve_gate_station(
+                geom, edge_idx=e_test, verified_s=sox_s + offset, dir_sign=+1, next_station_id="41230",
+            )
+            self.assertEqual(gate_idx_at, idx_sox)
+            self.assertEqual(gate_sid_at, "40190")
+
+        for e_test in (idx_cermak, idx_sox):
+            gate_idx2, _gs2, gate_sid2 = _resolve_gate_station(
+                geom, edge_idx=e_test, verified_s=sox_s + 0.03, dir_sign=+1, next_station_id="41230",
+            )
+            self.assertEqual(gate_idx2, idx_sox + 1)
+            self.assertEqual(gate_sid2, "41230")
+
+        t_hold_chk = datetime(2026, 12, 29, 11, 55, 0)
+        ctrl_at = SmoothMotionController()
+        tr_before = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.90,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.90,
+            next_sid="40190", prdt=t_hold_chk, arr_t=t_hold_chk + timedelta(seconds=10),
+            heading=180.0, run_number="801",
+        )
+        ctrl_at.sync_trains([tr_before], t_hold_chk)
+        for i in range(150):
+            ctrl_at.step_all(0.2, t_hold_chk + timedelta(seconds=i * 0.2))
+        tr_exactly_at = make_red_train(
+            lat=s_sox.lat, lon=s_sox.lon, next_sid="41230",
+            prdt=t_hold_chk + timedelta(seconds=30), arr_t=t_hold_chk + timedelta(seconds=105),
+            heading=180.0, run_number="801",
+        )
+        ctrl_at.sync_trains([tr_exactly_at], t_hold_chk + timedelta(seconds=30))
+        self.assertEqual(ctrl_at.get_state("red:801").gate_station_id, "40190")
+        res_at = ctrl_at.step_all(0.2, t_hold_chk + timedelta(seconds=30.2))["red:801"]
+        self.assertEqual(res_at.holding_station_id, "40190")
+        self.assertAlmostEqual(res_at.speed_mph, 0.0, places=3)
+
+        tr_past = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.05,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.05,
+            next_sid="41230", prdt=t_hold_chk + timedelta(seconds=40),
+            arr_t=t_hold_chk + timedelta(seconds=115), heading=180.0, run_number="801",
+        )
+        ctrl_at.sync_trains([tr_past], t_hold_chk + timedelta(seconds=40))
+        self.assertEqual(ctrl_at.get_state("red:801").gate_station_id, "41230")
+
+        now = datetime(2026, 12, 29, 12, 0, 0)
+        ctrl = SmoothMotionController()
+        lead_tr = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.90,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.90,
+            next_sid="41230", prdt=now, arr_t=now + timedelta(seconds=10),
+            heading=180.0, run_number="801",
+        )
+        chaser_start = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.72,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.72,
+            next_sid="40190", prdt=now, arr_t=now + timedelta(seconds=60),
+            heading=180.0, run_number="802",
+        )
+        ctrl.sync_trains([lead_tr, chaser_start], now)
+
+        for i in range(60):
+            ctrl.step_all(0.2, now + timedelta(seconds=i * 0.2))
+        self.assertLessEqual(ctrl.get_state("red:801").s_miles, sox_s + STATION_STOP_EPS_MILES)
+
+        t1 = now + timedelta(seconds=15)
+        chaser_mid = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.98,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.98,
+            next_sid="40190", prdt=t1, arr_t=t1 + timedelta(seconds=5),
+            heading=180.0, run_number="802",
+        )
+        ctrl.sync_trains([lead_tr, chaser_mid], t1)
+        for i in range(60):
+            ctrl.step_all(0.2, t1 + timedelta(seconds=i * 0.2))
+        self.assertLessEqual(ctrl.get_state("red:801").s_miles, sox_s + STATION_STOP_EPS_MILES)
+
+        t2 = now + timedelta(seconds=30)
+        chaser_past = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.22,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.22,
+            next_sid="41230", prdt=t2, arr_t=t2 + timedelta(seconds=80),
+            heading=180.0, run_number="802",
+        )
+        ctrl.sync_trains([lead_tr, chaser_past], t2)
+        for i in range(300):
+            ctrl.step_all(0.2, t2 + timedelta(seconds=i * 0.2))
+            st_l = ctrl.get_state("red:801")
+            st_c = ctrl.get_state("red:802")
+            if st_l.s_miles > sox_s + STATION_STOP_EPS_MILES:
+                self.assertLessEqual(
+                    st_l.s_miles - st_c.s_miles,
+                    LEAD_PASS_BUFFER_MILES + STATION_STOP_EPS_MILES,
+                )
+
+        st_lead_after = ctrl.get_state("red:801")
+        st_chaser_after = ctrl.get_state("red:802")
+        self.assertGreater(st_lead_after.s_miles, sox_s + 0.02)
+        self.assertLessEqual(
+            st_lead_after.s_miles - st_chaser_after.s_miles,
+            LEAD_PASS_BUFFER_MILES + STATION_STOP_EPS_MILES,
+        )
+
+        t3 = now + timedelta(seconds=90)
+        lead_moved = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.30,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.30,
+            next_sid="41230", prdt=t3, arr_t=t3 + timedelta(seconds=70),
+            heading=180.0, run_number="801",
+        )
+        ctrl.sync_trains([lead_moved, chaser_past], t3)
+        self.assertEqual(ctrl.get_state("red:801").active_pushers, set())
+        self.assertIsNone(ctrl.get_state("red:801").push_limit_s_miles)

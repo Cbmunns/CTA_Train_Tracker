@@ -28,6 +28,10 @@ import threading
 import time
 from typing import Callable, Deque, List, Optional
 
+from cta_logging import get_logger
+
+_log = get_logger("rate_limiter")
+
 RATE_LIMIT_SPEC_VERSION = "1.0.0"
 
 # Hard caps mandated by application policy and CTA Train Tracker API quota.
@@ -204,8 +208,9 @@ class RateLimiter:
         try:
             tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp_path.replace(self.state_file)
-        except OSError:
+        except OSError as exc:
             # Never crash the app if the state file is temporarily unwritable.
+            _log.warning("Could not persist daily rate-limit state to %s: %s", self.state_file, exc)
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -227,6 +232,15 @@ class RateLimiter:
             reason, retry_after = self._retry_after_locked(now_mono)
             if reason is not None:
                 self._total_blocked += 1
+                _log.warning(
+                    "Blocked CTA API transaction (%s); retry_after=%.2fs (1m=%d/%d, day=%d/%d)",
+                    reason,
+                    retry_after,
+                    len(self._minute_timestamps),
+                    self.max_per_minute,
+                    self._tx_today,
+                    self.max_per_day,
+                )
                 if reason == "per_day":
                     raise RateLimitExceededError(
                         f"Daily CTA API limit reached ({self._tx_today}/{self.max_per_day}). "

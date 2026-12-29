@@ -2,7 +2,7 @@
 
 *Authoritative specification of all operational rules, domain definitions, and hard invariants separated by core process.*
 
-> **Configuration Pointer:** Adjustable thresholds, colors, sizing factors, animation parameters, and simulation defaults referenced below are centralized in [cta_config.py](cta_config.py). **API credentials** (`credentials.py`) and **hard API transaction / rate-limit mechanics** (`cta_rate_limiter.py`, `cta_api.py`) are strictly excluded from `cta_config.py`.
+> **Configuration Pointer:** High-level user-tweakable variables live in [cta_config.py](cta_config.py), and low-level engine/geometry/layout/solver constants live separately in [cta_internals_config.py](cta_internals_config.py). **API credentials** (`credentials.py`) and **hard API transaction / rate-limit mechanics** (`cta_rate_limiter.py`, `cta_api.py`) are strictly excluded from BOTH configuration files.
 
 ---
 
@@ -17,7 +17,7 @@
 - **Rate-Limit State File:** `.cta_rate_state.json` (gitignored), persisting `{utc_day, tx_today, max_per_day, max_per_minute}` across restarts.
 
 ### Rules
-1. **Strict Separation from Config:** API keys (`CTA_API_KEY`), credential loading, endpoint URLs (`CTA_POSITIONS_URL`), hard rate-limit caps (`MAX_TX_PER_MINUTE`, `MAX_TX_PER_DAY`, `WINDOW_SECONDS`), and HTTP transport calls MUST remain strictly isolated in `credentials.py`, `cta_rate_limiter.py`, and `cta_api.py` — NEVER placed in `cta_config.py`.
+1. **Strict Separation from Config:** API keys (`CTA_API_KEY`), credential loading, endpoint URLs (`CTA_POSITIONS_URL`), hard rate-limit caps (`MAX_TX_PER_MINUTE`, `MAX_TX_PER_DAY`, `WINDOW_SECONDS`), and HTTP transport calls MUST remain strictly isolated in `credentials.py`, `cta_rate_limiter.py`, and `cta_api.py` — NEVER placed in `cta_config.py` or `cta_internals_config.py`.
 2. **Never Exceed Hard Quotas:** Neither the 30 tx/min sliding window nor the 50,000 tx/day UTC cap may ever be exceeded under bursts, multithreaded contention, restarts, or wall-clock changes.
 3. **Monotonic Window Enforcement:** The 60-second sliding window MUST use a monotonic clock (`time.monotonic`), preventing wall-clock rollbacks or NTP jumps from bypassing limits.
 4. **Atomic Daily Persistence:** Daily counts MUST be written via a PID-scoped temporary file and atomic rename (`tmp_path.replace(...)`), cleaning up `.tmp` files on `OSError` without crashing the UI.
@@ -31,7 +31,7 @@
 
 ## 2. Data Ingestion, Live Filtering & Movement Tracking
 
-**Primary Modules:** `cta_api.py`, `cta_simulator.py`, `cta_map_app.py`
+**Primary Modules:** `cta_api.py`, `cta_time.py`, `cta_logging.py`, `cta_simulator.py`, `cta_bunching.py`, `cta_map_app.py`
 
 ### Definitions
 - **Train Key (`train_key`):** Canonical unique identifier `<route_code>:<run_number>` (e.g., `red:801`).
@@ -46,8 +46,9 @@
 ### Rules
 1. **Strict Live-Only Exclusion:** Scheduled trains MUST be excluded from parsed live results and never displayed on the map or sidebar; their count is tracked in `skipped_scheduled_count`.
 2. **Route Normalization & Shape Coercion:** Normalize `pnk -> pink`; coerce single-dict `route` or `train` JSON entries into single-element lists; drop entries with missing or `(0.0, 0.0)` coordinates.
-3. **Client-Side Movement Ledger:** On every successful poll, update `_train_movement` strictly from reported `(lat, lon)`, prune trains no longer in the feed, and reset the ledger completely on Live ↔ Simulation mode switches (zero extra API calls).
-4. **Simulator Schema Parity:** `CTATrainSimulator` MUST emit payloads matching the exact CTA `ttpositions.aspx` JSON schema (including official Appendix C `trDr` codes and `isSch="0"`) so Simulation Mode and tests exercise the identical production parser and rendering pipeline.
+3. **Client-Side Movement Ledger (`MovementTracker`):** On every successful poll, update movement timestamps strictly from reported `(lat, lon)` normalized to `America/Chicago` (`cta_time.py`), prune trains no longer in the feed, and reset the ledger completely on Live ↔ Simulation mode switches (zero extra API calls).
+4. **Timezone & Mode-Switch Concurrency Guards:** All CTA timestamps (`tmst`, `prdt`, `arrT`) MUST be interpreted in `America/Chicago` (`cta_time.CHICAGO_TZ`). Every background poll is tagged with `_mode_generation`; stale in-flight poll results arriving after a Live ↔ Simulation switch MUST be discarded cleanly without mutating active state. All log output (`cta_logging.py`) MUST pass through `RedactingFilter` so API keys never appear in stderr or log files.
+5. **Simulator Schema Parity:** `CTATrainSimulator` MUST emit payloads matching the exact CTA `ttpositions.aspx` JSON schema (including official Appendix C `trDr` codes and `isSch="0"`) so Simulation Mode and tests exercise the identical production parser and rendering pipeline.
 
 ---
 
@@ -112,7 +113,7 @@
 
 ## 5. Real-GPS Bunching Detection & Event Logging
 
-**Primary Modules:** `cta_map_app.py`, `cta_geometry.py`
+**Primary Modules:** `cta_bunching.py`, `cta_geometry.py`, `cta_renderer.py`, `cta_sidebar.py`, `cta_map_app.py`
 
 ### Definitions
 - **Directed Edge:** `(route_code, from_station_id, to_station_id)` oriented along a train's authoritative travel direction.
@@ -163,7 +164,7 @@
 
 ## 7. Train Visuals, Sidebar Classification & UI Rendering
 
-**Primary Modules:** `cta_map_app.py`, `cta_widgets.py`
+**Primary Modules:** `cta_renderer.py`, `cta_sidebar.py`, `cta_widgets.py`, `cta_map_app.py`
 
 ### Definitions
 - **Last-Moved Age Status:**
@@ -192,10 +193,10 @@
 
 ## 8. Configuration Governance, Privacy & Test Parity
 
-**Primary Modules:** `cta_config.py`, `test_cta_app.py`, `local_env.md`, `.gitignore`
+**Primary Modules:** `cta_config.py`, `cta_internals_config.py`, `tests/`, `test_cta_app.py`, `local_env.md`, `.gitignore`
 
 ### Rules
-1. **Single Source of Truth for Adjustable Variables:** All tweakable thresholds, speeds, colors, UI dimensions, zoom tiers, marker scales, and simulator parameters live in `cta_config.py` with explicit **what** and **where** documentation, and are imported (never duplicated) by production modules.
-2. **Zero Third-Party Dependencies:** All code MUST remain 100% Python standard library + `tkinter` unless explicitly approved.
+1. **Two-Tier Single Source of Truth for Adjustable Variables:** High-level user-tweakable variables live in `cta_config.py` and low-level algorithm/engine constants live in `cta_internals_config.py` — both clearly labeled with **what** and **where** each affects, imported via module-qualified `cfg` / `icfg` (never duplicated), and strictly excluding API keys and hard API transaction/quota mechanics.
+2. **Zero Third-Party Dependencies:** All code MUST remain 100% Python standard library + `tkinter` unless explicitly approved (including pure-stdlib `America/Chicago` DST fallback on Windows without `tzdata`).
 3. **Local Privacy Hygiene:** Tracked files MUST contain no personal usernames, local machine paths, or secrets (keep machine paths in gitignored `local_env.md` and API keys in gitignored `credentials.py`).
-4. **Mandatory Test Parity:** Production code changes and `test_cta_app.py` MUST be updated together and pass `py_compile` + `unittest -v test_cta_app.py` with zero failures and zero warnings.
+4. **Mandatory Test Parity:** Production code changes and the modular `tests/` suite (invoked via `test_cta_app.py` or `unittest discover -s tests`) MUST be updated together and pass `py_compile` + `unittest` with zero failures and zero warnings.

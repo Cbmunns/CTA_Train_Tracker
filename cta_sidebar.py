@@ -1,0 +1,432 @@
+"""Sidebar (Active Trains table + detail card) and Bunching Log popup UI panels."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+import cta_config as cfg
+import cta_internals_config as icfg
+from cta_api import TrainPosition, format_age_timer, format_arrival_countdown, train_key
+from cta_bunching import (
+    BunchingTracker,
+    DirectedEdge,
+    classify_train_tag,
+    format_edge_label,
+    format_train_pair_label,
+    is_train_due,
+    train_sort_key,
+)
+from cta_data import CTA_LINES
+from cta_motion import SmoothMotionResult, format_smooth_offset
+from cta_widgets import build_sidebar_key_table
+
+
+class ActiveTrainsSidebar:
+    """Collapsible right-side panel with 7-column sortable Active Trains table and detail card."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        search_var: tk.StringVar,
+        on_search_changed: Callable[[], None],
+        on_sort_changed: Callable[[], None],
+        on_select_train: Callable[[str], None],
+    ) -> None:
+        self.frame = tk.Frame(parent, bg=cfg.COLOR_UI_BG, width=cfg.SIDEBAR_DEFAULT_WIDTH)
+        self.search_var = search_var
+        self._on_sort_changed = on_sort_changed
+        self._on_select_train = on_select_train
+        self.visible: bool = True
+        self.sort_column: str = "line"
+        self.sort_reverse: bool = False
+
+        sb_header = tk.Frame(self.frame, bg=cfg.COLOR_UI_BG, padx=10, pady=8)
+        sb_header.pack(fill=tk.X)
+        self.train_count_lbl = tk.Label(
+            sb_header,
+            text="Active Trains (0)",
+            bg=cfg.COLOR_UI_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            font=(cfg.UI_FONT_FAMILY, 10, "bold"),
+        )
+        self.train_count_lbl.pack(side=tk.LEFT)
+
+        ttk.Entry(sb_header, textvariable=self.search_var, width=18).pack(side=tk.RIGHT)
+        self.search_var.trace_add("write", lambda *_: on_search_changed())
+        tk.Label(
+            sb_header,
+            text="Filter:",
+            bg=cfg.COLOR_UI_BG,
+            fg=cfg.COLOR_TEXT_MUTED,
+            font=(cfg.UI_FONT_FAMILY, 9),
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        table_frame = tk.Frame(
+            self.frame,
+            bg=cfg.COLOR_MAP_BG,
+            highlightbackground=cfg.COLOR_BORDER,
+            highlightthickness=1,
+        )
+        table_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
+
+        columns = tuple(cfg.SIDEBAR_TREE_COLUMNS.keys())
+        self.train_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
+        self.tree_headings: Dict[str, Tuple[str, int]] = dict(cfg.SIDEBAR_TREE_COLUMNS)
+        for col, (label, width) in self.tree_headings.items():
+            self.train_tree.heading(col, text=label, command=lambda c=col: self.sort_by_column(c))
+            self.train_tree.column(
+                col,
+                width=width,
+                anchor=tk.CENTER if col == "due" else tk.W,
+                stretch=(col in {"dir", "next_arr"}),
+            )
+        self.update_sort_headings()
+
+        self.train_tree.tag_configure("fresh", foreground=cfg.COLOR_FRESH)
+        self.train_tree.tag_configure("aging", foreground=cfg.COLOR_AGING)
+        self.train_tree.tag_configure("stale", foreground=cfg.COLOR_STALE)
+        self.train_tree.tag_configure("delayed", foreground=cfg.COLOR_DELAYED)
+
+        vsb = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.train_tree.yview)
+        self.train_tree.configure(yscrollcommand=vsb.set)
+        self.train_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.train_tree.bind("<<TreeviewSelect>>", self._handle_tree_select)
+
+        self.detail_card = tk.LabelFrame(
+            self.frame,
+            text=" Selected Train Details ",
+            bg=cfg.COLOR_MAP_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            font=(cfg.UI_FONT_FAMILY, 9, "bold"),
+            padx=10,
+            pady=8,
+        )
+        self.detail_card.pack(fill=tk.X, padx=10, pady=(0, 6))
+        self.detail_text = tk.Label(
+            self.detail_card,
+            text="Click any train circle on the map or row above to inspect.",
+            bg=cfg.COLOR_MAP_BG,
+            fg=cfg.COLOR_TEXT_SECONDARY,
+            font=(cfg.UI_FONT_FAMILY, 9),
+            justify=tk.LEFT,
+            anchor=tk.W,
+            wraplength=390,
+        )
+        self.detail_text.pack(fill=tk.X)
+        build_sidebar_key_table(self.frame)
+
+    def _handle_tree_select(self, _event: tk.Event) -> None:
+        sel = self.train_tree.selection()
+        if sel:
+            self._on_select_train(sel[0])
+
+    def sort_by_column(self, col: str) -> None:
+        if self.sort_column == col:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column = col
+            self.sort_reverse = False
+        self.update_sort_headings()
+        self._on_sort_changed()
+
+    def update_sort_headings(self) -> None:
+        arrow = " \u25BC" if self.sort_reverse else " \u25B2"
+        for col, (label, _width) in self.tree_headings.items():
+            self.train_tree.heading(col, text=f"{label}{arrow}" if col == self.sort_column else label)
+
+    def filtered_trains(
+        self,
+        trains: Sequence[TrainPosition],
+        visible_route_set: Set[str],
+        last_moved_fn: Callable[[str], Optional[datetime]],
+        now: datetime,
+    ) -> List[TrainPosition]:
+        q = self.search_var.get().strip().lower()
+        items: List[TrainPosition] = []
+        for tr in trains:
+            if tr.route_code not in visible_route_set:
+                continue
+            if q:
+                blob = (
+                    f"{tr.run_number} {tr.line_name} {tr.direction_label} "
+                    f"{tr.nearest_station_name} {tr.next_station_name}"
+                ).lower()
+                if q not in blob:
+                    continue
+            items.append(tr)
+        items.sort(
+            key=lambda t: train_sort_key(t, self.sort_column, now, last_moved_fn(train_key(t))),
+            reverse=self.sort_reverse,
+        )
+        return items
+
+    def refresh(
+        self,
+        trains: Sequence[TrainPosition],
+        visible_route_set: Set[str],
+        last_moved_fn: Callable[[str], Optional[datetime]],
+        now: datetime,
+    ) -> None:
+        if not self.visible:
+            return
+        visible = self.filtered_trains(trains, visible_route_set, last_moved_fn, now)
+        self.train_count_lbl.configure(text=f"Active Trains ({len(visible)})")
+
+        current_order = list(self.train_tree.get_children())
+        existing = set(current_order)
+        seen: Set[str] = set()
+        for idx, tr in enumerate(visible):
+            key = train_key(tr)
+            seen.add(key)
+            arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
+            age_txt, age_sec = format_age_timer(last_moved_fn(key), now)
+            due_txt = "Due" if is_train_due(tr, now) else ""
+            values = (
+                tr.run_number,
+                CTA_LINES[tr.route_code].short_name,
+                tr.direction_label,
+                tr.nearest_station_name,
+                f"{tr.next_station_name} · {arr_txt}",
+                due_txt,
+                age_txt,
+            )
+            tag = classify_train_tag(tr, now, age_sec)
+            if key in existing:
+                self.train_tree.item(key, values=values, tags=(tag,))
+                if idx >= len(current_order) or current_order[idx] != key:
+                    self.train_tree.move(key, "", idx)
+                    if key in current_order:
+                        current_order.remove(key)
+                    current_order.insert(idx, key)
+            else:
+                self.train_tree.insert("", idx, iid=key, values=values, tags=(tag,))
+                current_order.insert(idx, key)
+
+        for old_key in existing - seen:
+            self.train_tree.delete(old_key)
+
+    def update_detail_card(
+        self,
+        selected_key: Optional[str],
+        match: Optional[TrainPosition],
+        last_response_ts: Optional[datetime],
+        moved_txt: str,
+        smooth_mode: bool,
+        smooth_result: Optional[SmoothMotionResult],
+        now: datetime,
+    ) -> None:
+        if not self.visible:
+            return
+        if not selected_key:
+            self.detail_text.configure(text="Click any train circle on the map or row above to inspect.")
+            return
+        if match is None:
+            self.detail_text.configure(text="Selected train is no longer active.")
+            return
+
+        arr_txt = format_arrival_countdown(match.arrival_time, now, match.is_approaching, match.is_delayed)
+        age_txt, _ = format_age_timer(match.prediction_time, now)
+        prdt_txt = match.prediction_time.strftime("%H:%M:%S") if match.prediction_time else "N/A"
+        api_ts_txt = last_response_ts.strftime("%H:%M:%S") if last_response_ts else "N/A"
+        flags_txt = [f for f, cond in (("APPROACHING", match.is_approaching), ("DELAYED", match.is_delayed)) if cond]
+        status_line = " · ".join(flags_txt) if flags_txt else "In service"
+        smooth_extra = ""
+        if smooth_mode and smooth_result is not None:
+            off_txt = format_smooth_offset(smooth_result.offset_from_true_miles)
+            if smooth_result.holding_station_name:
+                smooth_extra = (
+                    f"\nSmooth Mode: Holding at {smooth_result.holding_station_name} "
+                    f"(awaiting live check)  |  Δ vs true: {off_txt}"
+                )
+            else:
+                smooth_extra = (
+                    f"\nSmooth Mode: {smooth_result.speed_mph:.1f} mph ({smooth_result.phase})  |  "
+                    f"Δ vs true: {off_txt}"
+                )
+
+        self.detail_text.configure(
+            text=(
+                f"Run #{match.run_number}  |  {match.line_name} ({match.line_color})\n"
+                f"Direction: {match.direction_label}  (heading {int(round(match.heading))}°)\n"
+                f"Nearest Station: {match.nearest_station_name} ({match.nearest_station_miles:.2f} mi)\n"
+                f"Next Station: {match.next_station_name}\n"
+                f"Projected Arrival: {arr_txt}\n"
+                f"Prediction Time (prdt): {prdt_txt}  (Age: {age_txt})\n"
+                f"Last Moved (lat/lon): {moved_txt}\n"
+                f"API Feed (tmst): {api_ts_txt}\n"
+                f"Status: {status_line}{smooth_extra}"
+            )
+        )
+
+    def sync_selection(self, key: str) -> None:
+        if self.train_tree.exists(key):
+            self.train_tree.selection_set(key)
+            self.train_tree.see(key)
+
+
+class BunchingLogWindow:
+    """Popup window listing novel edge & forward/rear pair bunching counters with click-to-jump."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        tracker: BunchingTracker,
+        on_edge_click: Callable[[DirectedEdge], None],
+        on_pair_click: Callable[[Tuple[str, str]], None],
+        on_reset_counts: Callable[[], None],
+    ) -> None:
+        self._master = master
+        self._tracker = tracker
+        self._on_edge_click = on_edge_click
+        self._on_pair_click = on_pair_click
+        self._on_reset_counts = on_reset_counts
+        self.win: Optional[tk.Toplevel] = None
+        self.edge_tree: Optional[ttk.Treeview] = None
+        self.train_tree: Optional[ttk.Treeview] = None
+
+    def open(self) -> None:
+        if self.win is not None and self.win.winfo_exists():
+            self.win.lift()
+            self.refresh()
+            return
+
+        win = tk.Toplevel(self._master)
+        win.title("Bunching Event Counters (Real Location Data)")
+        win.geometry(icfg.BUNCHING_LOG_GEOMETRY)
+        win.configure(bg=cfg.COLOR_UI_BG)
+        self.win = win
+
+        def _on_close() -> None:
+            self.win = None
+            self.edge_tree = None
+            self.train_tree = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+
+        top = tk.Frame(win, bg=cfg.COLOR_UI_BG, padx=10, pady=8)
+        top.pack(fill=tk.X)
+        tk.Label(
+            top,
+            text="Novel Bunching Events — Click Any Row to Jump to Map Location",
+            bg=cfg.COLOR_UI_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            font=(cfg.UI_FONT_FAMILY, 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            top,
+            text="Reset Counts",
+            command=self._on_reset_counts,
+            bg=cfg.COLOR_MAP_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            relief=tk.GROOVE,
+            padx=8,
+            pady=2,
+            font=(cfg.UI_FONT_FAMILY, 8),
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        panes = tk.PanedWindow(win, orient=tk.VERTICAL, bg=cfg.COLOR_SASH, sashwidth=4)
+        panes.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        edge_frame = tk.LabelFrame(
+            panes,
+            text=" Edge Novel Bunching Events ",
+            bg=cfg.COLOR_MAP_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            font=(cfg.UI_FONT_FAMILY, 9, "bold"),
+            padx=6,
+            pady=6,
+        )
+        edge_tree = ttk.Treeview(edge_frame, columns=("edge", "status", "events"), show="headings")
+        edge_tree.heading("edge", text="Directed Edge (Line: From → To)")
+        edge_tree.heading("status", text="Flag")
+        edge_tree.heading("events", text="Events")
+        edge_tree.column("edge", width=380, anchor=tk.W)
+        edge_tree.column("status", width=80, anchor=tk.CENTER)
+        edge_tree.column("events", width=70, anchor=tk.CENTER)
+        edge_tree.pack(fill=tk.BOTH, expand=True)
+        panes.add(edge_frame, minsize=140, stretch="always")
+
+        train_frame = tk.LabelFrame(
+            panes,
+            text=" Bunched Train Pairs (Forward / Rear) ",
+            bg=cfg.COLOR_MAP_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            font=(cfg.UI_FONT_FAMILY, 9, "bold"),
+            padx=6,
+            pady=6,
+        )
+        train_tree = ttk.Treeview(train_frame, columns=("pair", "events"), show="headings")
+        train_tree.heading("pair", text="Forward / Rear Train Pair")
+        train_tree.heading("events", text="Triggers")
+        train_tree.column("pair", width=440, anchor=tk.W)
+        train_tree.column("events", width=90, anchor=tk.CENTER)
+        train_tree.pack(fill=tk.BOTH, expand=True)
+        panes.add(train_frame, minsize=140, stretch="always")
+
+        def _handle_edge_click(event: tk.Event) -> None:
+            iid = edge_tree.identify_row(event.y)
+            if not iid:
+                return
+            parts = iid.split("|")
+            if len(parts) == 3:
+                self._on_edge_click((parts[0], parts[1], parts[2]))
+
+        def _handle_pair_click(event: tk.Event) -> None:
+            iid = train_tree.identify_row(event.y)
+            if not iid:
+                return
+            parts = iid.split("|")
+            if len(parts) == 2:
+                self._on_pair_click((parts[0], parts[1]))
+
+        edge_tree.bind("<ButtonRelease-1>", _handle_edge_click)
+        train_tree.bind("<ButtonRelease-1>", _handle_pair_click)
+
+        self.edge_tree = edge_tree
+        self.train_tree = train_tree
+        self.refresh()
+
+    def refresh(self) -> None:
+        if self.win is None or not self.win.winfo_exists():
+            return
+        if self.edge_tree is not None:
+            for item in self.edge_tree.get_children():
+                self.edge_tree.delete(item)
+            sorted_edges = sorted(
+                self._tracker.edge_counts.items(),
+                key=lambda kv: (0 if kv[0] in self._tracker.active_edges else 1, -kv[1], kv[0]),
+            )
+            for dir_edge, count in sorted_edges:
+                active_txt = "ACTIVE" if dir_edge in self._tracker.active_edges else "Cleared"
+                iid = f"{dir_edge[0]}|{dir_edge[1]}|{dir_edge[2]}"
+                self.edge_tree.insert(
+                    "", tk.END, iid=iid, values=(format_edge_label(dir_edge), active_txt, count),
+                )
+        if self.train_tree is not None:
+            for item in self.train_tree.get_children():
+                self.train_tree.delete(item)
+            sorted_pairs = sorted(
+                self._tracker.train_pair_counts.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )
+            for pair, count in sorted_pairs:
+                iid = f"{pair[0]}|{pair[1]}"
+                self.train_tree.insert(
+                    "", tk.END, iid=iid, values=(format_train_pair_label(pair), count),
+                )
+
+    def destroy(self) -> None:
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            self.win = None
+            self.edge_tree = None
+            self.train_tree = None

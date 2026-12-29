@@ -29,7 +29,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from cta_config import DUE_THRESHOLD_SECONDS
+import cta_config as cfg
 from cta_data import (
     ALL_ROUTE_CODES,
     CTA_LINES,
@@ -38,12 +38,16 @@ from cta_data import (
     nearest_station,
     snap_to_line_track,
 )
+from cta_logging import get_logger
 from cta_rate_limiter import (
     MAX_TX_PER_DAY,
     MAX_TX_PER_MINUTE,
     RateLimitExceededError,
     RateLimiter,
 )
+from cta_time import CHICAGO_TZ, seconds_between
+
+_log = get_logger("api")
 
 API_SPEC_VERSION = "1.1.0"
 
@@ -138,7 +142,7 @@ def train_key(tr: TrainPosition) -> str:
 
 
 def parse_cta_timestamp(value: Optional[str]) -> Optional[datetime]:
-    """Parse timestamps formatted by CTA Train Tracker API (JSON or XML style)."""
+    """Parse timestamps formatted by CTA Train Tracker API in America/Chicago tz."""
     if not value or not isinstance(value, str):
         return None
     cleaned = value.strip()
@@ -146,7 +150,7 @@ def parse_cta_timestamp(value: Optional[str]) -> Optional[datetime]:
         return None
     for fmt in _CTA_TIMESTAMP_FORMATS:
         try:
-            return datetime.strptime(cleaned, fmt)
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=CHICAGO_TZ)
         except ValueError:
             continue
     return None
@@ -164,10 +168,10 @@ def format_arrival_countdown(
     if arrival_time is None:
         return "Due" if is_approaching else "Unknown"
 
-    delta_sec = int(round((arrival_time - now).total_seconds()))
+    delta_sec = int(round(seconds_between(arrival_time, now)))
     clock_str = arrival_time.strftime("%H:%M:%S")
 
-    if is_approaching or delta_sec <= DUE_THRESHOLD_SECONDS:
+    if is_approaching or delta_sec <= cfg.DUE_THRESHOLD_SECONDS:
         suffix = "Due" if delta_sec <= 0 else f"Due ({delta_sec}s)"
     elif delta_sec < 60:
         suffix = f"in {delta_sec}s"
@@ -187,7 +191,7 @@ def format_age_timer(
     """Return ``(mm:ss_or_sec_label, age_seconds)`` elapsed since a timestamp."""
     if prediction_time is None:
         return "N/A", -1
-    age_seconds = max(0, int((now - prediction_time).total_seconds()))
+    age_seconds = max(0, int(seconds_between(now, prediction_time)))
     if age_seconds < 60:
         return f"{age_seconds}s ago", age_seconds
     if age_seconds < 3600:
@@ -500,12 +504,19 @@ class CTATrainClient:
             self.rate_limiter.acquire()
 
         url = self.build_request_url(api_key=api_key, routes=target_routes)
+        redacted = self.redact_url(target_routes)
+        _log.debug("Fetching CTA train positions: %s", redacted)
         raw_payload = self._transport(url, self.timeout_seconds)
         parsed = parse_positions_response(raw_payload, snap_tracks=True)
+        _log.debug(
+            "Fetched %d live trains (skipped %d scheduled)",
+            len(parsed.trains),
+            parsed.skipped_scheduled_count,
+        )
         return FetchResult(
             response_timestamp=parsed.response_timestamp,
             trains=parsed.trains,
-            raw_url_redacted=self.redact_url(target_routes),
+            raw_url_redacted=redacted,
             transaction_count=1,
             skipped_scheduled_count=parsed.skipped_scheduled_count,
         )

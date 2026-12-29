@@ -23,39 +23,9 @@ from datetime import datetime, timedelta
 import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+import cta_config as cfg
+import cta_internals_config as icfg
 from cta_api import TrainPosition, train_key
-from cta_config import (
-    ANTI_PASS_BEHIND_EPS_MILES,
-    AT_STATION_MILES,
-    BRAKE_SAFETY_FACTOR,
-    CATCHUP_HORIZON_SEC,
-    DELAYED_CRUISE_FACTOR,
-    DELAYED_EXPIRED_ETA_MIN_MPH,
-    DELAYED_MIN_CRUISE_FACTOR,
-    DELTA_DEADBAND_MILES,
-    ETA_BUFFER_FACTOR,
-    ETA_CATCHUP_DELTA_MAX_MILES,
-    ETA_EXPIRED_DELTA_FAST_MAX_MILES,
-    ETA_SPEED_HYSTERESIS_MPH,
-    HARD_RESET_GAP_MILES,
-    INIT_SPEED_FRACTION,
-    LEAD_PASS_BUFFER_MILES,
-    MAX_ACCEL_MPH_PER_SEC,
-    MAX_DT_SECONDS,
-    MAX_TOP_SPEED_MPH,
-    MIN_CRUISE_MPH,
-    MIN_TRACK_EDGE_MILES,
-    MOVEMENT_EPS_DEG,
-    MOVE_WINDOW_SECONDS,
-    NORMAL_CRUISE_MPH,
-    STATION_STOP_EPS_MILES,
-    TRIM_FAR_LEAD_MILES,
-    TRIM_GENTLE_ETA_THRESHOLD_SEC,
-    TRIM_HORIZON_SEC,
-    TRIM_SOFT_FLOOR_FAR_FACTOR,
-    TRIM_SOFT_FLOOR_NEAR_FACTOR,
-    TRIM_SOFT_LEAD_MILES,
-)
 from cta_geometry import (
     bearing_degrees,
     haversine_miles,
@@ -63,19 +33,30 @@ from cta_geometry import (
     match_train_to_real_segment,
 )
 from cta_network import LINE_TRACKS, STATION_BY_ID
+from cta_time import ensure_chicago_tz, seconds_between
 
 # ---------------------------------------------------------------------------
-# Derived Unit-Conversion Constants (base parameters live in cta_config.py)
+# Derived Unit-Conversion & Compatibility Aliases (sourced from cfg / icfg)
 # ---------------------------------------------------------------------------
 _MPH_TO_MPS = 1.0 / 3600.0
-MAX_ACCEL_MPS2 = MAX_ACCEL_MPH_PER_SEC * _MPH_TO_MPS
+MAX_ACCEL_MPH_PER_SEC = cfg.MAX_ACCEL_MPH_PER_SEC
+MAX_ACCEL_MPS2 = cfg.MAX_ACCEL_MPH_PER_SEC * _MPH_TO_MPS
+NORMAL_CRUISE_MPH = cfg.NORMAL_CRUISE_MPH
+MAX_TOP_SPEED_MPH = cfg.MAX_TOP_SPEED_MPH
+MIN_CRUISE_MPH = cfg.MIN_CRUISE_MPH
+LEAD_PASS_BUFFER_MILES = cfg.LEAD_PASS_BUFFER_MILES
+MOVE_WINDOW_SECONDS = cfg.MOVE_WINDOW_SECONDS
+HARD_RESET_GAP_MILES = cfg.HARD_RESET_GAP_MILES
+STATION_STOP_EPS_MILES = icfg.STATION_STOP_EPS_MILES
+MAX_DT_SECONDS = icfg.MAX_DT_SECONDS
+AT_STATION_MILES = cfg.AT_STATION_MILES
+MOVEMENT_EPS_DEG = cfg.MOVEMENT_EPS_DEG
 
-# Internal aliases kept for clarity & compatibility
-_BRAKE_SAFETY_FACTOR = BRAKE_SAFETY_FACTOR
-_ETA_BUFFER_FACTOR = ETA_BUFFER_FACTOR
-_DELTA_DEADBAND_MILES = DELTA_DEADBAND_MILES
-_CATCHUP_HORIZON_SEC = CATCHUP_HORIZON_SEC
-_TRIM_HORIZON_SEC = TRIM_HORIZON_SEC
+_BRAKE_SAFETY_FACTOR = icfg.BRAKE_SAFETY_FACTOR
+_ETA_BUFFER_FACTOR = icfg.ETA_BUFFER_FACTOR
+_DELTA_DEADBAND_MILES = icfg.DELTA_DEADBAND_MILES
+_CATCHUP_HORIZON_SEC = icfg.CATCHUP_HORIZON_SEC
+_TRIM_HORIZON_SEC = icfg.TRIM_HORIZON_SEC
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +133,7 @@ def _build_track_geometries() -> Dict[Tuple[str, int], TrackSegmentGeometry]:
             for i in range(len(seq) - 1):
                 a = STATION_BY_ID[seq[i]]
                 b = STATION_BY_ID[seq[i + 1]]
-                dist = max(MIN_TRACK_EDGE_MILES, haversine_miles(a.lat, a.lon, b.lat, b.lon))
+                dist = max(icfg.MIN_TRACK_EDGE_MILES, haversine_miles(a.lat, a.lon, b.lat, b.lon))
                 cum.append(cum[-1] + dist)
                 bearings.append(bearing_degrees(a.lat, a.lon, b.lat, b.lon))
             geoms[(code, seg_idx)] = TrackSegmentGeometry(
@@ -192,14 +173,14 @@ def estimate_eta_position(
     if arrival_time is None:
         return verified_s
 
-    remaining_sec = (arrival_time - now).total_seconds()
+    remaining_sec = seconds_between(arrival_time, now)
     if remaining_sec <= 0.0:
         return gate_s
 
     if prediction_time is not None:
-        total_sec = (arrival_time - prediction_time).total_seconds()
+        total_sec = seconds_between(arrival_time, prediction_time)
         if total_sec > 1.0:
-            elapsed_sec = (now - prediction_time).total_seconds()
+            elapsed_sec = seconds_between(now, prediction_time)
             frac = max(0.0, min(1.0, elapsed_sec / total_sec))
             return verified_s + (gate_s - verified_s) * frac
 
@@ -360,7 +341,8 @@ class SmoothMotionController:
         causing sudden position jumps or velocity discontinuities.
         """
         active_keys = set()
-        move_cutoff = now - timedelta(seconds=MOVE_WINDOW_SECONDS)
+        now_tz = ensure_chicago_tz(now)
+        move_cutoff = now_tz - timedelta(seconds=MOVE_WINDOW_SECONDS)
 
         for tr in trains:
             key = _train_key(tr)
@@ -417,15 +399,16 @@ class SmoothMotionController:
                     init_speed_mps = (
                         0.0
                         if (tr.is_delayed or tr.is_approaching)
-                        else min(NORMAL_CRUISE_MPH * _MPH_TO_MPS, math.sqrt(2.0 * MAX_ACCEL_MPS2 * max(0.0, rem_to_gate))) * INIT_SPEED_FRACTION
+                        else min(NORMAL_CRUISE_MPH * _MPH_TO_MPS, math.sqrt(2.0 * MAX_ACCEL_MPS2 * max(0.0, rem_to_gate))) * icfg.INIT_SPEED_FRACTION
                     )
                     init_phase = "Cruising" if init_speed_mps > 0.0 else "Accelerating"
 
-                init_moved_at = (
-                    movement_timestamps.get(key, now)
+                raw_init_moved = (
+                    movement_timestamps.get(key, now_tz)
                     if movement_timestamps is not None
-                    else now
+                    else now_tz
                 )
+                init_moved_at = ensure_chicago_tz(raw_init_moved)
                 init_moves = [init_moved_at] if init_moved_at >= move_cutoff else []
                 state = SmoothTrainState(
                     key=key,
@@ -468,8 +451,8 @@ class SmoothMotionController:
                 if moved:
                     existing.last_lat = tr.lat
                     existing.last_lon = tr.lon
-                    existing.last_moved_at = now
-                    existing.move_times.append(now)
+                    existing.last_moved_at = now_tz
+                    existing.move_times.append(now_tz)
                     existing.active_pushers.clear()
                     existing.push_limit_s_miles = None
 
@@ -529,7 +512,7 @@ class SmoothMotionController:
         for st in self._states.values():
             by_track.setdefault((st.route_code, st.seg_idx, st.dir_sign), []).append(st)
 
-        cutoff = now - timedelta(seconds=MOVE_WINDOW_SECONDS)
+        cutoff = ensure_chicago_tz(now) - timedelta(seconds=MOVE_WINDOW_SECONDS)
         ceilings: Dict[str, Tuple[float, Optional[float]]] = {}
         for (route_code, seg_idx, dir_sign), group in by_track.items():
             if len(group) < 2:
@@ -573,7 +556,7 @@ class SmoothMotionController:
                     # Only trigger for a train closing from behind (or already pushing lead).
                     closing_from_behind = (
                         chaser.key in lead.active_pushers
-                        or (chaser.s_miles - lead.s_miles) * dir_sign <= ANTI_PASS_BEHIND_EPS_MILES
+                        or (chaser.s_miles - lead.s_miles) * dir_sign <= icfg.ANTI_PASS_BEHIND_EPS_MILES
                     )
                     if not closing_from_behind:
                         continue
@@ -610,8 +593,8 @@ class SmoothMotionController:
         if remaining <= STATION_STOP_EPS_MILES:
             return 0.0, "Holding"
 
-        base_mph = NORMAL_CRUISE_MPH * (DELAYED_CRUISE_FACTOR if state.is_delayed else 1.0)
-        min_floor = MIN_CRUISE_MPH * (DELAYED_MIN_CRUISE_FACTOR if state.is_delayed else 1.0)
+        base_mph = NORMAL_CRUISE_MPH * (icfg.DELAYED_CRUISE_FACTOR if state.is_delayed else 1.0)
+        min_floor = MIN_CRUISE_MPH * (icfg.DELAYED_MIN_CRUISE_FACTOR if state.is_delayed else 1.0)
         desired_mph = base_mph
         reason = "Cruising"
 
@@ -623,11 +606,11 @@ class SmoothMotionController:
         # 1. ETA pacing baseline (gives nominal speed between stations).
         eta_sec: Optional[float] = None
         if state.arrival_time is not None:
-            eta_sec = (state.arrival_time - now).total_seconds()
+            eta_sec = seconds_between(state.arrival_time, now)
             if eta_sec <= 0.0:
-                if delta_miles <= ETA_EXPIRED_DELTA_FAST_MAX_MILES:
+                if delta_miles <= icfg.ETA_EXPIRED_DELTA_FAST_MAX_MILES:
                     # Behind/near true & ETA expired: move briskly up to top speed to hold at gate.
-                    desired_mph = MAX_TOP_SPEED_MPH if not state.is_delayed else max(base_mph, DELAYED_EXPIRED_ETA_MIN_MPH)
+                    desired_mph = MAX_TOP_SPEED_MPH if not state.is_delayed else max(base_mph, icfg.DELAYED_EXPIRED_ETA_MIN_MPH)
                     reason = "Catching up"
                 else:
                     # ETA expired while ahead of stale true GPS: cruise gently to the gate
@@ -637,10 +620,10 @@ class SmoothMotionController:
             else:
                 effective_time = max(1.0, eta_sec)
                 eta_needed_mph = (remaining / effective_time) * 3600.0 * _ETA_BUFFER_FACTOR
-                if eta_needed_mph > base_mph + ETA_SPEED_HYSTERESIS_MPH and delta_miles <= ETA_CATCHUP_DELTA_MAX_MILES:
+                if eta_needed_mph > base_mph + icfg.ETA_SPEED_HYSTERESIS_MPH and delta_miles <= icfg.ETA_CATCHUP_DELTA_MAX_MILES:
                     desired_mph = max(desired_mph, min(MAX_TOP_SPEED_MPH, eta_needed_mph))
                     reason = "Catching up"
-                elif eta_needed_mph < base_mph - ETA_SPEED_HYSTERESIS_MPH:
+                elif eta_needed_mph < base_mph - icfg.ETA_SPEED_HYSTERESIS_MPH:
                     desired_mph = max(min_floor, min(desired_mph, eta_needed_mph))
                     reason = "Padding"
 
@@ -658,20 +641,20 @@ class SmoothMotionController:
             lead = delta_miles
             pull_mph = (lead / _TRIM_HORIZON_SEC) * 3600.0
             trim_target = desired_mph - pull_mph
-            if lead > TRIM_SOFT_LEAD_MILES:
+            if lead > icfg.TRIM_SOFT_LEAD_MILES:
                 soft_floor = min_floor * (
-                    TRIM_SOFT_FLOOR_FAR_FACTOR if lead > TRIM_FAR_LEAD_MILES else TRIM_SOFT_FLOOR_NEAR_FACTOR
+                    icfg.TRIM_SOFT_FLOOR_FAR_FACTOR if lead > icfg.TRIM_FAR_LEAD_MILES else icfg.TRIM_SOFT_FLOOR_NEAR_FACTOR
                 )
                 desired_mph = max(soft_floor, min(base_mph - pull_mph, trim_target))
                 reason = "Padding"
-            elif eta_sec is None or eta_sec > TRIM_GENTLE_ETA_THRESHOLD_SEC:
+            elif eta_sec is None or eta_sec > icfg.TRIM_GENTLE_ETA_THRESHOLD_SEC:
                 desired_mph = max(min_floor, trim_target)
                 if desired_mph < base_mph - 1.5:
                     reason = "Padding"
 
         hard_floor = (
-            min_floor * TRIM_SOFT_FLOOR_FAR_FACTOR
-            if (delta_miles > TRIM_FAR_LEAD_MILES and (eta_sec is None or eta_sec > 0.0))
+            min_floor * icfg.TRIM_SOFT_FLOOR_FAR_FACTOR
+            if (delta_miles > icfg.TRIM_FAR_LEAD_MILES and (eta_sec is None or eta_sec > 0.0))
             else min_floor
         )
         desired_mph = max(hard_floor, min(MAX_TOP_SPEED_MPH, desired_mph))

@@ -11,17 +11,16 @@ from dataclasses import dataclass
 import re
 from typing import Dict, List, Tuple
 
-from cta_config import (
-    COLOR_TEXT_LABEL,
-    LINE_BRAND_COLORS,
-    LINE_LABEL_TEXT_COLOR,
-    LOOP_CENTER_LAT,
-    LOOP_CENTER_LON,
-    MAP_LAT_MAX,
-    MAP_LAT_MIN,
-    MAP_LON_MAX,
-    MAP_LON_MIN,
-)
+import cta_config as cfg
+
+# Re-exported high-level config symbols for backwards compatibility via cta_data.py
+LINE_LABEL_TEXT_COLOR = cfg.LINE_LABEL_TEXT_COLOR
+LOOP_CENTER_LAT = cfg.LOOP_CENTER_LAT
+LOOP_CENTER_LON = cfg.LOOP_CENTER_LON
+MAP_LAT_MAX = cfg.MAP_LAT_MAX
+MAP_LAT_MIN = cfg.MAP_LAT_MIN
+MAP_LON_MAX = cfg.MAP_LON_MAX
+MAP_LON_MIN = cfg.MAP_LON_MIN
 
 
 @dataclass(frozen=True)
@@ -48,14 +47,14 @@ class CTAStation:
 
 # Official CTA brand colors (sourced from cta_config.LINE_BRAND_COLORS)
 CTA_LINES: Dict[str, CTALine] = {
-    "red": CTALine("red", "Red Line", "Red", *LINE_BRAND_COLORS["red"], "N", "S"),
-    "blue": CTALine("blue", "Blue Line", "Blue", *LINE_BRAND_COLORS["blue"], "NW", "W"),
-    "brn": CTALine("brn", "Brown Line", "Brn", *LINE_BRAND_COLORS["brn"], "N", "S"),
-    "g": CTALine("g", "Green Line", "Grn", *LINE_BRAND_COLORS["g"], "W", "S"),
-    "org": CTALine("org", "Orange Line", "Org", *LINE_BRAND_COLORS["org"], "N", "SW"),
-    "p": CTALine("p", "Purple Line", "Pur", *LINE_BRAND_COLORS["p"], "N", "S"),
-    "pink": CTALine("pink", "Pink Line", "Pnk", *LINE_BRAND_COLORS["pink"], "E", "W"),
-    "y": CTALine("y", "Yellow Line", "Yel", *LINE_BRAND_COLORS["y"], "N", "S"),
+    "red": CTALine("red", "Red Line", "Red", *cfg.LINE_BRAND_COLORS["red"], "N", "S"),
+    "blue": CTALine("blue", "Blue Line", "Blue", *cfg.LINE_BRAND_COLORS["blue"], "NW", "W"),
+    "brn": CTALine("brn", "Brown Line", "Brn", *cfg.LINE_BRAND_COLORS["brn"], "N", "S"),
+    "g": CTALine("g", "Green Line", "Grn", *cfg.LINE_BRAND_COLORS["g"], "W", "S"),
+    "org": CTALine("org", "Orange Line", "Org", *cfg.LINE_BRAND_COLORS["org"], "N", "SW"),
+    "p": CTALine("p", "Purple Line", "Pur", *cfg.LINE_BRAND_COLORS["p"], "N", "S"),
+    "pink": CTALine("pink", "Pink Line", "Pnk", *cfg.LINE_BRAND_COLORS["pink"], "E", "W"),
+    "y": CTALine("y", "Yellow Line", "Yel", *cfg.LINE_BRAND_COLORS["y"], "N", "S"),
 }
 
 ALL_ROUTE_CODES: Tuple[str, ...] = ("red", "blue", "brn", "g", "org", "p", "pink", "y")
@@ -92,7 +91,7 @@ _PAREN_QUALIFIER_RE = re.compile(r"\s*\([^)]*\)\s*$")
 
 def readable_label_color(route_code: str) -> str:
     """Return a high-contrast text color matching ``route_code`` on white."""
-    return LINE_LABEL_TEXT_COLOR.get(route_code, COLOR_TEXT_LABEL)
+    return cfg.LINE_LABEL_TEXT_COLOR.get(route_code, cfg.COLOR_TEXT_LABEL)
 
 
 def compact_station_name(name: str, keep_qualifier: bool = False) -> str:

@@ -14,27 +14,8 @@ import json
 import random
 from typing import Dict, List, Optional, Tuple
 
-from cta_config import (
-    SIM_APPROACHING_ETA_SECONDS,
-    SIM_DEFAULT_SEED,
-    SIM_DEFAULT_TRAINS_PER_LINE,
-    SIM_DELAYED_ETA_SPEED_FACTOR,
-    SIM_DELAYED_SPEED_FACTOR,
-    SIM_INIT_PROGRESS_MAX,
-    SIM_INIT_PROGRESS_MIN,
-    SIM_INIT_REFRESH_MAX_SEC,
-    SIM_INIT_REFRESH_MIN_SEC,
-    SIM_INIT_STALE_MAX_SEC,
-    SIM_INIT_STALE_MIN_SEC,
-    SIM_MIN_EDGE_MILES,
-    SIM_MIN_ETA_SECONDS,
-    SIM_MIN_ETA_SPEED_MPH,
-    SIM_NEXT_REFRESH_MAX_SEC,
-    SIM_NEXT_REFRESH_MIN_SEC,
-    SIM_RUN_START_BY_LINE,
-    SIM_SPEED_MPH_MAX,
-    SIM_SPEED_MPH_MIN,
-)
+import cta_config as cfg
+import cta_internals_config as icfg
 from cta_data import (
     ALL_ROUTE_CODES,
     CTAStation,
@@ -43,9 +24,10 @@ from cta_data import (
     bearing_degrees,
     haversine_miles,
 )
+from cta_time import chicago_now, ensure_chicago_tz, seconds_between
 
-_DEFAULT_TRAINS_PER_LINE = SIM_DEFAULT_TRAINS_PER_LINE
-_RUN_START_BY_LINE = SIM_RUN_START_BY_LINE
+_DEFAULT_TRAINS_PER_LINE = cfg.SIM_DEFAULT_TRAINS_PER_LINE
+_RUN_START_BY_LINE = cfg.SIM_RUN_START_BY_LINE
 
 # Official CTA Appendix C trDr when moving forward (+1) vs reverse (-1) along LINE_TRACKS.
 _FORWARD_TRDR_BY_LINE: Dict[str, Tuple[str, str]] = {
@@ -66,7 +48,7 @@ _SIM_EDGES: Dict[Tuple[str, int], Tuple[Tuple[CTAStation, CTAStation, float, flo
             STATION_BY_ID[seq[i]],
             STATION_BY_ID[seq[i + 1]],
             max(
-                SIM_MIN_EDGE_MILES,
+                icfg.SIM_MIN_EDGE_MILES,
                 haversine_miles(
                     STATION_BY_ID[seq[i]].lat,
                     STATION_BY_ID[seq[i]].lon,
@@ -113,12 +95,12 @@ class CTATrainSimulator:
 
     def __init__(
         self,
-        seed: int = SIM_DEFAULT_SEED,
+        seed: int = cfg.SIM_DEFAULT_SEED,
         trains_per_line: Optional[Dict[str, int]] = None,
         base_time: Optional[datetime] = None,
     ) -> None:
         self._rng = random.Random(seed)
-        self._now = base_time or datetime.now()
+        self._now = ensure_chicago_tz(base_time) if base_time is not None else chicago_now()
         self._trains: List[_SimTrain] = []
 
         counts = trains_per_line or _DEFAULT_TRAINS_PER_LINE
@@ -135,7 +117,7 @@ class CTATrainSimulator:
                 if direction == -1 and station_idx == 0:
                     station_idx = max_edge - 1
 
-                stale_offset = self._rng.randint(SIM_INIT_STALE_MIN_SEC, SIM_INIT_STALE_MAX_SEC)
+                stale_offset = self._rng.randint(icfg.SIM_INIT_STALE_MIN_SEC, icfg.SIM_INIT_STALE_MAX_SEC)
                 rn = str(_RUN_START_BY_LINE[code] + i * 2)
                 self._trains.append(
                     _SimTrain(
@@ -144,19 +126,19 @@ class CTATrainSimulator:
                         segment_index=seg_idx,
                         station_idx=station_idx,
                         direction=direction,
-                        progress=self._rng.uniform(SIM_INIT_PROGRESS_MIN, SIM_INIT_PROGRESS_MAX),
-                        speed_mph=self._rng.uniform(SIM_SPEED_MPH_MIN, SIM_SPEED_MPH_MAX),
+                        progress=self._rng.uniform(icfg.SIM_INIT_PROGRESS_MIN, icfg.SIM_INIT_PROGRESS_MAX),
+                        speed_mph=self._rng.uniform(cfg.SIM_SPEED_MPH_MIN, cfg.SIM_SPEED_MPH_MAX),
                         is_delayed=(i == 0 and code == "blue"),
                         last_prdt=self._now - timedelta(seconds=stale_offset),
                         refresh_period_sec=self._rng.uniform(
-                            SIM_INIT_REFRESH_MIN_SEC, SIM_INIT_REFRESH_MAX_SEC
+                            icfg.SIM_INIT_REFRESH_MIN_SEC, icfg.SIM_INIT_REFRESH_MAX_SEC
                         ),
                     )
                 )
 
     def advance(self, elapsed_seconds: float, now: Optional[datetime] = None) -> None:
         """Advance all simulated trains forward along their track geometry."""
-        self._now = now or (self._now + timedelta(seconds=elapsed_seconds))
+        self._now = ensure_chicago_tz(now) if now is not None else (self._now + timedelta(seconds=elapsed_seconds))
         dt_hours = max(0.0, elapsed_seconds) / 3600.0
 
         for tr in self._trains:
@@ -165,7 +147,7 @@ class CTATrainSimulator:
             if n_edges == 0:
                 continue
 
-            effective_speed = tr.speed_mph * (SIM_DELAYED_SPEED_FACTOR if tr.is_delayed else 1.0)
+            effective_speed = tr.speed_mph * (cfg.SIM_DELAYED_SPEED_FACTOR if tr.is_delayed else 1.0)
             miles_to_travel = effective_speed * dt_hours
 
             guard = 0
@@ -203,15 +185,15 @@ class CTATrainSimulator:
                         miles_to_travel = 0.0
 
             # Staggered prediction timestamp refresh mimics real CTA feed cadence.
-            if (self._now - tr.last_prdt).total_seconds() >= tr.refresh_period_sec:
+            if seconds_between(self._now, tr.last_prdt) >= tr.refresh_period_sec:
                 tr.last_prdt = self._now
                 tr.refresh_period_sec = self._rng.uniform(
-                    SIM_NEXT_REFRESH_MIN_SEC, SIM_NEXT_REFRESH_MAX_SEC
+                    icfg.SIM_NEXT_REFRESH_MIN_SEC, icfg.SIM_NEXT_REFRESH_MAX_SEC
                 )
 
     def build_ctatt_payload(self, now: Optional[datetime] = None) -> Dict[str, object]:
         """Build a CTA Train Tracker ``ttpositions.aspx`` JSON dictionary."""
-        current = now or self._now
+        current = ensure_chicago_tz(now) if now is not None else self._now
         grouped: Dict[str, List[Dict[str, object]]] = {c: [] for c in ALL_ROUTE_CODES}
 
         for tr in self._trains:
@@ -236,12 +218,12 @@ class CTATrainSimulator:
                 rem_miles = seg_miles * tr.progress
 
             eff_speed = max(
-                SIM_MIN_ETA_SPEED_MPH,
-                tr.speed_mph * (SIM_DELAYED_ETA_SPEED_FACTOR if tr.is_delayed else 1.0),
+                icfg.SIM_MIN_ETA_SPEED_MPH,
+                tr.speed_mph * (icfg.SIM_DELAYED_ETA_SPEED_FACTOR if tr.is_delayed else 1.0),
             )
-            eta_seconds = max(SIM_MIN_ETA_SECONDS, int((rem_miles / eff_speed) * 3600.0))
+            eta_seconds = max(icfg.SIM_MIN_ETA_SECONDS, int((rem_miles / eff_speed) * 3600.0))
             arr_t = current + timedelta(seconds=eta_seconds)
-            is_app = "1" if eta_seconds <= SIM_APPROACHING_ETA_SECONDS else "0"
+            is_app = "1" if eta_seconds <= icfg.SIM_APPROACHING_ETA_SECONDS else "0"
 
             grouped[tr.route_code].append(
                 {

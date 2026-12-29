@@ -4,9 +4,15 @@ A zero-dependency Python desktop application (standard library + `tkinter`) that
 
 ## Files
 
-- `cta_config.py` — Centralized, documented configuration variables (what & where each affects) for spatial thresholds, colors, track/marker sizing, Smooth Mode kinematics, label/callout layout, UI layout, and Simulation defaults. Strictly excludes API keys and hard API transaction / rate-limit mechanics.
+- `cta_config.py` — High-level user-tweakable configuration variables (what & where each affects): spatial definitions, status thresholds/colors, marker/label scales, Smooth Mode speeds, UI defaults, and Simulation fleet defaults. Strictly excludes API keys and hard API transaction / rate-limit mechanics.
+- `cta_internals_config.py` — Low-level engine, corridor geometry, rounded-corner tessellation, spatial-grid, kinematic solver, pixel-pad, and simulator internal constants. Strictly excludes API keys and hard API transaction / rate-limit mechanics.
 - `rules_and_definitions.md` — Authoritative specification of all operational rules and domain definitions separated by core function.
-- `cta_map_app.py` — Interactive Tkinter desktop map GUI (smooth pan, zoom, line filters, station nodes/labels, `1.5×` G/Y/R last-moved heading arrows & right-side overlapping half-circles, centered last-moved age counter, client-side movement tracking, **Bunching** neon yellow highlights + pointer arrow + toggle + click-to-jump novel event & `(forward, rear)` pair log, **Smooth Mode** toggle, collapsible 7-column sortable Active Trains sidebar with `Due` column, live rate-limit telemetry).
+- `cta_map_app.py` — Slim Tkinter desktop coordinator wiring viewport, canvas renderer, trackers, sidebar, Bunching Log, Smooth Mode, mode-switch race guard, and CLI (`--simulate`, `--poll-seconds`, `--verbose`, `--log-file`).
+- `cta_bunching.py` — Pure Tk-free movement tracking (`MovementTracker`), real-GPS bunching detection/hysteresis (`BunchingTracker`), forward/rear train ordering, and train classification/sorting helpers.
+- `cta_renderer.py` — `MapViewport` camera transforms, marker geometry helpers, and two-layer Tkinter `MapCanvasRenderer` (static cache + dynamic train/bunching/callout layer).
+- `cta_sidebar.py` — Collapsible 7-column sortable `ActiveTrainsSidebar` (table + detail card) and click-to-jump `BunchingLogWindow` popup.
+- `cta_time.py` — Zero-dependency `America/Chicago` timezone & DST helpers for CTA timestamps.
+- `cta_logging.py` — Stdlib structured logging with automatic API-key redaction (`RedactingFilter`).
 - `cta_motion.py` — Pure ETA-guided smooth train motion engine (linear acceleration/braking ramps, top-speed gap catch-up & timing padding, strict station-gate holding until last-moved location is strictly past `±0.02 mi`, `+0.05 mi` anti-pass lead cap for faster-updating chasing trains).
 - `cta_labels.py` — Pure anti-bunching station label placement engine (compact on-map names, 45° rotated East/West corridor labels, alternating corridor sides, spatial-grid collision avoidance, tight leader-line cap, progressive Auto zoom tiers).
 - `cta_widgets.py` — Shared status color palette (`Fresh`, `Aging`, `Stale`, `Delayed`, `Holding`, `Bunching`) and reusable Map Key / Active Trains Key UI builders.
@@ -18,7 +24,7 @@ A zero-dependency Python desktop application (standard library + `tkinter`) that
   - **≤ 30 transactions / minute** (monotonic sliding 60-second window)
   - **≤ 50,000 transactions / day** (CTA base daily quota, persisted in `.cta_rate_state.json`)
 - `cta_simulator.py` — Realistic CTA-format JSON simulator for Demo/Simulation Mode and tests.
-- `test_cta_app.py` — Synchronized validation suite simulating every outbound transaction against the exact production `CTATrainClient` and `RateLimiter`, plus geometry, label-collision, and UI interaction checks.
+- `test_cta_app.py` + `tests/` — Synchronized modular validation suite (`tests/test_*.py`) covering rate-limit stress tests, API/credentials, geometry/labels, Smooth Mode kinematics, pure movement/bunching logic, config/rules/timezone/logging, and Tkinter GUI interactions.
 - `credentials.example.py` — Template for your private `credentials.py` file (gitignored).
 - `program_flowcharts.md` — Source-verified Mermaid flowcharts breaking the app into 7 core subsystems.
 - `context.md` — Architecture, rate-limit constraints, and project reference (points to optional gitignored `local_env.md` for local machine paths).
