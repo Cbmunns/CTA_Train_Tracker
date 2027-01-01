@@ -380,3 +380,81 @@ class TestSmoothModeMotion(unittest.TestCase):
         ctrl.sync_trains([lead_moved, chaser_past], t3)
         self.assertEqual(ctrl.get_state("red:801").active_pushers, set())
         self.assertIsNone(ctrl.get_state("red:801").push_limit_s_miles)
+
+    def test_step_all_snapshot_isolation_movement_now_and_deterministic_chain(self) -> None:
+        s_cermak = STATION_BY_ID["41000"]
+        s_sox = STATION_BY_ID["40190"]
+        s_47th = STATION_BY_ID["41230"]
+        t_client = datetime(2026, 12, 29, 12, 0, 0)
+        t_server = t_client - timedelta(seconds=12)
+
+        # movement_now stamps movement ledger in the same clock domain as MovementTracker
+        ctrl = SmoothMotionController()
+        tr = make_red_train(
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.25,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.25,
+            next_sid="40190",
+            prdt=t_server,
+            arr_t=t_client + timedelta(seconds=60),
+            heading=180.0,
+        )
+        ctrl.sync_trains([tr], t_client, movement_now=t_server)
+        self.assertEqual(ctrl.get_state("red:801").last_moved_at.replace(tzinfo=None), t_server)
+
+        # step_all returns an isolated copy (mutating returned dict never alters controller state)
+        frame = ctrl.step_all(0.2, t_client + timedelta(seconds=0.2))
+        self.assertIn("red:801", frame)
+        frame.clear()
+        self.assertIsNotNone(ctrl.get_result("red:801"))
+        frame_zero = ctrl.step_all(0.0, t_client + timedelta(seconds=0.2))
+        frame_zero.clear()
+        self.assertIsNotNone(ctrl.get_result("red:801"))
+
+        # 3-train chained pushing produces identical results regardless of input train ordering
+        def run_chain(reverse_input: bool) -> dict:
+            c = SmoothMotionController()
+            t0 = datetime(2026, 12, 29, 12, 0, 0)
+            a0 = make_red_train(
+                s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.94,
+                s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.94,
+                "40190", t0, t0 + timedelta(seconds=5), heading=180.0, run_number="801",
+            )
+            b0 = make_red_train(
+                s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.88,
+                s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.88,
+                "40190", t0, t0 + timedelta(seconds=10), heading=180.0, run_number="802",
+            )
+            c0 = make_red_train(
+                s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.78,
+                s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.78,
+                "40190", t0, t0 + timedelta(seconds=15), heading=180.0, run_number="803",
+            )
+            batch0 = [c0, b0, a0] if reverse_input else [a0, b0, c0]
+            c.sync_trains(batch0, t0)
+            for i in range(40):
+                c.step_all(0.2, t0 + timedelta(seconds=(i + 1) * 0.2))
+
+            t1 = t0 + timedelta(seconds=12)
+            b1 = make_red_train(
+                s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.92,
+                s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.92,
+                "40190", t1, t1 + timedelta(seconds=6), heading=180.0, run_number="802",
+            )
+            c1 = make_red_train(
+                s_sox.lat + (s_47th.lat - s_sox.lat) * 0.12,
+                s_sox.lon + (s_47th.lon - s_sox.lon) * 0.12,
+                "41230", t1, t1 + timedelta(seconds=60), heading=180.0, run_number="803",
+            )
+            t2 = t0 + timedelta(seconds=22)
+            c2 = make_red_train(
+                s_sox.lat + (s_47th.lat - s_sox.lat) * 0.20,
+                s_sox.lon + (s_47th.lon - s_sox.lon) * 0.20,
+                "41230", t2, t2 + timedelta(seconds=50), heading=180.0, run_number="803",
+            )
+            c.sync_trains([c1, b1, a0] if reverse_input else [a0, b1, c1], t1)
+            c.sync_trains([c2, b1, a0] if reverse_input else [a0, b1, c2], t2)
+            for i in range(50):
+                c.step_all(0.2, t2 + timedelta(seconds=(i + 1) * 0.2))
+            return {k: round(c.get_state(k).s_miles, 6) for k in ("red:801", "red:802", "red:803")}
+
+        self.assertEqual(run_chain(False), run_chain(True))

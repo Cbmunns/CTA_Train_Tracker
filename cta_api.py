@@ -21,8 +21,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import http.client
 import importlib.util
 import json
+import math
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
@@ -38,7 +40,7 @@ from cta_data import (
     nearest_station,
     snap_to_line_track,
 )
-from cta_logging import get_logger
+from cta_logging import get_logger, redact_secrets
 from cta_rate_limiter import (
     MAX_TX_PER_DAY,
     MAX_TX_PER_MINUTE,
@@ -252,9 +254,18 @@ def default_http_transport(url: str, timeout: float) -> str:
         with urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except HTTPError as exc:
-        raise CTAAPIError(f"HTTP error {exc.code} from CTA API: {exc.reason}") from exc
+        reason = redact_secrets(str(exc.reason))
+        code = exc.code
+        exc.close()
+        raise CTAAPIError(f"HTTP error {code} from CTA API: {reason}") from None
     except URLError as exc:
-        raise CTAAPIError(f"Network error contacting CTA API: {exc.reason}") from exc
+        raise CTAAPIError(
+            f"Network error contacting CTA API: {redact_secrets(str(exc.reason))}"
+        ) from None
+    except (TimeoutError, http.client.HTTPException, OSError) as exc:
+        raise CTAAPIError(
+            f"Network error contacting CTA API: {redact_secrets(str(exc))}"
+        ) from None
 
 
 def _normalize_route_code(raw_name: str) -> str:
@@ -278,11 +289,17 @@ def _validate_routes(routes: Iterable[str]) -> Tuple[str, ...]:
     return tuple(validated)
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
+def _parse_finite_float(value: Any) -> Optional[float]:
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
-        return default
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    parsed = _parse_finite_float(value)
+    return parsed if parsed is not None else default
 
 
 def _is_truthy_flag(value: Any) -> bool:
@@ -330,6 +347,7 @@ def parse_positions_response(
         routes = []
 
     trains: List[TrainPosition] = []
+    seen_train_idx: Dict[str, int] = {}
     skipped_scheduled = 0
     for route_entry in routes:
         if not isinstance(route_entry, dict):
@@ -356,13 +374,16 @@ def parse_positions_response(
                 skipped_scheduled += 1
                 continue
 
-            lat_raw = item.get("lat")
-            lon_raw = item.get("lon")
-            if lat_raw is None or lon_raw is None:
-                continue
-            lat = _safe_float(lat_raw, default=0.0)
-            lon = _safe_float(lon_raw, default=0.0)
-            if lat == 0.0 and lon == 0.0:
+            lat = _parse_finite_float(item.get("lat"))
+            lon = _parse_finite_float(item.get("lon"))
+            if (
+                lat is None
+                or lon is None
+                or lat == 0.0
+                or lon == 0.0
+                or abs(lat) > 90.0
+                or abs(lon) > 180.0
+            ):
                 continue
 
             rn = str(item.get("rn") or "").strip() or "?"
@@ -394,37 +415,47 @@ def parse_positions_response(
 
             dir_label = format_direction_label(route_code, tr_dr, dest_nm, heading)
 
-            trains.append(
-                TrainPosition(
-                    run_number=rn,
-                    route_code=route_code,
-                    line_name=line_info.name,
-                    line_color=line_info.color,
-                    text_color=line_info.text_color,
-                    dest_station_id=dest_st,
-                    dest_name=dest_nm,
-                    tr_dr=tr_dr,
-                    direction_label=dir_label,
-                    next_station_id=next_sta_id,
-                    next_stop_id=next_stp_id,
-                    next_station_name=next_sta_nm,
-                    nearest_station_id=nearest_sta.station_id,
-                    nearest_station_name=nearest_sta.name,
-                    nearest_station_miles=nearest_mi,
-                    prediction_time=prdt,
-                    arrival_time=arr_t,
-                    response_timestamp=tmst,
-                    is_approaching=is_app,
-                    is_delayed=is_dly,
-                    flags=str(flags) if flags is not None else None,
-                    lat=lat,
-                    lon=lon,
-                    snapped_lat=snapped_lat,
-                    snapped_lon=snapped_lon,
-                    heading=heading,
-                    track_heading=track_heading,
-                )
+            record = TrainPosition(
+                run_number=rn,
+                route_code=route_code,
+                line_name=line_info.name,
+                line_color=line_info.color,
+                text_color=line_info.text_color,
+                dest_station_id=dest_st,
+                dest_name=dest_nm,
+                tr_dr=tr_dr,
+                direction_label=dir_label,
+                next_station_id=next_sta_id,
+                next_stop_id=next_stp_id,
+                next_station_name=next_sta_nm,
+                nearest_station_id=nearest_sta.station_id,
+                nearest_station_name=nearest_sta.name,
+                nearest_station_miles=nearest_mi,
+                prediction_time=prdt,
+                arrival_time=arr_t,
+                response_timestamp=tmst,
+                is_approaching=is_app,
+                is_delayed=is_dly,
+                flags=str(flags) if flags is not None else None,
+                lat=lat,
+                lon=lon,
+                snapped_lat=snapped_lat,
+                snapped_lon=snapped_lon,
+                heading=heading,
+                track_heading=track_heading,
             )
+            t_key = train_key(record)
+            prev_idx = seen_train_idx.get(t_key)
+            if prev_idx is None:
+                seen_train_idx[t_key] = len(trains)
+                trains.append(record)
+            else:
+                prev_prdt = trains[prev_idx].prediction_time
+                if prev_prdt is None or (
+                    record.prediction_time is not None and record.prediction_time >= prev_prdt
+                ):
+                    trains[prev_idx] = record
+                _log.debug("Deduplicated duplicate CTA feed entry for %s", t_key)
 
     return FetchResult(
         response_timestamp=tmst,

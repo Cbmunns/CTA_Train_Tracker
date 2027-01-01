@@ -1,6 +1,6 @@
 # Chicago CTA 'L' Active Train Map — Long-Term Project Context
 
-*Last updated: 2026-12-29*
+*Last updated: 2027-01-01*
 
 ---
 
@@ -10,8 +10,9 @@
 - **Python Runtime:** **Python 3.15.3** with **Tk 9.0.5** (standard library only — `tkinter`, `urllib`, `json`, `threading`, `math`, `unittest`, etc.; no third-party packages required or installed).
 - **Standard validation commands** (substitute the local Python executable from `local_env.md` if `python` is not on `PATH`):
   ```powershell
-  python -m py_compile cta_config.py cta_internals_config.py cta_time.py cta_logging.py cta_rate_limiter.py cta_network.py cta_geometry.py cta_data.py cta_api.py cta_simulator.py cta_labels.py cta_motion.py cta_widgets.py cta_bunching.py cta_renderer.py cta_sidebar.py cta_map_app.py test_cta_app.py tests\*.py credentials.example.py
-  python -m unittest -v test_cta_app.py
+  $files = @(Get-ChildItem -Filter '*.py' | Select-Object -ExpandProperty FullName) + @(Get-ChildItem -Path 'tests' -Filter '*.py' | Select-Object -ExpandProperty FullName)
+  python -m py_compile $files
+  python -W default -m unittest -v test_cta_app.py
   ```
 - **Running the app:**
   - Simulation mode (no key needed): `python cta_map_app.py --simulate`
@@ -51,16 +52,16 @@
 | `cta_config.py` | High-level user-tweakable configuration variables (what & where each affects): spatial definitions, status thresholds/colors, marker/label scales, Smooth Mode speeds, window/sidebar/zoom defaults, and Simulation fleet defaults. Strictly excludes API keys and hard API transaction / rate-limit mechanics. |
 | `cta_internals_config.py` | Low-level engine, corridor geometry, rounded-corner tessellation, spatial-grid, kinematic solver, pixel-pad, and simulator internal constants (what & where each affects). Strictly excludes API keys and hard API transaction / rate-limit mechanics. |
 | `rules_and_definitions.md` | Authoritative process-by-process rules and definitions specification organized across all 8 core functions. |
-| `cta_time.py` | Zero-dependency `America/Chicago` timezone helpers (`CHICAGO_TZ`, `chicago_now()`, `ensure_chicago_tz()`, `seconds_between()`) using stdlib `ZoneInfo` with pure-stdlib US Central DST fallback on Windows. |
-| `cta_logging.py` | Stdlib structured logging (`cta.*` hierarchy) with `RedactingFilter` (scrubs `key=...` params) and optional rotating file output (`--verbose`, `--log-file`). |
+| `cta_time.py` | Zero-dependency `America/Chicago` timezone helpers (`CHICAGO_TZ`, `chicago_now()`, `ensure_chicago_tz()`, `seconds_between()`) using stdlib `ZoneInfo` with a PEP 495 `fold`/`fromutc`-accurate US Central DST fallback on Windows. |
+| `cta_logging.py` | Stdlib structured logging (`cta.*` hierarchy) with `RedactingFilter` + `RedactingFormatter` (scrubs `key=...` params from messages, `Exception`/non-string args, and tracebacks) and optional rotating file output (`--verbose`, `--log-file`). |
 | `cta_bunching.py` | Pure Tk-independent analytics: `MovementTracker`, `BunchingTracker`, `find_bunched_edge_details()`, `order_edge_trains_fwd_to_rear()`, `is_train_due()`, `age_color()`, `classify_train_tag()`, and `train_sort_key()`. |
 | `cta_renderer.py` | `MapViewport` camera transforms, marker sizing/overlap helpers, and two-layer Tkinter `MapCanvasRenderer` (cached static map/tracks/Loop chevrons/nodes/labels + fast dynamic trains/bunching highlights/callouts/pins). |
 | `cta_sidebar.py` | Collapsible 7-column sortable `ActiveTrainsSidebar` (table + detail card) and click-to-jump `BunchingLogWindow` popup. |
-| `cta_map_app.py` | Slim Tkinter desktop coordinator wiring viewport, renderer, trackers, sidebar, Bunching Log, Smooth Mode 60 fps loop, thread-safe simulator lock, `_mode_generation` in-flight race guard, and CLI (`--simulate`, `--poll-seconds`, `--verbose`, `--log-file`). |
+| `cta_map_app.py` | Tkinter desktop coordinator wiring viewport, renderer, trackers, sidebar, Bunching Log, resilient Smooth Mode 60 fps tick loop, thread-safe simulator lock, `_mode_generation` + per-mode single-flight fetch locks, and CLI (`--simulate`, `--poll-seconds`, `--verbose`, `--log-file`). |
 | `cta_labels.py` | Pure Tk-independent label & callout solver: single-pass station axis map, anti-bunching station layout, 45° rotated E/W labels, 64 px viewport spatial grids, `≤ 42 px` leader cap, progressive `Auto` zoom tiers, `choose_callout_box()` for highlighted train ID cards. |
 | `cta_network.py` | Static CTA 'L' network data: official line codes, stations, `STATIONS_BY_ROUTE`, `LINE_TRACKS`, octilinear `DISPLAY_COORDS`, `VIRTUAL_NODES`, `DISPLAY_TRACK_SEQUENCES`, `Y_MERGE_DRAW_SLICE`, `LOOP_ONE_WAY_ARROWS`, `LOOP_LABEL_SIDE`, compact station name aliases, Lake/River outlines, `GEO_LABELS` (colors & map bounds sourced from `cta_config.py`). |
 | `cta_motion.py` | Pure ETA-guided Smooth Mode kinematics (all tunable speeds/horizons/thresholds sourced from `cta_config.py`): `TrackSegmentGeometry` arc lengths (`bisect_right`), shared `infer_track_direction_sign()`, linear accel/decel (`2.8 mph/s`), symmetric strict last-moved station-gate holding (`> 0.02 mi`), Rule 2 faster-updating chasing train `+0.05 mi` anti-pass lead cap, Loop hub skip guard, top-speed catch-up (`55 mph`), ETA padding (`12 mph`), active bidirectional 0-delta trim, signed `+/-` offset formatting, `snapshot_results()`. |
-| `cta_api.py` | CTA Train Tracker API v1.0 client (`ttpositions.aspx`), shared route validator/deduplicator, dynamic `credentials.py` loader, JSON parser (normalizing `pnk -> pink`, handling single-dict `train`, excluding scheduled trains), `train_key()`, countdown/age formatters. Keeps API key loading & hard transaction mechanics separate from `cta_config.py`. |
+| `cta_api.py` | CTA Train Tracker API v1.0 client (`ttpositions.aspx`), shared route validator/deduplicator, dynamic `credentials.py` loader, HTTP/network/timeout error wrapping without leaking URLs, JSON parser (normalizing `pnk -> pink`, handling single-dict `train`, excluding scheduled trains, rejecting non-finite/corrupt coords, deduplicating `train_key`), `train_key()`, countdown/age formatters. Keeps API key loading & hard transaction mechanics separate from `cta_config.py`. |
 | `cta_geometry.py` | Pure corridor lane solver (`compute_corridor_lanes`), concentric circular-arc corner tessellator (`round_polyline_corners`, `RoundedPolyline`), fixed non-shifting parallel trunk columns, zero-jog Y-merge alignment, shared spatial constants (`AT_STATION_MILES`, `MOVEMENT_EPS_DEG` from `cta_config.py`), authoritative `infer_track_direction_sign()` & `is_one_way_loop_edge()`, precomputed real-track edge geometry/bearings/miles & monotonic display-slice tables, Haversine distance, bearings, compass & direction labels, full topology `validate_map_data()`. |
 | `cta_rate_limiter.py` | Thread-safe hard rate limiter (`≤ 30 tx/min`, `≤ 50,000 tx/day`, monotonic clock, PID-safe atomic JSON daily persistence). Strictly decoupled from `cta_config.py`. |
 | `cta_simulator.py` | Realistic CTA-format JSON train simulator (official Appendix C `trDr` mapping across all 8 lines, simulation defaults sourced from `cta_config.py`) with precomputed static track edge distances/bearings for Simulation Mode and tests. |
@@ -202,9 +203,15 @@
 
 26. **Modular Architecture Split, Two-Tier Configs, Chicago TZ, Logging & Race Guard (`dev` branch):**
     - Split centralized configuration into high-level user-tweakable `cta_config.py` and low-level engine/algorithm `cta_internals_config.py`, adopting module-qualified `import cta_config as cfg` / `import cta_internals_config as icfg` across all modules (both strictly excluding API keys and hard API transaction/quota mechanics).
-    - Decomposed the `CTAMapApp` monolith (~2,650 → ~690 lines) into pure Tk-free `cta_bunching.py` (`MovementTracker`, `BunchingTracker`, sorting/classification), `cta_renderer.py` (`MapViewport`, `MapCanvasRenderer`, marker math), and `cta_sidebar.py` (`ActiveTrainsSidebar`, `BunchingLogWindow`).
+    - Decomposed the `CTAMapApp` monolith (~2,650 lines → ~1,150-line coordinator + dedicated modules) into pure Tk-free `cta_bunching.py` (`MovementTracker`, `BunchingTracker`, sorting/classification), `cta_renderer.py` (`MapViewport`, `MapCanvasRenderer`, marker math), and `cta_sidebar.py` (`ActiveTrainsSidebar`, `BunchingLogWindow`).
     - Added `cta_time.py` (zero-dependency `America/Chicago` timezone with pure-stdlib US Central DST fallback on Windows), `cta_logging.py` (stdlib logging with strict API-key `RedactingFilter` + `--verbose` / `--log-file` CLI options), and `_mode_generation` / `_sim_lock` race-condition protection for in-flight polls across Live ↔ Simulation switches.
     - Split `test_cta_app.py` into focused modules under `tests/` (decoupling pure logic tests from Tkinter) while keeping `test_cta_app.py` as a backwards-compatible `load_tests` entrypoint.
+
+27. **Code Review Hardening Pass (`dev` branch):**
+    - `cta_logging.py` & `cta_api.py`: Added `_redact_arg()` and `RedactingFormatter` so `Exception` args and tracebacks can never leak `key=...`; wrapped `TimeoutError`, `http.client.HTTPException`, and `OSError` in `default_http_transport()`, closed `HTTPError` handles (`exc.close()`), and raised `from None` to avoid chaining raw URLs.
+    - `cta_time.py`: Fixed `_USCentralFallbackTz` to support PEP 495 `fold` and explicit UTC-boundary `fromutc()` across both spring-forward and fall-back DST transitions.
+    - `cta_api.py` & `cta_sidebar.py`: Added finite-coordinate validation (`math.isfinite`, rejecting `NaN`/`inf`/non-numeric/zero/out-of-range coords) and `train_key` deduplication in `parse_positions_response()` plus a defensive duplicate guard in `ActiveTrainsSidebar.refresh()`.
+    - `cta_map_app.py`, `cta_renderer.py` & `cta_motion.py`: Protected `_tick_loop()` rescheduling with `try/except/finally` + `_closing`, replaced production `assert`s in `_drain_results()` with explicit guards, forwarded worker `exc_info`, cleared `last_response_ts` on mode switch, added per-mode single-flight locks (`_live_fetch_lock` / `_sim_fetch_lock`), unified poll observation timestamps (`movement_now`) across `MovementTracker` and `SmoothMotionController`, made hover callouts deterministically override selected callouts, sorted anti-pass pushing rear-to-front for deterministic 3+ train chains, and returned isolated copies from `step_all()` (**53 / 53** tests passing with `-W default`, zero warnings).
 
 ---
 
@@ -222,4 +229,4 @@
 - **Precomputed Geometry & Simulator Tables:** `_REAL_TRACK_EDGES` and `_REAL_TO_DISPLAY_SLICE` (`cta_geometry.py`), `_SIM_EDGES` (`cta_simulator.py`), and `TRACK_GEOMETRIES` (`cta_motion.py`) are built once at import time from `cta_network.py`. Always keep `LINE_TRACKS`, `DISPLAY_TRACK_SEQUENCES`, `Y_MERGE_DRAW_SLICE`, and `LOOP_ONE_WAY_ARROWS` synchronized — `validate_map_data()` enforces monotonic real→display mapping and bounds automatically.
 - **Zero-Tcl Redraws & Collapsed Sidebar Guard:** `_redraw_map()` constructs a per-frame `_make_projector(w, h)` closure to avoid repeated `winfo_width()`/`winfo_height()` Tcl calls, and `_refresh_sidebar()` / `_update_detail_card()` early-return while `sidebar_visible` is `False` (`_toggle_sidebar()` refreshes both when expanded).
 - **Two-Tier Shared Config (`cta_config.py` & `cta_internals_config.py`):** High-level user-tweakable values live in `cta_config.py` and low-level engine/geometry/layout/solver constants live in `cta_internals_config.py` (imported as `cfg` / `icfg`). API keys (`credentials.py`) and hard API transaction/quota mechanics (`cta_rate_limiter.py`, `cta_api.py`) are strictly excluded from both config files.
-- **Current Test Status:** All modular tests under `tests/` (run via `test_cta_app.py` or `unittest discover -s tests`) pass with zero warnings and zero live network calls.
+- **Current Test Status:** **53 / 53** modular tests under `tests/` (run via `test_cta_app.py` or `unittest discover -s tests`) pass with `-W default`, zero warnings, and zero live network calls.

@@ -31,23 +31,43 @@ def _nth_sunday(year: int, month: int, n: int) -> datetime:
 
 
 class _USCentralFallbackTz(tzinfo):
-    """Pure-stdlib America/Chicago tzinfo following post-2007 US DST rules."""
+    """Pure-stdlib America/Chicago tzinfo following post-2007 US DST & PEP 495 fold rules."""
 
     def dst(self, dt: Optional[datetime]) -> timedelta:
         if dt is None or dt.tzinfo is None:
             return _ZERO
-        start = _nth_sunday(dt.year, 3, 2)   # 2nd Sunday in March, 02:00
-        end = _nth_sunday(dt.year, 11, 1)    # 1st Sunday in November, 02:00
+        start = _nth_sunday(dt.year, 3, 2)      # 2nd Sunday in March, 02:00 CST
+        end_wall = _nth_sunday(dt.year, 11, 1)  # 1st Sunday in November, 02:00 wall
+        ambig_start = end_wall - _HOUR          # 1st Sunday in November, 01:00 wall
         naive = dt.replace(tzinfo=None)
-        if start <= naive < end:
-            return _HOUR
-        return _ZERO
+        if naive < start or naive >= end_wall:
+            return _ZERO
+        if ambig_start <= naive < end_wall:
+            return _ZERO if dt.fold == 1 else _HOUR
+        return _HOUR
 
     def utcoffset(self, dt: Optional[datetime]) -> timedelta:
         return _CST_OFFSET + self.dst(dt)
 
     def tzname(self, dt: Optional[datetime]) -> str:
         return "CDT" if self.dst(dt) != _ZERO else "CST"
+
+    def fromutc(self, dt: datetime) -> datetime:
+        if not isinstance(dt, datetime):
+            raise TypeError("fromutc() requires a datetime argument")
+        if dt.tzinfo is not self:
+            raise ValueError("dt.tzinfo is not self")
+        utc_naive = dt.replace(tzinfo=None, fold=0)
+        # Exact UTC transition instants for post-2007 US Central Time:
+        #   Spring forward: 2nd Sun Mar 02:00 CST = 08:00 UTC
+        #   Fall back:      1st Sun Nov 02:00 CDT = 07:00 UTC (repeated hour 07:00..08:00 UTC)
+        dst_start_utc = _nth_sunday(utc_naive.year, 3, 2) - _CST_OFFSET
+        dst_end_utc = _nth_sunday(utc_naive.year, 11, 1) - (_CST_OFFSET + _HOUR)
+        fold_end_utc = dst_end_utc + _HOUR
+        if dst_start_utc <= utc_naive < dst_end_utc:
+            return (utc_naive + _CST_OFFSET + _HOUR).replace(tzinfo=self, fold=0)
+        fold = 1 if dst_end_utc <= utc_naive < fold_end_utc else 0
+        return (utc_naive + _CST_OFFSET).replace(tzinfo=self, fold=fold)
 
     def __repr__(self) -> str:
         return "USCentralFallbackTz('America/Chicago')"

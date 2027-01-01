@@ -24,6 +24,18 @@ def redact_secrets(text: str) -> str:
     return _KEY_QUERY_RE.sub(r"\1***REDACTED***", text)
 
 
+def _redact_arg(arg: object) -> object:
+    """Redact API keys from string or non-numeric log arguments safely."""
+    if isinstance(arg, str):
+        return redact_secrets(arg)
+    if isinstance(arg, (bool, int, float)):
+        return arg
+    text = str(arg)
+    if _KEY_QUERY_RE.search(text):
+        return redact_secrets(text)
+    return arg
+
+
 class RedactingFilter(logging.Filter):
     """Logging filter that guarantees API key query parameters never appear in logs."""
 
@@ -32,16 +44,21 @@ class RedactingFilter(logging.Filter):
             record.msg = redact_secrets(record.msg)
         if record.args:
             if isinstance(record.args, tuple):
-                record.args = tuple(
-                    redact_secrets(a) if isinstance(a, str) else a
-                    for a in record.args
-                )
+                record.args = tuple(_redact_arg(a) for a in record.args)
             elif isinstance(record.args, dict):
-                record.args = {
-                    k: (redact_secrets(v) if isinstance(v, str) else v)
-                    for k, v in record.args.items()
-                }
+                record.args = {k: _redact_arg(v) for k, v in record.args.items()}
+            else:
+                record.args = _redact_arg(record.args)
+        if isinstance(record.exc_text, str):
+            record.exc_text = redact_secrets(record.exc_text)
         return True
+
+
+class RedactingFormatter(logging.Formatter):
+    """Formatter that redacts API keys from the complete rendered record, including tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -67,7 +84,7 @@ def configure_logging(
         except Exception:
             pass
 
-    fmt = logging.Formatter(
+    fmt = RedactingFormatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

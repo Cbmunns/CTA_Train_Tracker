@@ -6,52 +6,52 @@ Every flowchart below maps directly to the current production source code across
 
 | # | Core Part | Primary File(s) | Key Responsibility |
 |---|---|---|---|
-| 1 | Startup & Main Event Loop | `cta_map_app.py` | Bootstrapping, thread coordination, polling schedule, `16 ms` / `1000 ms` tick loop |
+| 1 | Startup & Main Event Loop | `cta_map_app.py`, `cta_time.py`, `cta_logging.py` | Bootstrapping, Chicago tz, redacted logging, `_mode_generation` + per-mode single-flight locks, resilient `16 ms` / `1000 ms` tick loop |
 | 2 | Hard Rate Limiter | `cta_rate_limiter.py` | Monotonic `<= 30 tx/min` window, UTC `<= 50,000 tx/day` cap, atomic persistence |
-| 3 | API Client, Parser & Simulator | `cta_api.py`, `cta_simulator.py` | Pre-quota validation, HTTP or mock transport, live-only filtering, track snapping |
+| 3 | API Client, Parser & Simulator | `cta_api.py`, `cta_simulator.py` | Pre-quota validation, HTTP/timeout/IO transport, live-only + finite-coord + dedup parser, track snapping |
 | 4 | Corridor Geometry & Projection | `cta_geometry.py`, `cta_network.py` | Parallel lane offsets, Y-merge trims, rounded corners, `AT_STATION_MILES = 0.02`, edge bearings/miles, GPS-to-screen projection |
-| 5 | Smooth Mode Kinematics | `cta_motion.py` | ETA pacing, bidirectional `0.00 mi` delta trim, strict `> 0.02 mi` station gate, `+0.05 mi` anti-pass lead cap |
+| 5 | Smooth Mode Kinematics | `cta_motion.py` | ETA pacing, bidirectional `0.00 mi` delta trim, strict `> 0.02 mi` station gate, rear-to-front `+0.05 mi` anti-pass cap |
 | 6 | Label & Callout Solver | `cta_labels.py` | Progressive zoom tiers, clustering, 64 px spatial grids, 45° E/W labels, callout avoidance |
-| 7 | Two-Layer Rendering & UI | `cta_map_app.py`, `cta_widgets.py` | Static cache vs dynamic layer, real-GPS Bunching neon yellow + arrows + log, G/Y/R `1.5×` arrows, `Due` column, last-moved `Age` |
+| 7 | Two-Layer Rendering, Bunching & UI | `cta_renderer.py`, `cta_bunching.py`, `cta_sidebar.py`, `cta_widgets.py` | Static cache vs dynamic layer, real-GPS `BunchingTracker`, `MovementTracker`, hover>select callouts, 7-col `ActiveTrainsSidebar`, `BunchingLogWindow` |
 
 ---
 
-## 1. Startup, Threading & Main Event Loop (`cta_map_app.py`)
+## 1. Startup, Threading & Main Event Loop (`cta_map_app.py`, `cta_time.py`, `cta_logging.py`)
 
 ```mermaid
 flowchart TD
-    A["main() calls enable_high_dpi()"] --> B["Parse --simulate and --poll-seconds"]
+    A["main() calls enable_high_dpi()"] --> B["Parse --simulate, --poll-seconds, --verbose, --log-file; configure_logging()"]
     B --> C["CTAMapApp.__init__() clamps poll_interval >= 2.0s"]
-    C --> D["Create live RateLimiter (persisted) and sim_rate_limiter (in-memory)"]
-    D --> E["Create CTATrainClient (live + sim), CTATrainSimulator, SmoothMotionController"]
+    C --> D["Create live RateLimiter (persisted) & sim_rate_limiter, _live_fetch_lock & _sim_fetch_lock"]
+    D --> E["Create CTATrainClient (live + sim), CTATrainSimulator (_sim_lock), MovementTracker, BunchingTracker, SmoothMotionController"]
     E --> F["Check credentials.py existence for initial error banner"]
-    F --> G["_build_ui(): header, toolbar, line filters, canvas, key bars, sidebar"]
+    F --> G["_build_ui(): header, toolbar, line filters, canvas, key bars, ActiveTrainsSidebar, MapCanvasRenderer, BunchingLogWindow"]
     G --> H["Bind mouse, wheel, configure, and TreeviewSelect events"]
     H --> I["Schedule _fit_map_to_network() at 150ms and _tick_loop() at 200ms"]
 
-    subgraph Loop["_tick_loop() Execution Cycle"]
-        I --> J["Record frame_start_mono"]
-        J --> K["_drain_results(): loop queue.get_nowait() until Empty"]
+    subgraph Loop["_tick_loop() Execution Cycle (try/except/finally guarded by _closing)"]
+        I --> J["Record frame_start_mono & chicago_now()"]
+        J --> K["_drain_results(): loop queue.get_nowait(); discard stale gen != _mode_generation"]
         K --> L{"Result kind?"}
-        L -- "ok" --> M["Replace self.trains, clear _train_seg_cache"]
+        L -- "ok (FetchResult)" --> M["Replace self.trains, clear _train_seg_cache, obs_ts = response_timestamp or cur_now"]
         M --> N{"smooth_mode?"}
-        N -- "Yes" --> O["sync_trains(initialize_at_eta=False) and snapshot_results()"]
+        N -- "Yes" --> O["sync_trains(initialize_at_eta=False, movement_now=obs_ts) & snapshot_results()"]
         N -- "No" --> P["_redraw_map() immediately"]
-        O --> Q["Update movement & real-GPS bunching state; status & sidebar if visible"]
+        O --> Q["Update MovementTracker(obs_ts) & BunchingTracker; status & sidebar if visible"]
         P --> Q
-        L -- "ratelimit" --> R["Push next_poll_at >= now + retry_after; show error"]
-        L -- "creds / apierr / err" --> S["Set status_is_error = True; show message"]
+        L -- "ratelimit" --> R["Push next_poll_at >= now + retry_after; log warning & show error"]
+        L -- "creds / apierr / err" --> S["Log redacted error (with worker exc_info for err); show status banner"]
 
         Q --> T{"polling_active and not _fetch_in_flight and now >= next_poll_at?"}
         R --> T
         S --> T
         K -- "Queue empty" --> T
 
-        T -- "Yes" --> U["_trigger_fetch(): guard missing live creds, set in_flight, spawn cta-api-poll thread"]
+        T -- "Yes" --> U["_trigger_fetch(): guard missing live creds, acquire per-mode lock non-blocking, tag gen, spawn cta-api-poll thread"]
         T -- "No" --> V{"smooth_mode and self.trains?"}
         U --> V
 
-        V -- "Yes" --> W["dt = now_mono - _last_anim_mono; step_all(dt, now)"]
+        V -- "Yes" --> W["dt = now_mono - _last_anim_mono; step_all(dt, now) -> isolated snapshot"]
         W --> X{"_drag_state is None?"}
         X -- "Yes" --> Y["_redraw_map() dynamic layer"]
         X -- "No" --> Z{"1 Hz UI timer elapsed or not smooth_mode?"}
@@ -61,7 +61,7 @@ flowchart TD
         Z -- "Yes" --> AA["_update_telemetry_bar() + refresh sidebar/detail if visible"]
         AA --> AB{"Static mode, trains exist, no redraw, not dragging?"}
         AB -- "Yes" --> AC["_redraw_map() for aging timers"]
-        AB -- "No" --> AD["Compute next_ms"]
+        AB -- "No" --> AD["finally: if not _closing, compute next_ms"]
         AC --> AD
         Z -- "No" --> AD
 
@@ -139,8 +139,8 @@ flowchart TD
 
     subgraph Transport["Transport Implementations"]
         H -- "Live mode" --> I["default_http_transport(): HTTPS GET via urllib.request"]
-        I -- "HTTP/URL error" --> J["Raise CTAAPIError (slot stays consumed)"]
-        H -- "Simulation mode" --> K["_simulation_transport()"]
+        I -- "HTTP / URL / Timeout / IO error" --> J["Close HTTPError; raise redacted CTAAPIError from None (slot stays consumed)"]
+        H -- "Simulation mode" --> K["_simulation_transport() (under _sim_lock)"]
         K --> L["CTATrainSimulator.advance(elapsed=poll_interval) over _SIM_EDGES"]
         L --> M["Turn around at termini; refresh prdt on staggered 12-28s cadence"]
         M --> N["build_ctatt_json(): emit exact ctatt JSON schema (isSch='0')"]
@@ -151,13 +151,13 @@ flowchart TD
         N --> O
         O --> P{"errCd == '0'?"}
         P -- "No" --> Q["Raise CTAAPIError with errCd and errNm"]
-        P -- "Yes" --> R["Parse tmst; coerce single-dict route/train into lists"]
+        P -- "Yes" --> R["Parse tmst (America/Chicago); coerce single-dict route/train into lists"]
         R --> S["For each train dict: check _is_scheduled_train()"]
         S -- "isSch truthy or 'sched' in flags" --> T["Increment skipped_scheduled_count and drop"]
-        S -- "Live train" --> U["Validate non-zero lat/lon; parse rn, prdt, arrT, isApp, isDly, heading"]
+        S -- "Live train" --> U["Validate finite non-zero in-bounds lat/lon; parse rn, prdt, arrT, isApp, isDly, heading"]
         U --> V["nearest_station() using STATIONS_BY_ROUTE lookup"]
         V --> W["snap_to_line_track() onto _REAL_TRACK_EDGES"]
-        W --> X["format_direction_label() and append TrainPosition"]
+        W --> X["format_direction_label() & deduplicate by train_key (keep fresher prdt)"]
         X --> Y["Return FetchResult with redacted URL and transaction_count=1"]
     end
 ```
@@ -225,7 +225,7 @@ flowchart TD
     end
 
     subgraph Step["step_all(dt_seconds, now) (every ~16 ms frame)"]
-        B1["Clamp dt to [0, 0.25s]; compute _compute_anti_pass_ceilings() (precomputed 180s cutoff)"] --> B1B{"Chaser behind updates more often AND chaser_cap > lead.gate_s?"}
+        B1["Clamp dt to [0, 0.25s]; _compute_anti_pass_ceilings() sorted rear->front along dir_sign"] --> B1B{"Chaser behind updates more often AND chaser_cap > lead.gate_s?"}
         B1B -- "Yes" --> B1C["Rule 2: eff_gate = min(track_end, max(gate_s, chaser.s + 0.05 mi))"]
         B1B -- "No" --> B1D["Rule 1: eff_gate = gate_s (strictly held at station)"]
         B1C --> B2["Compute remaining = (eff_gate - s_miles) * dir_sign"]
@@ -245,7 +245,7 @@ flowchart TD
         B12 --> B13{"ds reaches eff_gate?"}
         B13 -- "Yes" --> B14["Clamp at eff_gate; decel linearly to Holding"]
         B13 -- "No" --> B15["Advance s_miles; classify Accelerating / Braking / Cruising / Padding / Catching up"]
-        B4 --> B16["_store_result(): (seg, edge, t, heading, speed, phase, hold, offset_mi)"]
+        B4 --> B16["_store_result(): (seg, edge, t, heading, speed, phase, hold, offset_mi) -> return snapshot_results()"]
         B14 --> B16
         B15 --> B16
     end
@@ -296,12 +296,12 @@ flowchart TD
 
 ---
 
-## 7. Two-Layer Map Rendering, Interactions & Sidebar (`cta_map_app.py`, `cta_widgets.py`)
+## 7. Two-Layer Map Rendering, Bunching & Sidebar (`cta_renderer.py`, `cta_bunching.py`, `cta_sidebar.py`, `cta_widgets.py`)
 
 ```mermaid
 flowchart TD
-    subgraph Render["_redraw_map(force_static=False)"]
-        A1["Build zero-Tcl _make_projector(w, h) closure"] --> A2{"force_static or static_layer_key changed?"}
+    subgraph Render["MapCanvasRenderer.redraw(force_static=False) (cta_renderer.py)"]
+        A1["Build zero-Tcl MapViewport.make_projector(w, h) closure"] --> A2{"force_static or static_layer_key changed?"}
         A2 -- "Yes" --> A3["c.delete('all')"]
         A3 --> A4["_draw_background_and_water(): grid, Lake Michigan, River, GEO_LABELS"]
         A4 --> A5["compute_corridor_lanes() -> _draw_track_lanes() (white halos, then colors; Y double-stroke)"]
@@ -316,31 +316,31 @@ flowchart TD
 
         A12 --> A13["If train selected: _draw_selected_station_highlights() (blue nearest, green next)"]
         A13 --> A14["Project visible trains (Smooth match or _train_seg_cache) onto lane"]
-        A14 --> A14B["If show_bunching: _draw_bunching_highlights() via _bunched_edge_geom_cache + _draw_route_stroke()"]
+        A14 --> A14B["If show_bunching: _draw_bunching_highlights() via bunched_edge_geom_cache + _draw_route_stroke()"]
         A14B --> A15["find_overlapping_same_line_indices() grouped by route (squared distance)"]
         A15 --> A16["_draw_train_marker(): full dot or 1.5x right-side half-circle + 1.5x G/Y/R moved arrow"]
         A16 --> A17["Apply _ring_style() (sel/hov > holding > delayed); zoom >= 2.2 last-moved age counter"]
         A17 --> A18["If Stations=='Off': _draw_off_mode_station_pins()"]
-        A18 --> A19["If hovered or selected train: _draw_train_callout() (Prediction Time + Last Moved)"]
+        A18 --> A19["hovered_callout or selected_callout -> _draw_train_callout() (Prediction Time + Last Moved)"]
     end
 
-    subgraph Bunching["Real-GPS Bunching State Machine (_update_bunching_state)"]
+    subgraph Bunching["Real-GPS Bunching State Machine (BunchingTracker in cta_bunching.py)"]
         K1["On poll arrival: match real (lat, lon, trDr, next_sid) ignoring Smooth Mode"] --> K2["find_bunched_edge_details(): infer_track_direction_sign(), +/-0.02 mi adjacency, no reverse Loop, no same-node double-count"]
-        K2 --> K3{"Directed edge already in _active_bunched_edges?"}
-        K3 -- "No (novel event)" --> K4["Raise flag; increment _edge_bunching_counts[dir_edge]"]
-        K4 --> K5["Order trains forward->rear; increment _train_pair_bunching_counts[(fwd, rear)]"]
+        K2 --> K3{"Directed edge already in active_edges?"}
+        K3 -- "No (novel event)" --> K4["Raise flag; increment edge_counts[dir_edge]"]
+        K4 --> K5["order_edge_trains_fwd_to_rear(); increment train_pair_counts[(fwd, rear)]"]
         K3 -- "Yes (still active)" --> K6["Keep flag raised (do not double-count)"]
         K2 -- "Edge cleared (< 2 trains)" --> K7["Clear flag so next bunching event can retrigger"]
-        K5 --> K8["Update Bunching Log (XE · YP) & popup; click row jumps via display coords & syncs sidebar"]
+        K5 --> K8["Update Bunching Log (XE · YP) & BunchingLogWindow; click row jumps via display coords & syncs sidebar"]
         K6 --> K8
         K7 --> K8
     end
 
-    subgraph Sidebar["Sidebar & Legends (cta_widgets.py + cta_map_app.py)"]
-        S1["build_map_key_bar() & build_sidebar_key_table() define status colors once"]
-        S2["_refresh_sidebar() (skipped if collapsed): filter by line + search, sort 7 cols (incl. Due & last-moved Age)"]
+    subgraph Sidebar["Sidebar & Legends (cta_sidebar.py + cta_widgets.py)"]
+        S1["build_map_key_bar() & build_sidebar_key_table() source status colors from cta_config.py"]
+        S2["ActiveTrainsSidebar.refresh() (skipped if collapsed, dedup-guarded): filter by line + search, sort 7 cols (incl. Due & Age)"]
         S3["Tag priority: delayed (purple) > stale (red) > aging (yellow) > fresh (green) from last-moved age"]
-        S4["_update_detail_card(): run, heading, nearest/next, ETA, prdt, Last Moved, tmst, Smooth speed & delta"]
+        S4["ActiveTrainsSidebar.update_detail_card(): run, heading, nearest/next, ETA, prdt, Last Moved, tmst, Smooth speed & delta"]
     end
 
     subgraph User["User Interaction Events"]

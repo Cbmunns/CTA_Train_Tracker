@@ -16,7 +16,7 @@ from cta_api import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     MIN_SAFE_POLL_INTERVAL_SECONDS,
 )
-from cta_logging import RedactingFilter, configure_logging, redact_secrets
+from cta_logging import RedactingFilter, RedactingFormatter, configure_logging, redact_secrets
 from cta_rate_limiter import (
     MAX_TX_PER_DAY,
     MAX_TX_PER_MINUTE,
@@ -24,7 +24,7 @@ from cta_rate_limiter import (
     RateLimiter,
     WINDOW_SECONDS,
 )
-from cta_time import CHICAGO_TZ, chicago_now, ensure_chicago_tz, seconds_between
+from cta_time import CHICAGO_TZ, _USCentralFallbackTz, chicago_now, ensure_chicago_tz, seconds_between
 
 # Parity lock: must match production constants in cta_rate_limiter.py & cta_api.py.
 EXPECTED_RATE_LIMIT_SPEC_VERSION = "1.0.0"
@@ -193,21 +193,73 @@ class TestCentralizedConfigAndRules(unittest.TestCase):
         self.assertAlmostEqual(seconds_between(utc_same, naive_chi), 30.0, places=3)
         self.assertEqual(ensure_chicago_tz(naive_chi).tzinfo, CHICAGO_TZ)
 
+        # Fallback tzinfo must handle PEP 495 fold and UTC round-trips across both DST transitions.
+        fb = _USCentralFallbackTz()
+        # Fall-back day: 2026-11-01 (02:00 CDT -> 01:00 CST at 07:00 UTC)
+        for h, exp_h, exp_name, exp_fold in (
+            (5, 0, "CDT", 0),
+            (6, 1, "CDT", 0),
+            (7, 1, "CST", 1),
+            (8, 2, "CST", 0),
+            (9, 3, "CST", 0),
+        ):
+            u = datetime(2026, 11, 1, h, 30, tzinfo=timezone.utc)
+            local = u.astimezone(fb)
+            self.assertEqual((local.hour, local.tzname(), local.fold), (exp_h, exp_name, exp_fold))
+            self.assertEqual(local.astimezone(timezone.utc), u)
+
+        ambig_cdt = datetime(2026, 11, 1, 1, 30, tzinfo=fb, fold=0)
+        ambig_cst = datetime(2026, 11, 1, 1, 30, tzinfo=fb, fold=1)
+        self.assertEqual(ambig_cdt.utcoffset(), timedelta(hours=-5))
+        self.assertEqual(ambig_cst.utcoffset(), timedelta(hours=-6))
+
+        # Spring-forward day: 2026-03-08 (02:00 CST -> 03:00 CDT at 08:00 UTC)
+        for h, exp_h, exp_name in (
+            (6, 0, "CST"),
+            (7, 1, "CST"),
+            (8, 3, "CDT"),
+            (9, 4, "CDT"),
+        ):
+            u = datetime(2026, 3, 8, h, 30, tzinfo=timezone.utc)
+            local = u.astimezone(fb)
+            self.assertEqual((local.hour, local.tzname(), local.fold), (exp_h, exp_name, 0))
+            self.assertEqual(local.astimezone(timezone.utc), u)
+
     def test_logging_redacts_api_keys_in_messages_and_files(self) -> None:
         raw_url = "https://lapi.transitchicago.com/api/1.0/ttpositions.aspx?key=SUPER_SECRET_999&rt=red"
         scrubbed = redact_secrets(raw_url)
         self.assertNotIn("SUPER_SECRET_999", scrubbed)
         self.assertIn("key=***REDACTED***", scrubbed)
 
-        rec = logging.LogRecord("cta.test", logging.INFO, "", 0, "Request %s", (raw_url,), None)
+        rec = logging.LogRecord("cta.test", logging.INFO, "", 0, "Request %s (count=%d, dt=%.1f)", (raw_url, 3, 1.5), None)
         self.assertTrue(RedactingFilter().filter(rec))
-        self.assertNotIn("SUPER_SECRET_999", rec.getMessage())
+        msg = rec.getMessage()
+        self.assertNotIn("SUPER_SECRET_999", msg)
+        self.assertIn("count=3, dt=1.5", msg)
+
+        # Exception arguments and tracebacks must also be redacted.
+        exc_arg = RuntimeError(f"Failed fetching {raw_url}")
+        rec_exc_arg = logging.LogRecord("cta.test", logging.ERROR, "", 0, "API err: %s", (exc_arg,), None)
+        self.assertTrue(RedactingFilter().filter(rec_exc_arg))
+        self.assertNotIn("SUPER_SECRET_999", rec_exc_arg.getMessage())
+        self.assertIn("key=***REDACTED***", rec_exc_arg.getMessage())
+
+        try:
+            raise RuntimeError(f"Boom at {raw_url}")
+        except RuntimeError as exc:
+            rec_tb = logging.LogRecord(
+                "cta.test", logging.ERROR, "", 0, "Worker failed", (), (type(exc), exc, exc.__traceback__)
+            )
+        formatted_tb = RedactingFormatter("%(levelname)s: %(message)s").format(rec_tb)
+        self.assertNotIn("SUPER_SECRET_999", formatted_tb)
+        self.assertIn("key=***REDACTED***", formatted_tb)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             log_path = Path(tmpdir) / "cta.log"
             logger = configure_logging(verbose=True, log_file=log_path)
             try:
                 logger.info("Fetching %s", raw_url)
+                logger.error("Failed: %s", RuntimeError(raw_url))
                 for h in logger.handlers:
                     h.flush()
                 contents = log_path.read_text(encoding="utf-8")

@@ -179,8 +179,11 @@ class ActiveTrainsSidebar:
         current_order = list(self.train_tree.get_children())
         existing = set(current_order)
         seen: Set[str] = set()
-        for idx, tr in enumerate(visible):
+        row_idx = 0
+        for tr in visible:
             key = train_key(tr)
+            if key in seen:
+                continue
             seen.add(key)
             arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
             age_txt, age_sec = format_age_timer(last_moved_fn(key), now)
@@ -197,15 +200,18 @@ class ActiveTrainsSidebar:
             tag = classify_train_tag(tr, now, age_sec)
             if key in existing:
                 self.train_tree.item(key, values=values, tags=(tag,))
-                if idx >= len(current_order) or current_order[idx] != key:
-                    self.train_tree.move(key, "", idx)
+                if row_idx >= len(current_order) or current_order[row_idx] != key:
+                    self.train_tree.move(key, "", row_idx)
                     if key in current_order:
                         current_order.remove(key)
-                    current_order.insert(idx, key)
+                    current_order.insert(row_idx, key)
             else:
-                self.train_tree.insert("", idx, iid=key, values=values, tags=(tag,))
-                current_order.insert(idx, key)
+                self.train_tree.insert("", row_idx, iid=key, values=values, tags=(tag,))
+                existing.add(key)
+                current_order.insert(row_idx, key)
+            row_idx += 1
 
+        self.train_count_lbl.configure(text=f"Active Trains ({len(seen)})")
         for old_key in existing - seen:
             self.train_tree.delete(old_key)
 

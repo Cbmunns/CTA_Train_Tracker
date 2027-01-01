@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import http.client
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+from urllib.error import HTTPError
 
 from cta_api import (
     CTAAPIError,
     CTATrainClient,
     CredentialsError,
+    default_http_transport,
     format_age_timer,
     format_arrival_countdown,
     load_api_key,
@@ -267,3 +271,64 @@ class TestParserAndSimulator(unittest.TestCase):
         self.assertEqual(seen_lines, set(ALL_ROUTE_CODES))
         for tr in res.trains:
             self.assertIn(tr.line_color, {CTA_LINES[c].color for c in ALL_ROUTE_CODES})
+
+    def test_parser_rejects_nan_corrupt_coords_and_deduplicates_train_keys(self) -> None:
+        payload = json.dumps(
+            {
+                "ctatt": {
+                    "tmst": "2026-12-28T16:45:00",
+                    "errCd": "0",
+                    "route": [
+                        {
+                            "@name": "red",
+                            "train": [
+                                {"rn": "901", "lat": "nan", "lon": "-87.6278", "isSch": "0"},
+                                {"rn": "902", "lat": "inf", "lon": "-87.6278", "isSch": "0"},
+                                {"rn": "903", "lat": "bad", "lon": "-87.6278", "isSch": "0"},
+                                {"rn": "904", "lat": "0.0", "lon": "-87.6278", "isSch": "0"},
+                                {"rn": "905", "lat": "95.0", "lon": "-87.6278", "isSch": "0"},
+                                {
+                                    "rn": "801",
+                                    "lat": "41.8674",
+                                    "lon": "-87.6278",
+                                    "prdt": "2026-12-28T16:44:10",
+                                    "nextStaId": "41400",
+                                    "nextStaNm": "Roosevelt",
+                                    "heading": "not-a-num",
+                                    "isSch": "0",
+                                },
+                                {
+                                    "rn": "801",
+                                    "lat": "41.8740",
+                                    "lon": "-87.6278",
+                                    "prdt": "2026-12-28T16:44:50",
+                                    "nextStaId": "40560",
+                                    "nextStaNm": "Jackson",
+                                    "heading": "0",
+                                    "isSch": "0",
+                                },
+                            ],
+                        }
+                    ],
+                }
+            }
+        )
+        res = parse_positions_response(payload)
+        self.assertEqual([t.run_number for t in res.trains], ["801"])
+        self.assertEqual(res.trains[0].next_station_name, "Jackson")
+        self.assertAlmostEqual(res.trains[0].lat, 41.8740, places=4)
+
+    def test_default_http_transport_wraps_network_errors_without_leaking_key(self) -> None:
+        secret_url = "https://lapi.transitchicago.com/api/1.0/ttpositions.aspx?key=TOP_SECRET_777&rt=red"
+        for exc in (
+            TimeoutError(f"timed out reading {secret_url}"),
+            http.client.IncompleteRead(b"partial"),
+            OSError(f"connection reset on {secret_url}"),
+            HTTPError(secret_url, 503, f"Unavailable ({secret_url})", hdrs=None, fp=None),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch("cta_api.urlopen", side_effect=exc):
+                    with self.assertRaises(CTAAPIError) as ctx:
+                        default_http_transport(secret_url, timeout=2.0)
+                self.assertNotIn("TOP_SECRET_777", str(ctx.exception))
+                self.assertIsNone(ctx.exception.__cause__)

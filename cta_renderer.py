@@ -1097,7 +1097,8 @@ class MapCanvasRenderer:
             self._draw_selected_station_highlights(c, selected_train, station_line_pos, line_width, proj)
 
         train_r = compute_train_radius(line_width)
-        callout_target: Optional[Tuple[TrainPosition, float, float, float]] = None
+        hovered_callout: Optional[Tuple[TrainPosition, float, float, float]] = None
+        selected_callout: Optional[Tuple[TrainPosition, float, float, float]] = None
 
         positioned: List[Tuple[TrainPosition, str, float, float, float, float, bool, bool, bool]] = []
         overlap_inputs: List[Tuple[str, float, float, float]] = []
@@ -1141,8 +1142,12 @@ class MapCanvasRenderer:
                 tr, key, tx, ty, lane_heading, r, is_sel, is_hov,
                 idx in overlapping_idxs, last_moved_fn(key), now, is_holding=is_holding,
             )
-            if is_sel or is_hov:
-                callout_target = (tr, tx, ty, lane_heading)
+            if is_hov:
+                hovered_callout = (tr, tx, ty, lane_heading)
+            if is_sel:
+                selected_callout = (tr, tx, ty, lane_heading)
+
+        callout_target = hovered_callout or selected_callout
 
         dynamic_label_boxes = self._draw_off_mode_station_pins(
             c, w, sta_mode, hovered_station_id, pinned_station_ids, station_line_pos, line_width,

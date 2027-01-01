@@ -12,7 +12,7 @@ A zero-dependency Python desktop application (standard library + `tkinter`) that
 - `cta_renderer.py` — `MapViewport` camera transforms, marker geometry helpers, and two-layer Tkinter `MapCanvasRenderer` (static cache + dynamic train/bunching/callout layer).
 - `cta_sidebar.py` — Collapsible 7-column sortable `ActiveTrainsSidebar` (table + detail card) and click-to-jump `BunchingLogWindow` popup.
 - `cta_time.py` — Zero-dependency `America/Chicago` timezone & DST helpers for CTA timestamps.
-- `cta_logging.py` — Stdlib structured logging with automatic API-key redaction (`RedactingFilter`).
+- `cta_logging.py` — Stdlib structured logging with automatic API-key redaction (`RedactingFilter` + `RedactingFormatter` covering messages, exception args, and tracebacks).
 - `cta_motion.py` — Pure ETA-guided smooth train motion engine (linear acceleration/braking ramps, top-speed gap catch-up & timing padding, strict station-gate holding until last-moved location is strictly past `±0.02 mi`, `+0.05 mi` anti-pass lead cap for faster-updating chasing trains).
 - `cta_labels.py` — Pure anti-bunching station label placement engine (compact on-map names, 45° rotated East/West corridor labels, alternating corridor sides, spatial-grid collision avoidance, tight leader-line cap, progressive Auto zoom tiers).
 - `cta_widgets.py` — Shared status color palette (`Fresh`, `Aging`, `Stale`, `Delayed`, `Holding`, `Bunching`) and reusable Map Key / Active Trains Key UI builders.

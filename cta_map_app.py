@@ -140,7 +140,10 @@ class CTAMapApp(tk.Tk):
         self.next_poll_at = time.monotonic() + icfg.INITIAL_POLL_DELAY_SEC
         self._mode_generation: int = 0
         self._in_flight_generation: Optional[int] = None
+        self._live_fetch_lock = threading.Lock()
+        self._sim_fetch_lock = threading.Lock()
         self._result_queue: "queue.Queue[Tuple[int, str, object]]" = queue.Queue()
+        self._closing: bool = False
 
         # Domain trackers & train state
         self.trains: List[TrainPosition] = []
@@ -330,6 +333,7 @@ class CTAMapApp(tk.Tk):
     _order_edge_trains_fwd_to_rear = staticmethod(order_edge_trains_fwd_to_rear)
 
     def destroy(self) -> None:
+        self._closing = True
         if hasattr(self, "bunching_log_window"):
             self.bunching_log_window.destroy()
         for attr in ("_fit_after_id", "_tick_after_id"):
@@ -594,6 +598,7 @@ class CTAMapApp(tk.Tk):
         self.selected_train_key = None
         self.hovered_train_key = None
         self.trains = []
+        self.last_response_ts = None
         self._train_seg_cache.clear()
         self.movement_tracker.clear()
         self.bunching_tracker.reset_all()
@@ -731,6 +736,7 @@ class CTAMapApp(tk.Tk):
                     now,
                     initialize_at_eta=True,
                     movement_timestamps=self.movement_tracker.movement_timestamps(),
+                    movement_now=self.last_response_ts or now,
                 )
                 self._smooth_results = self._motion_ctrl.snapshot_results()
             if self._tick_after_id is not None:
@@ -887,39 +893,52 @@ class CTAMapApp(tk.Tk):
     # Rate-Limited Polling Loop & Main Tick
     # ------------------------------------------------------------------
     def _tick_loop(self) -> None:
+        if self._closing:
+            return
         frame_start_mono = time.monotonic()
-        now = chicago_now()
-        did_redraw = self._drain_results(now=now)
+        try:
+            now = chicago_now()
+            did_redraw = self._drain_results(now=now)
 
-        now_mono = time.monotonic()
-        if self.polling_active and not self._fetch_in_flight and now_mono >= self.next_poll_at:
-            self._trigger_fetch(manual=False)
+            now_mono = time.monotonic()
+            if self.polling_active and not self._fetch_in_flight and now_mono >= self.next_poll_at:
+                self._trigger_fetch(manual=False)
 
-        if self.smooth_mode and self.trains:
-            dt = max(0.0, now_mono - self._last_anim_mono)
-            self._last_anim_mono = now_mono
-            self._smooth_results = self._motion_ctrl.step_all(dt, now)
-            if self._drag_state is None:
-                self._redraw_map(now=now)
-                did_redraw = True
-        else:
-            self._last_anim_mono = now_mono
+            if self.smooth_mode and self.trains:
+                dt = max(0.0, now_mono - self._last_anim_mono)
+                self._last_anim_mono = now_mono
+                self._smooth_results = self._motion_ctrl.step_all(dt, now)
+                if self._drag_state is None:
+                    self._redraw_map(now=now)
+                    did_redraw = True
+            else:
+                self._last_anim_mono = now_mono
 
-        if (now_mono - self._last_ui_refresh_mono) >= icfg.UI_REFRESH_INTERVAL_SEC or not self.smooth_mode:
-            self._last_ui_refresh_mono = now_mono
-            self._update_telemetry_bar()
-            if self.sidebar_panel.visible:
-                self._refresh_sidebar(now=now)
-                self._update_detail_card(now=now)
-            if not did_redraw and not self.smooth_mode and self.trains and self._drag_state is None:
-                self._redraw_map(now=now)
-
-        if self.smooth_mode:
-            elapsed_ms = int((time.monotonic() - frame_start_mono) * 1000.0)
-            next_ms = max(1, cfg.SMOOTH_FRAME_TARGET_MS - elapsed_ms)
-        else:
-            next_ms = cfg.STATIC_TICK_INTERVAL_MS
-        self._tick_after_id = self.after(next_ms, self._tick_loop)
+            if (now_mono - self._last_ui_refresh_mono) >= icfg.UI_REFRESH_INTERVAL_SEC or not self.smooth_mode:
+                self._last_ui_refresh_mono = now_mono
+                self._update_telemetry_bar()
+                if self.sidebar_panel.visible:
+                    self._refresh_sidebar(now=now)
+                    self._update_detail_card(now=now)
+                if not did_redraw and not self.smooth_mode and self.trains and self._drag_state is None:
+                    self._redraw_map(now=now)
+        except tk.TclError:
+            if self._closing:
+                return
+            _log.exception("Tk error in UI tick loop")
+        except Exception:
+            _log.exception("Unexpected error in UI tick loop")
+        finally:
+            if not self._closing:
+                if self.smooth_mode:
+                    elapsed_ms = int((time.monotonic() - frame_start_mono) * 1000.0)
+                    next_ms = max(1, cfg.SMOOTH_FRAME_TARGET_MS - elapsed_ms)
+                else:
+                    next_ms = cfg.STATIC_TICK_INTERVAL_MS
+                try:
+                    self._tick_after_id = self.after(next_ms, self._tick_loop)
+                except tk.TclError:
+                    self._tick_after_id = None
 
     def _trigger_fetch(self, manual: bool = False) -> None:
         if self._fetch_in_flight:
@@ -932,6 +951,10 @@ class CTAMapApp(tk.Tk):
             )
             self.status_is_error = True
             self.next_poll_at = time.monotonic() + self.poll_interval
+            return
+
+        fetch_lock = self._sim_fetch_lock if self.simulation_mode else self._live_fetch_lock
+        if not fetch_lock.acquire(blocking=False):
             return
 
         gen = self._mode_generation
@@ -950,9 +973,16 @@ class CTAMapApp(tk.Tk):
             except CTAAPIError as exc:
                 self._result_queue.put((gen, "apierr", exc))
             except Exception as exc:  # pragma: no cover - defensive UI guard
-                self._result_queue.put((gen, "err", exc))
+                self._result_queue.put((gen, "err", (exc, (type(exc), exc, exc.__traceback__))))
+            finally:
+                fetch_lock.release()
 
-        threading.Thread(target=worker, daemon=True, name="cta-api-poll").start()
+        try:
+            threading.Thread(target=worker, daemon=True, name="cta-api-poll").start()
+        except Exception:
+            fetch_lock.release()
+            self._in_flight_generation = None
+            raise
         if manual:
             self.status_message = "Requesting updated train positions..."
             self.status_is_error = False
@@ -980,14 +1010,22 @@ class CTAMapApp(tk.Tk):
                 self._in_flight_generation = None
 
             if kind == "ok":
-                assert isinstance(payload, FetchResult)
+                if not isinstance(payload, FetchResult):
+                    _log.error("Unexpected payload type for 'ok' result: %s", type(payload).__name__)
+                    continue
                 self.trains = payload.trains
                 self._train_seg_cache.clear()
-                self.last_response_ts = payload.response_timestamp or cur_now
-                self.movement_tracker.update(self.trains, self.last_response_ts)
+                obs_ts = payload.response_timestamp or cur_now
+                self.last_response_ts = obs_ts
+                self.movement_tracker.update(self.trains, obs_ts)
                 self._update_bunching_state(self.trains)
                 if self.smooth_mode:
-                    self._motion_ctrl.sync_trains(self.trains, cur_now, initialize_at_eta=False)
+                    self._motion_ctrl.sync_trains(
+                        self.trains,
+                        cur_now,
+                        initialize_at_eta=False,
+                        movement_now=obs_ts,
+                    )
                     self._smooth_results = self._motion_ctrl.snapshot_results()
                 mode_word = "Simulated" if self.simulation_mode else "Live"
                 ts_txt = self.last_response_ts.strftime("%H:%M:%S")
@@ -1008,8 +1046,10 @@ class CTAMapApp(tk.Tk):
                     self._refresh_sidebar(now=cur_now)
                     self._update_detail_card(now=cur_now)
             elif kind == "ratelimit":
+                if not isinstance(payload, RateLimitExceededError):
+                    _log.error("Unexpected payload type for 'ratelimit' result: %s", type(payload).__name__)
+                    continue
                 exc = payload
-                assert isinstance(exc, RateLimitExceededError)
                 self.next_poll_at = max(
                     self.next_poll_at, time.monotonic() + max(1.0, exc.retry_after_seconds)
                 )
@@ -1025,9 +1065,13 @@ class CTAMapApp(tk.Tk):
                 self.status_is_error = True
                 _log.error("CTA API error: %s", payload)
             else:
-                self.status_message = f"Unexpected error: {payload}"
+                if isinstance(payload, tuple) and len(payload) == 2:
+                    err_obj, exc_info = payload
+                else:
+                    err_obj, exc_info = payload, None
+                self.status_message = f"Unexpected error: {err_obj}"
                 self.status_is_error = True
-                _log.exception("Unexpected background fetch error: %s", payload)
+                _log.error("Unexpected background fetch error: %s", err_obj, exc_info=exc_info)
         return did_redraw
 
     # ------------------------------------------------------------------

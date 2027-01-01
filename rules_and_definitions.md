@@ -45,9 +45,9 @@
 
 ### Rules
 1. **Strict Live-Only Exclusion:** Scheduled trains MUST be excluded from parsed live results and never displayed on the map or sidebar; their count is tracked in `skipped_scheduled_count`.
-2. **Route Normalization & Shape Coercion:** Normalize `pnk -> pink`; coerce single-dict `route` or `train` JSON entries into single-element lists; drop entries with missing or `(0.0, 0.0)` coordinates.
-3. **Client-Side Movement Ledger (`MovementTracker`):** On every successful poll, update movement timestamps strictly from reported `(lat, lon)` normalized to `America/Chicago` (`cta_time.py`), prune trains no longer in the feed, and reset the ledger completely on Live ↔ Simulation mode switches (zero extra API calls).
-4. **Timezone & Mode-Switch Concurrency Guards:** All CTA timestamps (`tmst`, `prdt`, `arrT`) MUST be interpreted in `America/Chicago` (`cta_time.CHICAGO_TZ`). Every background poll is tagged with `_mode_generation`; stale in-flight poll results arriving after a Live ↔ Simulation switch MUST be discarded cleanly without mutating active state. All log output (`cta_logging.py`) MUST pass through `RedactingFilter` so API keys never appear in stderr or log files.
+2. **Route Normalization, Finite Coordinates & Deduplication:** Normalize `pnk -> pink`; coerce single-dict `route` or `train` JSON entries into single-element lists; drop entries with missing, non-finite (`NaN`/`inf`), zero, or out-of-range coordinates; deduplicate repeated `train_key` entries within a poll (retaining the fresher `prediction_time`), with a defensive duplicate guard in `ActiveTrainsSidebar.refresh()`.
+3. **Client-Side Movement Ledger (`MovementTracker`):** On every successful poll, update movement timestamps strictly from reported `(lat, lon)` normalized to `America/Chicago` (`cta_time.py`), share the exact same poll observation timestamp (`movement_now`) with `SmoothMotionController`, prune trains no longer in the feed, and reset the ledger and `last_response_ts` completely on Live ↔ Simulation mode switches (zero extra API calls).
+4. **Timezone, Single-Flight Concurrency & Secret-Safe Logging Guards:** All CTA timestamps (`tmst`, `prdt`, `arrT`) MUST be interpreted in `America/Chicago` (`cta_time.CHICAGO_TZ`, with PEP 495 `fold`/`fromutc`-compliant Windows fallback). Every background poll is tagged with `_mode_generation` and serialized per mode via single-flight locks (`_live_fetch_lock` / `_sim_fetch_lock`) so rapid Live ↔ Simulation toggles cannot pile up overlapping network calls, and stale in-flight results are discarded cleanly. All log output (`cta_logging.py`) MUST pass through `RedactingFilter` + `RedactingFormatter` (covering messages, `Exception` args, and tracebacks), and `default_http_transport()` wraps `HTTPError`, `URLError`, `TimeoutError`, `HTTPException`, and `OSError` into redacted `CTAAPIError` without chaining raw URLs.
 5. **Simulator Schema Parity:** `CTATrainSimulator` MUST emit payloads matching the exact CTA `ttpositions.aspx` JSON schema (including official Appendix C `trDr` codes and `isSch="0"`) so Simulation Mode and tests exercise the identical production parser and rendering pipeline.
 
 ---
@@ -99,7 +99,7 @@
    - has moved more recently (`chaser.last_moved_at > lead.last_moved_at`) AND more times within `MOVE_WINDOW_SECONDS` (`180s`) than the lead train,
    - has its own effective gate strictly ahead of `lead.gate_s_miles` (i.e., can actually pass the held station), and
    - is closing from behind (`(chaser.s_miles - lead.s_miles) * dir_sign <= ANTI_PASS_BEHIND_EPS_MILES`) or already pushing the lead,
-   then the lead train's effective gate may extend to at most `chaser.s_miles + LEAD_PASS_BUFFER_MILES * dir_sign` (`+0.05 mi`), clamped to track bounds, until the lead train's own GPS moves (which immediately clears `active_pushers` and `push_limit_s_miles`). Inactive pushers MUST be pruned every tick.
+   then the lead train's effective gate may extend to at most `chaser.s_miles + LEAD_PASS_BUFFER_MILES * dir_sign` (`+0.05 mi`), clamped to track bounds, until the lead train's own GPS moves (which immediately clears `active_pushers` and `push_limit_s_miles`). Groups MUST be evaluated rear-to-front along `dir_sign` so chained pushing (3+ trains) is deterministic regardless of dictionary order, inactive pushers MUST be pruned every tick, and `step_all()` returns an isolated snapshot copy.
 4. **Linear Kinematics & No Jumps:**
    - All acceleration and deceleration MUST obey `<= MAX_ACCEL_MPH_PER_SEC` (`2.8 mph/s`) using trapezoidal integration and `BRAKE_SAFETY_FACTOR` (`0.88`) so trains brake smoothly to `0 mph` right at the gate.
    - Frame `dt` is clamped to `MAX_DT_SECONDS` (`0.25s`); existing state is preserved across polls unless route/segment/direction changes or position jumps by `> HARD_RESET_GAP_MILES` (`3.5 mi`).
@@ -157,7 +157,7 @@
    - Every placed label MUST have zero overlap with other placed labels, station nodes, and track segments (checked via `64 px` viewport spatial grids + Liang-Barsky tests) and stay within `MAX_LEADER_REACH_PX` (`42.0 px`). Labels exceeding the cap are omitted and reported in the toolbar hint (`Showing X/Y stops — zoom in for more`).
 4. **Interactive `Off`-Mode Pins:** Clicking a station in `Off` mode toggles a persistent pin remembered across `Off ↔ Auto ↔ All`; `Clear Pins` clears all pins.
 5. **Highlight-Only Obstacle-Free Train Callouts:**
-   - Never draw always-on floating train labels; render the rich detail card ONLY for the hovered or selected train.
+   - Never draw always-on floating train labels; render the rich detail card ONLY for the hovered or selected train, with deterministic priority **hovered > selected** regardless of train list order.
    - `choose_callout_box()` MUST avoid covering station nodes, station/geo labels, pinned station callouts, **same-color track lines**, and **same-color trains** (while allowed to cover different-color lines/trains to stay nearby), staying strictly inside the viewport and connecting via a dashed leader line when displaced `> 6 px`.
 
 ---

@@ -334,6 +334,7 @@ class SmoothMotionController:
         now: datetime,
         initialize_at_eta: bool = False,
         movement_timestamps: Optional[Dict[str, datetime]] = None,
+        movement_now: Optional[datetime] = None,
     ) -> None:
         """Ingest a fresh real-time poll (or initialize Smooth Mode).
 
@@ -341,8 +342,8 @@ class SmoothMotionController:
         causing sudden position jumps or velocity discontinuities.
         """
         active_keys = set()
-        now_tz = ensure_chicago_tz(now)
-        move_cutoff = now_tz - timedelta(seconds=MOVE_WINDOW_SECONDS)
+        move_now = ensure_chicago_tz(movement_now if movement_now is not None else now)
+        move_cutoff = move_now - timedelta(seconds=MOVE_WINDOW_SECONDS)
 
         for tr in trains:
             key = _train_key(tr)
@@ -374,7 +375,7 @@ class SmoothMotionController:
                 and abs(verified_s - existing.s_miles) <= HARD_RESET_GAP_MILES
             )
 
-            if not can_keep:
+            if not can_keep or existing is None:
                 start_s = verified_s
                 if initialize_at_eta and (gate_s - verified_s) * dir_sign > 0.0:
                     start_s = estimate_eta_position(
@@ -404,9 +405,9 @@ class SmoothMotionController:
                     init_phase = "Cruising" if init_speed_mps > 0.0 else "Accelerating"
 
                 raw_init_moved = (
-                    movement_timestamps.get(key, now_tz)
+                    movement_timestamps.get(key, move_now)
                     if movement_timestamps is not None
-                    else now_tz
+                    else move_now
                 )
                 init_moved_at = ensure_chicago_tz(raw_init_moved)
                 init_moves = [init_moved_at] if init_moved_at >= move_cutoff else []
@@ -436,7 +437,6 @@ class SmoothMotionController:
             else:
                 # Preserve smoothed position & velocity (zero jumps!) and advance gate
                 # only when the train's last-moved location actually confirms progress.
-                assert existing is not None
                 existing.prediction_time = tr.prediction_time
                 existing.arrival_time = tr.arrival_time
                 existing.is_approaching = tr.is_approaching
@@ -451,8 +451,8 @@ class SmoothMotionController:
                 if moved:
                     existing.last_lat = tr.lat
                     existing.last_lon = tr.lon
-                    existing.last_moved_at = now_tz
-                    existing.move_times.append(now_tz)
+                    existing.last_moved_at = move_now
+                    existing.move_times.append(move_now)
                     existing.active_pushers.clear()
                     existing.push_limit_s_miles = None
 
@@ -483,19 +483,6 @@ class SmoothMotionController:
     def _recent_move_count(state: SmoothTrainState, cutoff: datetime) -> int:
         return sum(1 for ts in state.move_times if ts >= cutoff)
 
-    def _updates_more_often(
-        self,
-        chaser: SmoothTrainState,
-        lead: SmoothTrainState,
-        cutoff: datetime,
-    ) -> bool:
-        """Return True when ``chaser`` has moved more recently and more often than ``lead``."""
-        if chaser.last_moved_at is None or lead.last_moved_at is None:
-            return False
-        if chaser.last_moved_at <= lead.last_moved_at:
-            return False
-        return self._recent_move_count(chaser, cutoff) > self._recent_move_count(lead, cutoff)
-
     def _compute_anti_pass_ceilings(
         self,
         now: datetime,
@@ -524,10 +511,13 @@ class SmoothMotionController:
 
             geom = TRACK_GEOMETRIES.get((route_code, seg_idx))
             max_s = geom.total_miles if geom is not None else float("inf")
-            group_keys = {st.key for st in group}
-            move_counts = {st.key: self._recent_move_count(st, cutoff) for st in group}
+            # Process rear-to-front along dir_sign so chained pushing (C -> B -> A)
+            # resolves deterministically in one pass independent of dict order.
+            ordered_group = sorted(group, key=lambda st: (st.s_miles * dir_sign, st.key))
+            group_keys = {st.key for st in ordered_group}
+            move_counts = {st.key: self._recent_move_count(st, cutoff) for st in ordered_group}
 
-            for lead in group:
+            for lead in ordered_group:
                 # Prune any pushers that left the track/feed.
                 lead.active_pushers.intersection_update(group_keys)
                 eff_gate = lead.gate_s_miles
@@ -535,7 +525,7 @@ class SmoothMotionController:
                 lead_moves = move_counts[lead.key]
                 lead_moved_at = lead.last_moved_at
 
-                for chaser in group:
+                for chaser in ordered_group:
                     if chaser.key == lead.key:
                         continue
                     if (
@@ -664,7 +654,7 @@ class SmoothMotionController:
         """Advance every tracked train by ``dt_seconds`` with linear kinematics."""
         dt = max(0.0, min(MAX_DT_SECONDS, dt_seconds))
         if dt <= 0.0:
-            return self._results
+            return self.snapshot_results()
 
         ceilings = self._compute_anti_pass_ceilings(now)
 
@@ -736,7 +726,7 @@ class SmoothMotionController:
 
             self._store_result(state, geom)
 
-        return self._results
+        return self.snapshot_results()
 
     def _store_result(self, state: SmoothTrainState, geom: TrackSegmentGeometry) -> None:
         edge_idx, t, heading = geom.edge_and_t(state.s_miles, state.dir_sign)

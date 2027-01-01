@@ -507,5 +507,60 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app._result_queue.put((app._mode_generation, "ok", stale_res))
             app._drain_results()
             self.assertEqual(len(app.trains), len(stale_trains))
+
+            # Switching mode again clears last_response_ts
+            self.assertIsNotNone(app.last_response_ts)
+            app._toggle_mode()
+            self.assertIsNone(app.last_response_ts)
+        finally:
+            app.destroy()
+
+    def test_hover_callout_precedence_duplicate_sidebar_guard_and_resilient_tick(self) -> None:
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.station_label_mode.set("Off")
+            app.update()
+
+            s_sox = STATION_BY_ID["40190"]
+            s_47th = STATION_BY_ID["41230"]
+            now = chicago_now()
+            tr_first = make_red_train(s_sox.lat, s_sox.lon, "41230", now, now + timedelta(seconds=60), run_number="801")
+            tr_second = make_red_train(s_47th.lat, s_47th.lon, "41230", now, now + timedelta(seconds=90), run_number="802")
+
+            # Hovering tr_first (earlier in list) MUST override selected tr_second (later in list)
+            app.trains = [tr_first, tr_second]
+            app.selected_train_key = "red:802"
+            app.hovered_train_key = "red:801"
+            app._fit_map_to_network()
+            callout_txt = app.canvas.itemcget(app.canvas.find_withtag("train_callout_text")[0], "text")
+            self.assertIn("Train #801", callout_txt)
+
+            # Duplicate train keys injected into app.trains must not crash sidebar Treeview
+            app.trains = [tr_first, tr_first, tr_second]
+            app._refresh_sidebar(now=now)
+            self.assertEqual(set(app.train_tree.get_children()), {"red:801", "red:802"})
+            self.assertIn("(2)", app.sidebar_panel.train_count_lbl.cget("text"))
+
+            # Worker error tuples with exc_info & malformed ok payloads must not crash _drain_results
+            gen = app._mode_generation
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError as exc:
+                app._result_queue.put((gen, "err", (exc, (type(exc), exc, exc.__traceback__))))
+            app._result_queue.put((gen, "ok", "not-a-fetch-result"))
+            app._drain_results(now=now)
+            self.assertTrue(app.status_is_error)
+            self.assertIn("boom", app.status_message)
+
+            # Per-mode fetch lock blocks overlapping worker launches
+            self.assertTrue(app._sim_fetch_lock.acquire(blocking=False))
+            try:
+                app._in_flight_generation = None
+                app._trigger_fetch(manual=True)
+                self.assertFalse(app._fetch_in_flight)
+            finally:
+                app._sim_fetch_lock.release()
         finally:
             app.destroy()
