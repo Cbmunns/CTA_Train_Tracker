@@ -4,7 +4,7 @@ See ``cta_network.py`` for static lines/stations/track definitions and
 ``cta_geometry.py`` for corridor lane packing, snapping, and distance helpers.
 """
 
-from cta_geometry import (
+from engine.cta_geometry import (
     AT_STATION_MILES,
     MOVEMENT_EPS_DEG,
     RoundedPolyline,
@@ -26,7 +26,7 @@ from cta_geometry import (
     snap_to_line_track,
     validate_map_data,
 )
-from cta_network import (
+from engine.cta_network import (
     ALL_ROUTE_CODES,
     CHICAGO_RIVER_LINES,
     COMPACT_STATION_NAMES,

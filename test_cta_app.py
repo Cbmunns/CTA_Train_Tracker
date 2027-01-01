@@ -18,8 +18,9 @@ import unittest
 
 
 def load_tests(loader: unittest.TestLoader, _tests: unittest.TestSuite, _pattern: str) -> unittest.TestSuite:
-    tests_dir = Path(__file__).resolve().parent / "tests"
-    return loader.discover(start_dir=str(tests_dir), pattern="test_*.py")
+    root = Path(__file__).resolve().parent
+    tests_dir = root / "tests"
+    return loader.discover(start_dir=str(tests_dir), pattern="test_*.py", top_level_dir=str(root))
 
 
 if __name__ == "__main__":

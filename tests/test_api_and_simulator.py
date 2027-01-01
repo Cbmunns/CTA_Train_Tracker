@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 from urllib.error import HTTPError
 
-from cta_api import (
+from backend.cta_api import (
     CTAAPIError,
     CTATrainClient,
     CredentialsError,
@@ -23,10 +23,10 @@ from cta_api import (
     parse_positions_response,
     train_key,
 )
-from cta_data import ALL_ROUTE_CODES, CTA_LINES
-from cta_rate_limiter import RateLimiter
-from cta_simulator import CTATrainSimulator
-from cta_time import CHICAGO_TZ
+from engine.cta_data import ALL_ROUTE_CODES, CTA_LINES
+from backend.cta_rate_limiter import RateLimiter
+from backend.cta_simulator import CTATrainSimulator
+from backend.cta_time import CHICAGO_TZ
 from tests._helpers import FakeClock, RecordingTransport
 
 
@@ -327,7 +327,7 @@ class TestParserAndSimulator(unittest.TestCase):
             HTTPError(secret_url, 503, f"Unavailable ({secret_url})", hdrs=None, fp=None),
         ):
             with self.subTest(exc=type(exc).__name__):
-                with mock.patch("cta_api.urlopen", side_effect=exc):
+                with mock.patch("backend.cta_api.urlopen", side_effect=exc):
                     with self.assertRaises(CTAAPIError) as ctx:
                         default_http_transport(secret_url, timeout=2.0)
                 self.assertNotIn("TOP_SECRET_777", str(ctx.exception))

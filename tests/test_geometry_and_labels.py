@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import unittest
 
-import cta_config
-import cta_internals_config
-from cta_api import parse_positions_response
-from cta_data import (
+from config import cta_config, cta_internals_config
+from backend.cta_api import parse_positions_response
+from engine.cta_data import (
     ALL_ROUTE_CODES,
     DISPLAY_COORDS,
     GLOBAL_LANE_ORDER,
@@ -27,7 +26,7 @@ from cta_data import (
     snap_to_line_track,
     validate_map_data,
 )
-from cta_labels import (
+from engine.cta_labels import (
     MAX_LEADER_REACH_PX,
     StationLabelInput,
     box_overlap_area,
@@ -39,14 +38,14 @@ from cta_labels import (
     segment_intersects_rect,
     select_labeled_stations,
 )
-from cta_renderer import (
+from frontend.cta_renderer import (
     compute_train_radius,
     find_overlapping_same_line_indices,
     format_center_age_counter,
     right_half_circle_arc_start,
     right_side_unit_vector,
 )
-from cta_simulator import CTATrainSimulator
+from backend.cta_simulator import CTATrainSimulator
 
 
 class TestGeometryAndLabels(unittest.TestCase):

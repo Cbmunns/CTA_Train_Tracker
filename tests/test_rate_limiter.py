@@ -9,8 +9,8 @@ import tempfile
 import threading
 import unittest
 
-from cta_api import CTAAPIError, CTATrainClient, RateLimitExceededError
-from cta_rate_limiter import RateLimiter
+from backend.cta_api import CTAAPIError, CTATrainClient, RateLimitExceededError
+from backend.cta_rate_limiter import RateLimiter
 from tests._helpers import FakeClock, RecordingTransport, max_transactions_in_any_60s_window
 
 

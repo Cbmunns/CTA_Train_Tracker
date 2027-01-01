@@ -31,8 +31,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-import cta_config as cfg
-from cta_data import (
+from config import cta_config as cfg
+from engine.cta_data import (
     ALL_ROUTE_CODES,
     CTA_LINES,
     STATION_BY_ID,
@@ -40,21 +40,21 @@ from cta_data import (
     nearest_station,
     snap_to_line_track,
 )
-from cta_logging import get_logger, redact_secrets
-from cta_rate_limiter import (
+from backend.cta_logging import get_logger, redact_secrets
+from backend.cta_rate_limiter import (
     MAX_TX_PER_DAY,
     MAX_TX_PER_MINUTE,
     RateLimitExceededError,
     RateLimiter,
 )
-from cta_time import CHICAGO_TZ, seconds_between
+from backend.cta_time import CHICAGO_TZ, seconds_between
 
 _log = get_logger("api")
 
 API_SPEC_VERSION = "1.1.0"
 
 CTA_POSITIONS_URL = "https://lapi.transitchicago.com/api/1.0/ttpositions.aspx"
-DEFAULT_CREDENTIALS_PATH = Path(__file__).resolve().parent / "credentials.py"
+DEFAULT_CREDENTIALS_PATH = Path(__file__).resolve().parent.parent / "credentials.py"
 DEFAULT_POLL_INTERVAL_SECONDS = 10.0
 MIN_SAFE_POLL_INTERVAL_SECONDS = 2.0  # Guarantees <= 30 tx/min even before burst cap
 DEFAULT_HTTP_TIMEOUT_SECONDS = 10.0

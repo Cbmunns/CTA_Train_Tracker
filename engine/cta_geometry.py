@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from typing import Dict, List, Optional, Tuple
 
-import cta_config as cfg
-import cta_internals_config as icfg
-from cta_network import (
+from config import cta_config as cfg
+from config import cta_internals_config as icfg
+from engine.cta_network import (
     CTA_LINES,
     CTAStation,
     DISPLAY_COORDS,

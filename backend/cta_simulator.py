@@ -14,9 +14,9 @@ import json
 import random
 from typing import Dict, List, Optional, Tuple
 
-import cta_config as cfg
-import cta_internals_config as icfg
-from cta_data import (
+from config import cta_config as cfg
+from config import cta_internals_config as icfg
+from engine.cta_data import (
     ALL_ROUTE_CODES,
     CTAStation,
     LINE_TRACKS,
@@ -24,7 +24,7 @@ from cta_data import (
     bearing_degrees,
     haversine_miles,
 )
-from cta_time import chicago_now, ensure_chicago_tz, seconds_between
+from backend.cta_time import chicago_now, ensure_chicago_tz, seconds_between
 
 _DEFAULT_TRAINS_PER_LINE = cfg.SIM_DEFAULT_TRAINS_PER_LINE
 _RUN_START_BY_LINE = cfg.SIM_RUN_START_BY_LINE

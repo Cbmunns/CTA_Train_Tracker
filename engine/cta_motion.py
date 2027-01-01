@@ -23,17 +23,17 @@ from datetime import datetime, timedelta
 import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-import cta_config as cfg
-import cta_internals_config as icfg
-from cta_api import TrainPosition, train_key
-from cta_geometry import (
+from config import cta_config as cfg
+from config import cta_internals_config as icfg
+from backend.cta_api import TrainPosition, train_key
+from engine.cta_geometry import (
     bearing_degrees,
     haversine_miles,
     infer_track_direction_sign,
     match_train_to_real_segment,
 )
-from cta_network import LINE_TRACKS, STATION_BY_ID
-from cta_time import ensure_chicago_tz, seconds_between
+from engine.cta_network import LINE_TRACKS, STATION_BY_ID
+from backend.cta_time import ensure_chicago_tz, seconds_between
 
 # ---------------------------------------------------------------------------
 # Derived Unit-Conversion & Compatibility Aliases (sourced from cfg / icfg)

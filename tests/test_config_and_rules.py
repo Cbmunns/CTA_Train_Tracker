@@ -9,22 +9,21 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import cta_config
-import cta_internals_config
-from cta_api import (
+from config import cta_config, cta_internals_config
+from backend.cta_api import (
     API_SPEC_VERSION,
     DEFAULT_POLL_INTERVAL_SECONDS,
     MIN_SAFE_POLL_INTERVAL_SECONDS,
 )
-from cta_logging import RedactingFilter, RedactingFormatter, configure_logging, redact_secrets
-from cta_rate_limiter import (
+from backend.cta_logging import RedactingFilter, RedactingFormatter, configure_logging, redact_secrets
+from backend.cta_rate_limiter import (
     MAX_TX_PER_DAY,
     MAX_TX_PER_MINUTE,
     RATE_LIMIT_SPEC_VERSION,
     RateLimiter,
     WINDOW_SECONDS,
 )
-from cta_time import CHICAGO_TZ, _USCentralFallbackTz, chicago_now, ensure_chicago_tz, seconds_between
+from backend.cta_time import CHICAGO_TZ, _USCentralFallbackTz, chicago_now, ensure_chicago_tz, seconds_between
 
 # Parity lock: must match production constants in cta_rate_limiter.py & cta_api.py.
 EXPECTED_RATE_LIMIT_SPEC_VERSION = "1.0.0"
@@ -100,7 +99,7 @@ class TestCentralizedConfigAndRules(unittest.TestCase):
                         imported_modules.add(alias.name.split(".")[0])
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imported_modules.add(node.module.split(".")[0])
-            for forbidden_mod in ("urllib", "credentials", "cta_api", "cta_rate_limiter"):
+            for forbidden_mod in ("urllib", "credentials", "cta_api", "cta_rate_limiter", "backend"):
                 self.assertNotIn(forbidden_mod, imported_modules)
 
         # High-level and low-level config files should have disjoint constant names.
@@ -109,18 +108,14 @@ class TestCentralizedConfigAndRules(unittest.TestCase):
         self.assertEqual(high_names & low_names, set(), "Duplicate constants across high/low config files")
 
         # Hard rate limiter must remain completely decoupled from both config files.
-        rl_src = (_PROJECT_ROOT / "cta_rate_limiter.py").read_text(encoding="utf-8")
+        rl_src = (_PROJECT_ROOT / "backend" / "cta_rate_limiter.py").read_text(encoding="utf-8")
         self.assertNotIn("cta_config", rl_src)
         self.assertNotIn("cta_internals_config", rl_src)
 
     def test_all_modules_reference_centralized_config_values(self) -> None:
-        import cta_geometry
-        import cta_labels
-        import cta_map_app
-        import cta_motion
-        import cta_network
-        import cta_simulator
-        import cta_widgets
+        from backend import cta_simulator
+        from engine import cta_geometry, cta_labels, cta_motion, cta_network
+        from frontend import cta_map_app, cta_widgets
 
         # Spatial & map bounds parity (high-level + low-level)
         self.assertEqual(cta_geometry.AT_STATION_MILES, cta_config.AT_STATION_MILES)
@@ -170,8 +165,8 @@ class TestCentralizedConfigAndRules(unittest.TestCase):
         self.assertIs(cta_simulator._RUN_START_BY_LINE, cta_config.SIM_RUN_START_BY_LINE)
 
     def test_rules_and_definitions_doc_covers_all_core_functions(self) -> None:
-        rules_path = _PROJECT_ROOT / "rules_and_definitions.md"
-        self.assertTrue(rules_path.exists(), "rules_and_definitions.md must exist")
+        rules_path = _PROJECT_ROOT / "docs" / "rules_and_definitions.md"
+        self.assertTrue(rules_path.exists(), "docs/rules_and_definitions.md must exist")
         text = rules_path.read_text(encoding="utf-8")
         for section in (
             "## 1. API Access, Credentials & Hard Rate Limiting",

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import re
 from typing import Dict, List, Tuple
 
-import cta_config as cfg
+from config import cta_config as cfg
 
 # Re-exported high-level config symbols for backwards compatibility via cta_data.py
 LINE_LABEL_TEXT_COLOR = cfg.LINE_LABEL_TEXT_COLOR

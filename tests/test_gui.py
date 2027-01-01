@@ -8,10 +8,10 @@ import time
 import unittest
 from typing import List
 
-from cta_api import FetchResult, parse_positions_response
-from cta_data import LOOP_ONE_WAY_ARROWS, STATION_BY_ID, get_display_latlon
-from cta_labels import MAX_LEADER_REACH_PX, box_overlap_area, segment_intersects_rect
-from cta_map_app import (
+from backend.cta_api import FetchResult, parse_positions_response
+from engine.cta_data import LOOP_ONE_WAY_ARROWS, STATION_BY_ID, get_display_latlon
+from engine.cta_labels import MAX_LEADER_REACH_PX, box_overlap_area, segment_intersects_rect
+from frontend.cta_map_app import (
     ARROW_SIZE_SCALE,
     COLOR_AGING,
     COLOR_BUNCHING,
@@ -26,9 +26,9 @@ from cta_map_app import (
     TRAIN_COUNTER_MIN_ZOOM,
     compute_train_radius,
 )
-from cta_motion import SmoothMotionResult
-from cta_simulator import CTATrainSimulator
-from cta_time import chicago_now
+from engine.cta_motion import SmoothMotionResult
+from backend.cta_simulator import CTATrainSimulator
+from backend.cta_time import chicago_now
 from tests._helpers import make_red_train
 
 

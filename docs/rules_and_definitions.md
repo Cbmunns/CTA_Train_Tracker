@@ -1,11 +1,11 @@
 # Chicago CTA 'L' Active Train Map — Rules & Definitions
 
-*Authoritative operational rules & invariants by core function. User-tweakable settings live in [cta_config.py](cta_config.py); low-level solver constants live in [cta_internals_config.py](cta_internals_config.py). Credentials (`credentials.py`) and hard quota/transport mechanics (`cta_rate_limiter.py`, `cta_api.py`) are strictly excluded from both.*
+*Authoritative operational rules & invariants by core function. User-tweakable settings live in [config/cta_config.py](../config/cta_config.py); low-level solver constants live in [config/cta_internals_config.py](../config/cta_internals_config.py). Credentials (`credentials.py` at repo root) and hard quota/transport mechanics (`backend/cta_rate_limiter.py`, `backend/cta_api.py`) are strictly excluded from both.*
 
 ---
 
 ## 1. API Access, Credentials & Hard Rate Limiting
-**Modules:** `cta_rate_limiter.py`, `cta_api.py`, `credentials.py` (gitignored)
+**Modules:** `backend/cta_rate_limiter.py`, `backend/cta_api.py`, `credentials.py` (gitignored at repo root)
 
 - **Caps:** `MAX_TX_PER_MINUTE = 30` over a rolling `WINDOW_SECONDS = 60.0` **monotonic** window; `MAX_TX_PER_DAY = 50,000` per UTC day persisted atomically via PID-scoped `.tmp` + `replace()` in `.cta_rate_state.json` (cleaning up `.tmp` on `OSError`).
 - **Single-Call Batching:** All 8 lines (`red,blue,brn,g,org,p,pink,y`) fetch in **1** `ttpositions.aspx?outputType=JSON` call per poll; UI poll interval clamps `>= MIN_SAFE_POLL_INTERVAL_SECONDS` (`2.0s`), with a UI `Poll` slider adjustable in `1s` increments across `2–10s` (never overriding active rate-limit backoff).
@@ -14,7 +14,7 @@
 - **Spec Lock:** `RATE_LIMIT_SPEC_VERSION` (`"1.0.0"`) and `API_SPEC_VERSION` (`"1.1.0"`) stay synchronized with `tests/test_config_and_rules.py`.
 
 ## 2. Data Ingestion, Live Filtering & Movement Tracking
-**Modules:** `cta_api.py`, `cta_time.py`, `cta_logging.py`, `cta_simulator.py`, `cta_bunching.py`, `cta_map_app.py`
+**Modules:** `backend/cta_api.py`, `backend/cta_time.py`, `backend/cta_logging.py`, `backend/cta_simulator.py`, `engine/cta_bunching.py`, `frontend/cta_map_app.py`
 
 - **Canonical Key:** `train_key = "<route_code>:<run_number>"`.
 - **Live-Only Exclusion:** Drop any item with truthy `isSch`/`issch`/`isScheduled`/`is_scheduled` (`1`/`true`/`yes`) or `"sched"` in `flags`; count drops in `skipped_scheduled_count`.
@@ -24,7 +24,7 @@
 - **Simulator Parity:** `CTATrainSimulator` emits exact CTA `ttpositions.aspx` JSON (with Appendix C `trDr` and `isSch="0"`).
 
 ## 3. Network Topology, Corridor Geometry & Projection
-**Modules:** `cta_network.py`, `cta_geometry.py`, `cta_data.py`
+**Modules:** `engine/cta_network.py`, `engine/cta_geometry.py`, `engine/cta_data.py`
 
 - **At-Station Radius:** A train is **at** a station when track distance to that station node is `<= AT_STATION_MILES` (`0.02 mi`).
 - **Geographic Fidelity:** True WGS84 `STATIONS` coords drive Haversine math & GPS snapping; schematic `DISPLAY_COORDS` stay within `MAX_DISPLAY_COORD_DRIFT_DEG` (`0.015°`).
@@ -32,7 +32,7 @@
 - **Non-Crossing Lanes & Y-Merges:** Loop inner→outer `("pink","org","g","p","brn")`; outside `GLOBAL_LANE_ORDER = ("y","brn","pink","p","red","org","g","blue")`; fixed columns on North Main, Roosevelt, and Wells/SE/Lake West stems; forced east normal on `(_SE_BEND, _ROOS_N)`. `Y_MERGE_DRAW_SLICE` trims canvas strokes while retaining full hub sequences for 1:1 train projection. `validate_map_data()` guards topology invariants.
 
 ## 4. Smooth Mode Kinematics Engine
-**Module:** `cta_motion.py` (driven by `cta_map_app.py`)
+**Module:** `engine/cta_motion.py` (driven by `frontend/cta_map_app.py`)
 
 - **Zero Extra API Calls & Persistence:** Pure client-side (~60 fps Smooth / 1 Hz Realtime background `advance_by()` sub-steps `<= MAX_DT_SECONDS = 0.25s`). Polls always sync `SmoothMotionController`; toggling Realtime ↔ Smooth switches only the display without resetting or recalculating positions, velocities, gates, or movement history (only Live ↔ Simulation resets it).
 - **Rule 1 — Strict Symmetric Station Gate:** Never pass a station until last-moved real GPS is strictly `> AT_STATION_MILES` (`0.02 mi`) past it (checked symmetrically on both edge endpoints; immune to premature `next_station_id` jumps and repeated Loop hub IDs). Reaching the gate decelerates linearly (`<= 2.8 mph/s`, `BRAKE_SAFETY_FACTOR = 0.88`) to `0.0 mph` (`Holding`).
@@ -43,14 +43,14 @@
   - Within `±0.25 mi`: catch up up to `55 mph` (`-0.25..-0.005 mi`); trim down toward `12 mph` (`0.75×` past `+0.12 mi`) when ahead with active ETA; hard-reset only on route/seg/dir change or jump `> 3.5 mi`.
 
 ## 5. Real-GPS Bunching Detection & Event Logging
-**Modules:** `cta_bunching.py`, `cta_geometry.py`, `cta_renderer.py`, `cta_sidebar.py`, `cta_map_app.py`
+**Modules:** `engine/cta_bunching.py`, `engine/cta_geometry.py`, `frontend/cta_renderer.py`, `frontend/cta_sidebar.py`, `frontend/cta_map_app.py`
 
 - **Definition:** 2+ live trains on the same line and **same authoritative direction** on the same directed edge `(route, from_id, to_id)` (including within `±0.02 mi` of either endpoint). Evaluated once per poll strictly from real GPS (Smooth-independent).
 - **Guards:** Opposite-direction trains never bunch (uses `infer_track_direction_sign()` + `(tr_dr, next_station_id)` cache key). Reverse adjacency onto one-way Loop edges is forbidden. Suppress departing `(u, v)` when all participating trains are confined to `u` (`<= 0.02 mi`) and already bunched on incoming `(prev, u)`.
 - **Hysteresis & UI:** Edge-triggered counters (`edge_counts`, consecutive forward/rear `train_pair_counts`) increment once per inactive→active transition until the edge clears (`< 2` trains). Render neon yellow (`COLOR_BUNCHING`) **below** `station_node` items with an outward pointer arrow **above** station nodes; `Bunching: Off` hides visuals only; `Bunching Log` clicks re-enable hidden lines, refresh sidebar, zoom `>= 5.0`, and center on schematic display coords.
 
 ## 6. Station Labeling & Obstacle-Free Train Callouts
-**Modules:** `cta_labels.py`, `cta_renderer.py`, `cta_map_app.py`
+**Modules:** `engine/cta_labels.py`, `frontend/cta_renderer.py`, `frontend/cta_map_app.py`
 
 - **White Map Style:** `#FFFFFF` canvas, `#EAF4FB` Lake, `#D5EAF7` River.
 - **Station Label Modes:** `Auto` (`<1.5` terminals; `<2.6` +transfers; `<4.5` +stops `>=45 px` apart; `>=4.5` all), `All` (all non-colliding stops, reporting hidden count in hint), `Off` (hover previews, click toggles persistent pins across mode changes, `Clear Pins` resets).
@@ -58,14 +58,14 @@
 - **Train Callouts:** Highlight-only with deterministic priority **hovered > selected**. `choose_callout_box()` stays inside viewport and avoids nodes, labels, pins, **same-color tracks**, and **same-color trains** (dashed leader when displaced `> 6 px`).
 
 ## 7. Train Visuals, Sidebar Classification & UI Rendering
-**Modules:** `cta_renderer.py`, `cta_sidebar.py`, `cta_widgets.py`, `cta_map_app.py`
+**Modules:** `frontend/cta_renderer.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py`, `frontend/cta_map_app.py`
 
 - **Age & Due:** Last-moved age: Fresh `<45s` Green, Aging `45–89s` Yellow, Stale `>=90s` Red. `Due` = `is_approaching` or ETA `<= 30s`.
 - **Markers:** Full circles `1.25×`; overlapping same-line trains render `1.5×` right-side half-circles; direction arrows `1.5×` colored G/Y/R from last-moved age; in-dot last-moved counter at `zoom >= 2.2` (`<1000s` or `Xm`). Outer ring priority: `selected/hovered > holding (dashed amber) > delayed (purple)`.
 - **Sidebar & Performance:** 7 sortable columns (`Run`, `Line`, `Direction / Dest`, `Nearest Sta`, `Next Sta & ETA`, `Due`, `Age`); row tag priority `delayed > stale > aging > fresh` (`Due` never overrides row color); skip refreshes while collapsed. Two-layer canvas (cached static + dynamic redraw), `canvas.move("all", dx, dy)` drag pan, resilient `try/finally` `_tick_loop`, and full `after()` cleanup in `destroy()`.
 
 ## 8. Configuration Governance, Privacy & Test Parity
-**Modules:** `cta_config.py`, `cta_internals_config.py`, `tests/`, `test_cta_app.py`, `local_env.md`, `.gitignore`
+**Modules:** `config/cta_config.py`, `config/cta_internals_config.py`, `tests/`, `test_cta_app.py`, `local_env.md`, `.gitignore`
 
 - **Two-Tier Single Source of Truth:** User-tweakable values in `cta_config.py`, engine constants in `cta_internals_config.py` (module-qualified `cfg`/`icfg`, strictly excluding credentials & hard quota mechanics).
 - **Zero Dependencies & Privacy:** 100% stdlib + `tkinter`; no usernames, local paths, or secrets in tracked files.

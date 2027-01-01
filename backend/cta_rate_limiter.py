@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Callable, Deque, List, Optional
 
-from cta_logging import get_logger
+from backend.cta_logging import get_logger
 
 _log = get_logger("rate_limiter")
 
@@ -44,7 +44,7 @@ MAX_TX_PER_DAY = 50_000
 # the sliding window itself remains the primary hard enforcement mechanism.
 DEFAULT_MIN_INTERVAL_SECONDS = 0.0
 
-DEFAULT_STATE_FILE = Path(__file__).resolve().parent / ".cta_rate_state.json"
+DEFAULT_STATE_FILE = Path(__file__).resolve().parent.parent / ".cta_rate_state.json"
 
 
 class RateLimitExceededError(RuntimeError):

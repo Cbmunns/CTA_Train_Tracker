@@ -8,11 +8,11 @@ import tkinter as tk
 from tkinter import font as tkfont
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-import cta_config as cfg
-import cta_internals_config as icfg
-from cta_api import TrainPosition, format_age_timer, format_arrival_countdown, train_key
-from cta_bunching import age_color
-from cta_data import (
+from config import cta_config as cfg
+from config import cta_internals_config as icfg
+from backend.cta_api import TrainPosition, format_age_timer, format_arrival_countdown, train_key
+from engine.cta_bunching import age_color
+from engine.cta_data import (
     CHICAGO_RIVER_LINES,
     CTA_LINES,
     DISPLAY_TRACK_SEQUENCES,
@@ -31,13 +31,13 @@ from cta_data import (
     get_real_edge_display_points,
     project_train_to_screen_lane,
 )
-from cta_labels import (
+from engine.cta_labels import (
     LabelLayoutResult,
     StationLabelInput,
     choose_callout_box,
     compute_station_label_layout,
 )
-from cta_motion import SmoothMotionResult, format_smooth_offset
+from engine.cta_motion import SmoothMotionResult, format_smooth_offset
 
 
 # ---------------------------------------------------------------------------

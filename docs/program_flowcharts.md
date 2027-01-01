@@ -4,13 +4,13 @@
 
 | # | Subsystem | Modules | Core Responsibility |
 |---|---|---|---|
-| 1 | Startup & Event Loop | `cta_map_app.py`, `cta_time.py`, `cta_logging.py` | CLI, Chicago tz, redacted logging, `_mode_generation` + single-flight locks, resilient `16 ms`/`1000 ms` loop |
-| 2 | Hard Rate Limiter | `cta_rate_limiter.py` | Monotonic `<= 30 tx/min`, atomic UTC `<= 50k tx/day` |
-| 3 | API Client & Simulator | `cta_api.py`, `cta_simulator.py` | Pre-quota checks, sanitized HTTP/sim transport, live-only/finite/dedup parser |
-| 4 | Corridor Geometry | `cta_geometry.py`, `cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `infer_track_direction_sign()`, projection |
-| 5 | Smooth Kinematics | `cta_motion.py` | Persistent background tracking, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates, `+0.05 mi` anti-pass |
-| 6 | Labels & Callouts | `cta_labels.py` | Progressive zoom tiers, 64 px collision grids, 45° E/W labels, same-color callout avoidance |
-| 7 | Rendering, Bunching & UI | `cta_renderer.py`, `cta_bunching.py`, `cta_sidebar.py`, `cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select callouts, 7-col sidebar |
+| 1 | Startup & Event Loop | `frontend/cta_map_app.py`, `backend/cta_time.py`, `backend/cta_logging.py` | CLI, `2–10s` Poll slider, Chicago tz, redacted logging, `_mode_generation` + single-flight locks, resilient `16 ms`/`1000 ms` loop |
+| 2 | Hard Rate Limiter | `backend/cta_rate_limiter.py` | Monotonic `<= 30 tx/min`, atomic UTC `<= 50k tx/day` |
+| 3 | API Client & Simulator | `backend/cta_api.py`, `backend/cta_simulator.py` | Pre-quota checks, sanitized HTTP/sim transport, live-only/finite/dedup parser |
+| 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `infer_track_direction_sign()`, projection |
+| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates, `+0.05 mi` anti-pass |
+| 6 | Labels & Callouts | `engine/cta_labels.py` | Progressive zoom tiers, 64 px collision grids, 45° E/W labels, same-color callout avoidance |
+| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select callouts, 7-col sidebar |
 
 ---
 

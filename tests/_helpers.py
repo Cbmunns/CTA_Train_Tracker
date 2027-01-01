@@ -6,10 +6,10 @@ from datetime import datetime
 import threading
 from typing import List, Optional
 
-from cta_api import TrainPosition
-from cta_data import STATION_BY_ID
-from cta_simulator import CTATrainSimulator
-from cta_time import ensure_chicago_tz
+from backend.cta_api import TrainPosition
+from engine.cta_data import STATION_BY_ID
+from backend.cta_simulator import CTATrainSimulator
+from backend.cta_time import ensure_chicago_tz
 
 
 class FakeClock:

@@ -7,10 +7,10 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-import cta_config as cfg
-import cta_internals_config as icfg
-from cta_api import TrainPosition, format_age_timer, format_arrival_countdown, train_key
-from cta_bunching import (
+from config import cta_config as cfg
+from config import cta_internals_config as icfg
+from backend.cta_api import TrainPosition, format_age_timer, format_arrival_countdown, train_key
+from engine.cta_bunching import (
     BunchingTracker,
     DirectedEdge,
     classify_train_tag,
@@ -19,9 +19,9 @@ from cta_bunching import (
     is_train_due,
     train_sort_key,
 )
-from cta_data import CTA_LINES
-from cta_motion import SmoothMotionResult, format_smooth_offset
-from cta_widgets import build_sidebar_key_table
+from engine.cta_data import CTA_LINES
+from engine.cta_motion import SmoothMotionResult, format_smooth_offset
+from frontend.cta_widgets import build_sidebar_key_table
 
 
 class ActiveTrainsSidebar:

@@ -17,9 +17,9 @@ from dataclasses import dataclass
 import math
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-import cta_config as cfg
-import cta_internals_config as icfg
-from cta_network import (
+from config import cta_config as cfg
+from config import cta_internals_config as icfg
+from engine.cta_network import (
     ALL_ROUTE_CODES,
     DISPLAY_TRACK_SEQUENCES,
     LOOP_LABEL_SIDE,

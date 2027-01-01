@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 
-import cta_config as cfg
+from config import cta_config as cfg
 
 # Backwards-compatible status color re-exports sourced from cta_config.py
 COLOR_FRESH = cfg.COLOR_FRESH
