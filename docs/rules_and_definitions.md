@@ -62,7 +62,7 @@
 
 - **Age & Due:** Last-moved age: Fresh `<45s` Green, Aging `45–89s` Yellow, Stale `>=90s` Red. `Due` = `is_approaching` or ETA `<= 30s`.
 - **Markers:** Full circles `1.25×`; overlapping same-line trains render `1.5×` right-side half-circles; direction arrows `1.5×` colored G/Y/R from last-moved age; in-dot last-moved counter at `zoom >= 2.2` (`<1000s` or `Xm`). Outer ring priority: `selected/hovered > holding (dashed amber) > delayed (purple)`.
-- **Sidebar & Performance:** 7 sortable columns (`Run`, `Line`, `Direction / Dest`, `Nearest Sta`, `Next Sta & ETA`, `Due`, `Age`); row tag priority `delayed > stale > aging > fresh` (`Due` never overrides row color); skip refreshes while collapsed. Two-layer canvas (cached static + dynamic redraw), `canvas.move("all", dx, dy)` drag pan, resilient `try/finally` `_tick_loop`, and full `after()` cleanup in `destroy()`.
+- **Sidebar & Performance:** 8 sortable columns (`Run`, `Line`, `Direction / Dest`, `Nearest Sta`, `Next Sta`, `ETA`, `Due`, `Age`) that auto-size to header/cell text width (manual separator drag disables auto-size until `Reset Cols` is clicked); row tag priority `delayed > stale > aging > fresh` (`Due` never overrides row color); skip refreshes while collapsed. Two-layer canvas (cached static + dynamic redraw), `canvas.move("all", dx, dy)` drag pan, resilient `try/finally` `_tick_loop`, and full `after()` cleanup in `destroy()`.
 
 ## 8. Configuration Governance, Privacy & Test Parity
 **Modules:** `config/cta_config.py`, `config/cta_internals_config.py`, `tests/`, `test_cta_app.py`, `local_env.md`, `.gitignore`

@@ -107,7 +107,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.trains = parse_positions_response(sim.build_ctatt_json()).trains
             self.assertGreater(len(app.trains), 10)
 
-            for col in ("run", "line", "dir", "nearest", "next_arr", "due", "age"):
+            for col in ("run", "line", "dir", "nearest", "next_sta", "eta", "due", "age"):
                 app._sort_by_column(col)
                 self.assertEqual(app._sort_column, col)
                 self.assertFalse(app._sort_reverse)
@@ -408,7 +408,10 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app._sort_reverse = False
             app._refresh_sidebar()
             self.assertEqual(list(app.train_tree.get_children()), ["red:801", "red:805"])
-            self.assertEqual(app.train_tree.item("red:801", "values")[5], "Due")
+            row_vals = app.train_tree.item("red:801", "values")
+            self.assertEqual(row_vals[4], "47th (Red)")
+            self.assertIn("Due", row_vals[5])
+            self.assertEqual(row_vals[6], "Due")
             self.assertEqual(app.train_tree.item("red:801", "tags"), ("stale",))
             self.assertEqual(app.train_tree.item("red:805", "tags"), ("fresh",))
 
@@ -628,5 +631,62 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app._rate_limit_until_mono = backoff
             app.set_poll_interval(2)
             self.assertGreaterEqual(app.next_poll_at, backoff)
+        finally:
+            app.destroy()
+
+    def test_sidebar_column_auto_width_manual_override_and_reset(self) -> None:
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.update()
+
+            sb = app.sidebar_panel
+            self.assertTrue(sb.auto_size_columns)
+            self.assertEqual(str(sb.reset_cols_btn["state"]), "disabled")
+
+            now = chicago_now()
+            s_sox = STATION_BY_ID["40190"]
+            tr_short = make_red_train(s_sox.lat, s_sox.lon, "41230", now, now + timedelta(seconds=20), run_number="801")
+            tr_long = replace(
+                tr_short,
+                run_number="802",
+                direction_label="Southbound Express Toward 95th/Dan Ryan Terminal",
+                nearest_station_name="Harold Washington Library-State/Van Buren",
+            )
+
+            # Auto-size widens columns to fit longer text
+            app.trains = [tr_short]
+            app._refresh_sidebar(now=now)
+            w_dir_short = int(app.train_tree.column("dir", "width"))
+            w_near_short = int(app.train_tree.column("nearest", "width"))
+
+            app.trains = [tr_short, tr_long]
+            app._refresh_sidebar(now=now)
+            w_dir_long = int(app.train_tree.column("dir", "width"))
+            w_near_long = int(app.train_tree.column("nearest", "width"))
+            self.assertGreater(w_dir_long, w_dir_short + 30)
+            self.assertGreater(w_near_long, w_near_short + 30)
+
+            # Simulated manual separator drag disables auto-size and enables Reset Cols button
+            sb._dragging_separator = True
+            sb._resize_drag_widths = sb._current_column_widths()
+            manual_w = 111
+            app.train_tree.column("dir", width=manual_w)
+            sb._on_tree_drag_motion(None)
+            sb._on_tree_button_release(None)
+
+            self.assertFalse(sb.auto_size_columns)
+            self.assertEqual(str(sb.reset_cols_btn["state"]), "normal")
+
+            # Subsequent refreshes must preserve the user's manual width
+            app._refresh_sidebar(now=now)
+            self.assertEqual(int(app.train_tree.column("dir", "width")), manual_w)
+
+            # Clicking Reset Cols restores auto-sizing and re-fits to text width
+            sb.reset_cols_btn.invoke()
+            self.assertTrue(sb.auto_size_columns)
+            self.assertEqual(str(sb.reset_cols_btn["state"]), "disabled")
+            self.assertEqual(int(app.train_tree.column("dir", "width")), w_dir_long)
         finally:
             app.destroy()

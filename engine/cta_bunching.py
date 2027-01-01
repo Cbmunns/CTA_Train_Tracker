@@ -80,7 +80,9 @@ def train_sort_key(
         return (tr.direction_label.lower(), tr.line_name.lower(), tr.run_number.zfill(4))
     if col == "nearest":
         return (tr.nearest_station_name.lower(), tr.nearest_station_miles, tr.run_number.zfill(4))
-    if col == "next_arr":
+    if col == "next_sta":
+        return (tr.next_station_name.lower(), tr.line_name.lower(), tr.run_number.zfill(4))
+    if col in {"eta", "next_arr"}:
         if tr.arrival_time is not None:
             eta = seconds_between(tr.arrival_time, now)
         elif tr.is_approaching:

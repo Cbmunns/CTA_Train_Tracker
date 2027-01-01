@@ -80,9 +80,13 @@ class TestBunchingAndMovementPure(unittest.TestCase):
         self.assertFalse(is_train_due(t_fresh, now))
         self.assertTrue(is_train_due(t_due, now))
 
-        # Run sorts numerically (801 < 805); Due sorts Due before non-Due
+        # Run sorts numerically (801 < 805); Due/ETA sort earlier arrival first; Next Sta sorts alphabetically
         self.assertLess(train_sort_key(t_due, "run", now, now), train_sort_key(t_fresh, "run", now, now))
         self.assertLess(train_sort_key(t_due, "due", now, now), train_sort_key(t_fresh, "due", now, now))
+        self.assertLess(train_sort_key(t_due, "eta", now, now), train_sort_key(t_fresh, "eta", now, now))
+        t_alpha = replace(t_fresh, next_station_name="Addison")
+        t_beta = replace(t_due, next_station_name="Howard")
+        self.assertLess(train_sort_key(t_alpha, "next_sta", now, now), train_sort_key(t_beta, "next_sta", now, now))
 
     def test_bunching_rules_adjacency_anti_double_count_and_direction_guards(self) -> None:
         e_idx = LINE_TRACKS["red"][0].index("40190")

@@ -10,7 +10,7 @@
 | 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `infer_track_direction_sign()`, projection |
 | 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates, `+0.05 mi` anti-pass |
 | 6 | Labels & Callouts | `engine/cta_labels.py` | Progressive zoom tiers, 64 px collision grids, 45° E/W labels, same-color callout avoidance |
-| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select callouts, 7-col sidebar |
+| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select callouts, 8-col auto-sizing sidebar |
 
 ---
 
@@ -143,6 +143,6 @@ flowchart TD
     end
 
     subgraph Sidebar["ActiveTrainsSidebar (skipped when collapsed)"]
-        S1["Filter by line + search, dedup train_key, sort 7 cols (incl. Due & last-moved Age), tag priority delayed>stale>aging>fresh"]
+        S1["Filter by line + search, dedup train_key, sort 8 cols (Next Sta, ETA, Due, Age), auto-size cols, tag delayed>stale>aging>fresh"]
     end
 ```

@@ -221,7 +221,8 @@ SIDEBAR_TREE_COLUMNS: Dict[str, Tuple[str, int]] = {
     "line": ("Line", 50),
     "dir": ("Direction / Dest", 100),
     "nearest": ("Nearest Sta", 90),
-    "next_arr": ("Next Sta & ETA", 132),
+    "next_sta": ("Next Sta", 90),
+    "eta": ("ETA", 100),
     "due": ("Due", 42),
     "age": ("Age", 60),
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -25,7 +26,7 @@ from frontend.cta_widgets import build_sidebar_key_table
 
 
 class ActiveTrainsSidebar:
-    """Collapsible right-side panel with 7-column sortable Active Trains table and detail card."""
+    """Collapsible right-side panel with 8-column sortable Active Trains table and detail card."""
 
     def __init__(
         self,
@@ -42,6 +43,10 @@ class ActiveTrainsSidebar:
         self.visible: bool = True
         self.sort_column: str = "line"
         self.sort_reverse: bool = False
+        self.auto_size_columns: bool = True
+        self._dragging_separator: bool = False
+        self._resize_drag_widths: Dict[str, int] = {}
+        self._last_auto_widths: Dict[str, int] = {}
 
         sb_header = tk.Frame(self.frame, bg=cfg.COLOR_UI_BG, padx=10, pady=8)
         sb_header.pack(fill=tk.X)
@@ -54,7 +59,22 @@ class ActiveTrainsSidebar:
         )
         self.train_count_lbl.pack(side=tk.LEFT)
 
-        ttk.Entry(sb_header, textvariable=self.search_var, width=18).pack(side=tk.RIGHT)
+        self.reset_cols_btn = tk.Button(
+            sb_header,
+            text="Reset Cols",
+            command=self.reset_column_widths,
+            bg=cfg.COLOR_BTN_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            relief=tk.GROOVE,
+            padx=6,
+            pady=1,
+            font=(cfg.UI_FONT_FAMILY, 8),
+            state=tk.DISABLED,
+            cursor="hand2",
+        )
+        self.reset_cols_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        ttk.Entry(sb_header, textvariable=self.search_var, width=14).pack(side=tk.RIGHT)
         self.search_var.trace_add("write", lambda *_: on_search_changed())
         tk.Label(
             sb_header,
@@ -71,17 +91,21 @@ class ActiveTrainsSidebar:
             highlightthickness=1,
         )
         table_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
 
         columns = tuple(cfg.SIDEBAR_TREE_COLUMNS.keys())
         self.train_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         self.tree_headings: Dict[str, Tuple[str, int]] = dict(cfg.SIDEBAR_TREE_COLUMNS)
+        self._cell_font, self._heading_font = self._resolve_tree_fonts()
         for col, (label, width) in self.tree_headings.items():
             self.train_tree.heading(col, text=label, command=lambda c=col: self.sort_by_column(c))
             self.train_tree.column(
                 col,
                 width=width,
+                minwidth=icfg.SIDEBAR_COL_MIN_WIDTH_PX,
                 anchor=tk.CENTER if col == "due" else tk.W,
-                stretch=(col in {"dir", "next_arr"}),
+                stretch=False,
             )
         self.update_sort_headings()
 
@@ -91,10 +115,16 @@ class ActiveTrainsSidebar:
         self.train_tree.tag_configure("delayed", foreground=cfg.COLOR_DELAYED)
 
         vsb = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.train_tree.yview)
-        self.train_tree.configure(yscrollcommand=vsb.set)
-        self.train_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        hsb = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.train_tree.xview)
+        self.train_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.train_tree.grid(row=0, column=0, sticky=tk.NSEW)
+        vsb.grid(row=0, column=1, sticky=tk.NS)
+        hsb.grid(row=1, column=0, sticky=tk.EW)
         self.train_tree.bind("<<TreeviewSelect>>", self._handle_tree_select)
+        self.train_tree.bind("<ButtonPress-1>", self._on_tree_button_press, add="+")
+        self.train_tree.bind("<B1-Motion>", self._on_tree_drag_motion, add="+")
+        self.train_tree.bind("<ButtonRelease-1>", self._on_tree_button_release, add="+")
+        self.auto_fit_columns()
 
         self.detail_card = tk.LabelFrame(
             self.frame,
@@ -118,6 +148,108 @@ class ActiveTrainsSidebar:
         )
         self.detail_text.pack(fill=tk.X)
         build_sidebar_key_table(self.frame)
+
+    def _resolve_tree_fonts(self) -> Tuple[tkfont.Font, tkfont.Font]:
+        style = ttk.Style(self.frame)
+
+        def _get_font(style_name: str, fallback_name: str) -> tkfont.Font:
+            spec = style.lookup(style_name, "font")
+            if spec:
+                try:
+                    return tkfont.nametofont(spec)
+                except tk.TclError:
+                    try:
+                        return tkfont.Font(root=self.frame, font=spec)
+                    except tk.TclError:
+                        pass
+            return tkfont.nametofont(fallback_name)
+
+        return (
+            _get_font("Treeview", "TkDefaultFont"),
+            _get_font("Treeview.Heading", "TkHeadingFont"),
+        )
+
+    def _current_column_widths(self) -> Dict[str, int]:
+        return {col: int(self.train_tree.column(col, "width")) for col in self.tree_headings}
+
+    def _on_tree_button_press(self, event: tk.Event) -> None:
+        if self.train_tree.identify_region(event.x, event.y) == "separator":
+            self._dragging_separator = True
+            self._resize_drag_widths = self._current_column_widths()
+        else:
+            self._dragging_separator = False
+
+    def _on_tree_drag_motion(self, _event: tk.Event) -> None:
+        if not self._dragging_separator:
+            return
+        if self._current_column_widths() != self._resize_drag_widths:
+            self.disable_auto_column_widths()
+
+    def _on_tree_button_release(self, _event: tk.Event) -> None:
+        if not self._dragging_separator:
+            return
+        self._dragging_separator = False
+        if self._current_column_widths() != self._resize_drag_widths:
+            self.disable_auto_column_widths()
+        else:
+            # Check once more after Tk's class binding completes the release.
+            snapshot = dict(self._resize_drag_widths)
+            self.frame.after_idle(lambda: self._check_deferred_resize(snapshot))
+
+    def _check_deferred_resize(self, before: Dict[str, int]) -> None:
+        try:
+            if self.train_tree.winfo_exists() and self._current_column_widths() != before:
+                self.disable_auto_column_widths()
+        except tk.TclError:
+            pass
+
+    def disable_auto_column_widths(self) -> None:
+        """Turn off automatic column sizing after manual user adjustment."""
+        if not self.auto_size_columns:
+            return
+        self.auto_size_columns = False
+        self._last_auto_widths.clear()
+        self.reset_cols_btn.configure(state=tk.NORMAL)
+
+    def reset_column_widths(self) -> None:
+        """Re-enable automatic text-based column sizing and immediately fit columns."""
+        self.auto_size_columns = True
+        self._last_auto_widths.clear()
+        self.reset_cols_btn.configure(state=tk.DISABLED)
+        self.auto_fit_columns()
+
+    def auto_fit_columns(self, rows_values: Optional[Sequence[Tuple[str, ...]]] = None) -> None:
+        """Auto-size every Treeview column to fit its header and visible cell text."""
+        if not self.auto_size_columns:
+            return
+        cols = tuple(self.tree_headings.keys())
+        if rows_values is None:
+            rows_values = [
+                tuple(str(v) for v in self.train_tree.item(iid, "values"))
+                for iid in self.train_tree.get_children()
+            ]
+
+        max_widths: List[int] = [
+            max(
+                icfg.SIDEBAR_COL_MIN_WIDTH_PX,
+                int(self._heading_font.measure(str(self.train_tree.heading(col, "text"))))
+                + icfg.SIDEBAR_COL_HEADER_PAD_PX,
+            )
+            for col in cols
+        ]
+        measure_cell = self._cell_font.measure
+        cell_pad = icfg.SIDEBAR_COL_CELL_PAD_PX
+        for vals in rows_values:
+            for i, text in enumerate(vals):
+                if i < len(max_widths) and text:
+                    w = int(measure_cell(text)) + cell_pad
+                    if w > max_widths[i]:
+                        max_widths[i] = w
+
+        for col, width in zip(cols, max_widths):
+            if self._last_auto_widths.get(col) != width:
+                self.train_tree.column(col, width=width)
+                self._last_auto_widths[col] = width
 
     def _handle_tree_select(self, _event: tk.Event) -> None:
         sel = self.train_tree.selection()
@@ -179,6 +311,7 @@ class ActiveTrainsSidebar:
         current_order = list(self.train_tree.get_children())
         existing = set(current_order)
         seen: Set[str] = set()
+        rendered_rows: List[Tuple[str, ...]] = []
         row_idx = 0
         for tr in visible:
             key = train_key(tr)
@@ -193,10 +326,12 @@ class ActiveTrainsSidebar:
                 CTA_LINES[tr.route_code].short_name,
                 tr.direction_label,
                 tr.nearest_station_name,
-                f"{tr.next_station_name} · {arr_txt}",
+                tr.next_station_name,
+                arr_txt,
                 due_txt,
                 age_txt,
             )
+            rendered_rows.append(values)
             tag = classify_train_tag(tr, now, age_sec)
             if key in existing:
                 self.train_tree.item(key, values=values, tags=(tag,))
@@ -214,6 +349,8 @@ class ActiveTrainsSidebar:
         self.train_count_lbl.configure(text=f"Active Trains ({len(seen)})")
         for old_key in existing - seen:
             self.train_tree.delete(old_key)
+        if self.auto_size_columns:
+            self.auto_fit_columns(rendered_rows)
 
     def update_detail_card(
         self,

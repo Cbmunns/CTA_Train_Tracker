@@ -245,14 +245,17 @@ CALLOUT_TRAIN_OBSTACLE_PAD_PX: float = 8.0
 # 6. UI LAYOUT BOUNDS, ZOOM STEP FACTORS & STARTUP TIMERS
 # =============================================================================
 
-# What:  Minimum window/canvas/sidebar dimensions (px) and Bunching Log popup geometry.
-# Where: cta_map_app.py, cta_sidebar.py.
+# What:  Minimum window/canvas/sidebar dimensions (px), column auto-size pads, and Bunching Log geometry.
+# Where: frontend/cta_map_app.py, frontend/cta_sidebar.py.
 WINDOW_MIN_WIDTH: int = 1080
 WINDOW_MIN_HEIGHT: int = 680
 CANVAS_DEFAULT_WIDTH: int = 860
 CANVAS_DEFAULT_HEIGHT: int = 680
 CANVAS_MIN_WIDTH: int = 620
 SIDEBAR_MIN_WIDTH: int = 400
+SIDEBAR_COL_CELL_PAD_PX: int = 14
+SIDEBAR_COL_HEADER_PAD_PX: int = 20
+SIDEBAR_COL_MIN_WIDTH_PX: int = 36
 BUNCHING_LOG_GEOMETRY: str = "620x460"
 
 # What:  Viewport fit padding (px), zoom multipliers, focus thresholds, and drag-vs-click tolerance (px).
