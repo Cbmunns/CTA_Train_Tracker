@@ -7,6 +7,8 @@ import unittest
 
 from cta_data import STATION_BY_ID
 from cta_motion import (
+    FAR_BEHIND_SPEED_MULTIPLIER,
+    FAR_DELTA_THRESHOLD_MILES,
     LEAD_PASS_BUFFER_MILES,
     MAX_ACCEL_MPH_PER_SEC,
     MAX_TOP_SPEED_MPH,
@@ -57,12 +59,14 @@ class TestSmoothModeMotion(unittest.TestCase):
 
         now = datetime(2026, 12, 28, 20, 0, 0)
         ctrl = SmoothMotionController()
+        # Start within 0.25 mi of Sox-35th so the train reaches the station gate
+        # without tripping the +0.25 mi mid-track stop guardrail first.
         tr = make_red_train(
-            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.02,
-            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.02,
+            lat=s_cermak.lat + (s_sox.lat - s_cermak.lat) * 0.88,
+            lon=s_cermak.lon + (s_sox.lon - s_cermak.lon) * 0.88,
             next_sid="40190",
             prdt=now,
-            arr_t=now + timedelta(seconds=100),
+            arr_t=now + timedelta(seconds=30),
             heading=180.0,
         )
         ctrl.sync_trains([tr], now, initialize_at_eta=False)
@@ -236,6 +240,7 @@ class TestSmoothModeMotion(unittest.TestCase):
         self.assertGreater(max_mph, NORMAL_CRUISE_MPH + 15.0)
         self.assertLess(abs(delta_after), abs(delta_before) * 0.45)
 
+        # > +0.25 mi ahead of true GPS -> decelerates linearly to a complete stop (0.0 mph)
         ctrl2 = SmoothMotionController()
         tr2 = make_red_train(
             lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
@@ -249,8 +254,56 @@ class TestSmoothModeMotion(unittest.TestCase):
         st2.speed_mps = NORMAL_CRUISE_MPH / 3600.0
         for i in range(60):
             r2 = ctrl2.step_all(0.2, now + timedelta(seconds=i * 0.2))["red:801"]
-        self.assertEqual(r2.phase, "Padding")
-        self.assertLess(r2.speed_mph, MIN_CRUISE_MPH)
+        self.assertEqual(r2.phase, "Stopped")
+        self.assertAlmostEqual(r2.speed_mph, 0.0, places=3)
+
+        # Once true GPS catches up within <= +0.25 mi, the stopped train smoothly resumes
+        t_catch = now + timedelta(seconds=14)
+        tr2_caught = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.25,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.25,
+            next_sid="41230",
+            prdt=t_catch, arr_t=t_catch + timedelta(seconds=120), heading=180.0,
+        )
+        ctrl2.sync_trains([tr2_caught], t_catch)
+        r2_resumed = ctrl2.step_all(0.2, t_catch + timedelta(seconds=0.2))["red:801"]
+        self.assertGreater(r2_resumed.speed_mph, 0.0)
+        self.assertEqual(r2_resumed.phase, "Accelerating")
+
+        # < -0.25 mi behind true GPS -> accelerates past 55 mph up to 3x cruise speed (96 mph)
+        ctrl3 = SmoothMotionController()
+        tr3_start = make_red_train(
+            lat=s_sox.lat + (s_47th.lat - s_sox.lat) * 0.02,
+            lon=s_sox.lon + (s_47th.lon - s_sox.lon) * 0.02,
+            next_sid="41230",
+            prdt=now, arr_t=now + timedelta(seconds=200), heading=180.0,
+        )
+        ctrl3.sync_trains([tr3_start], now)
+        # Advance verified GPS well ahead (> 0.25 mi behind) on a long segment (95th -> 87th / 47th -> Sox)
+        st3 = ctrl3.get_state("red:801")
+        st3.verified_s_miles = st3.s_miles + 0.90
+        st3.gate_s_miles = st3.verified_s_miles + 1.50
+        st3.speed_mps = NORMAL_CRUISE_MPH / 3600.0
+        target_3x_mph = NORMAL_CRUISE_MPH * FAR_BEHIND_SPEED_MULTIPLIER
+        self.assertEqual(FAR_DELTA_THRESHOLD_MILES, 0.25)
+        self.assertEqual(FAR_BEHIND_SPEED_MULTIPLIER, 3.0)
+        peak_3x_mph = 0.0
+        for i in range(130):
+            r3 = ctrl3.step_all(0.2, now + timedelta(seconds=(i + 1) * 0.2))["red:801"]
+            peak_3x_mph = max(peak_3x_mph, r3.speed_mph)
+        self.assertGreater(peak_3x_mph, MAX_TOP_SPEED_MPH + 20.0)
+        self.assertLessEqual(peak_3x_mph, target_3x_mph + 0.05)
+
+        # advance_by() sub-steps cleanly for 1 Hz background persistence
+        ctrl_a = SmoothMotionController()
+        ctrl_b = SmoothMotionController()
+        ctrl_a.sync_trains([tr2], now)
+        ctrl_b.sync_trains([tr2], now)
+        ra = ctrl_a.advance_by(1.0, now + timedelta(seconds=1.0))["red:801"]
+        for k in range(1, 5):
+            rb = ctrl_b.step_all(0.25, now + timedelta(seconds=0.25 * k))["red:801"]
+        self.assertAlmostEqual(ra.t, rb.t, places=6)
+        self.assertAlmostEqual(ra.speed_mph, rb.speed_mph, places=6)
 
     def test_strict_gate_and_anti_pass_lead_buffer(self) -> None:
         s_cermak = STATION_BY_ID["41000"]

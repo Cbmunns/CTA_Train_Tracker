@@ -155,6 +155,8 @@ class TestCentralizedConfigAndRules(unittest.TestCase):
         self.assertEqual(cta_motion.NORMAL_CRUISE_MPH, cta_config.NORMAL_CRUISE_MPH)
         self.assertEqual(cta_motion.MAX_TOP_SPEED_MPH, cta_config.MAX_TOP_SPEED_MPH)
         self.assertEqual(cta_motion.MIN_CRUISE_MPH, cta_config.MIN_CRUISE_MPH)
+        self.assertEqual(cta_motion.FAR_DELTA_THRESHOLD_MILES, cta_config.FAR_DELTA_THRESHOLD_MILES)
+        self.assertEqual(cta_motion.FAR_BEHIND_SPEED_MULTIPLIER, cta_config.FAR_BEHIND_SPEED_MULTIPLIER)
         self.assertEqual(cta_motion.LEAD_PASS_BUFFER_MILES, cta_config.LEAD_PASS_BUFFER_MILES)
         self.assertEqual(cta_motion.MOVE_WINDOW_SECONDS, cta_config.MOVE_WINDOW_SECONDS)
         self.assertEqual(cta_motion.STATION_STOP_EPS_MILES, cta_internals_config.STATION_STOP_EPS_MILES)

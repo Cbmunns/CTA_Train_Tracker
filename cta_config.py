@@ -188,6 +188,12 @@ NORMAL_CRUISE_MPH: float = 32.0
 MAX_TOP_SPEED_MPH: float = 55.0
 MIN_CRUISE_MPH: float = 12.0
 
+# What:  Hard +/- delta threshold (miles) from current true last location at which Smooth Mode
+#        trains come to a complete stop (> +0.25 mi ahead) or accelerate to 3x speed (< -0.25 mi behind).
+# Where: cta_motion.py (SmoothMotionController._compute_target_cruise_mps, step_all).
+FAR_DELTA_THRESHOLD_MILES: float = 0.25
+FAR_BEHIND_SPEED_MULTIPLIER: float = 3.0
+
 # What:  Rule 2 anti-pass lead cap (miles) ahead of a faster-updating chasing train, rolling update
 #        comparison window (seconds), and teleport hard-reset threshold (miles).
 # Where: cta_motion.py (SmoothMotionController._compute_anti_pass_ceilings, sync_trains).

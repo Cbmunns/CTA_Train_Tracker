@@ -169,13 +169,16 @@ DELAYED_MIN_CRUISE_FACTOR: float = 0.55
 DELAYED_EXPIRED_ETA_MIN_MPH: float = 24.0
 INIT_SPEED_FRACTION: float = 0.6
 
-# What:  Gate braking snap tolerance (~1 ft, miles), max frame dt clamp (s), and closing-from-behind eps (mi).
-# Where: cta_motion.py (SmoothMotionController.step_all, sync_trains, _compute_anti_pass_ceilings).
+# What:  Gate braking snap tolerance (~1 ft, miles), max frame dt clamp (s), background advance cap (s),
+#        and closing-from-behind eps (mi).
+# Where: cta_motion.py (SmoothMotionController.step_all, advance_by, sync_trains, _compute_anti_pass_ceilings).
 STATION_STOP_EPS_MILES: float = 0.0002
 MAX_DT_SECONDS: float = 0.25
+MAX_ADVANCE_SECONDS: float = 5.0
 ANTI_PASS_BEHIND_EPS_MILES: float = 0.02
 
-# What:  Internal kinematic braking envelope, ETA pacing, and bidirectional delta-to-zero trim tuning.
+# What:  Internal kinematic braking envelope, ETA pacing, and moderate delta-to-zero trim tuning
+#        (within +/- FAR_DELTA_THRESHOLD_MILES).
 # Where: cta_motion.py (SmoothMotionController._compute_target_cruise_mps, step_all, _build_track_geometries).
 BRAKE_SAFETY_FACTOR: float = 0.88
 ETA_BUFFER_FACTOR: float = 1.15
@@ -183,9 +186,7 @@ DELTA_DEADBAND_MILES: float = 0.005
 CATCHUP_HORIZON_SEC: float = 8.0
 TRIM_HORIZON_SEC: float = 10.0
 TRIM_SOFT_LEAD_MILES: float = 0.12
-TRIM_FAR_LEAD_MILES: float = 0.25
 TRIM_SOFT_FLOOR_NEAR_FACTOR: float = 0.75
-TRIM_SOFT_FLOOR_FAR_FACTOR: float = 0.50
 TRIM_GENTLE_ETA_THRESHOLD_SEC: float = 45.0
 ETA_EXPIRED_DELTA_FAST_MAX_MILES: float = 0.05
 ETA_CATCHUP_DELTA_MAX_MILES: float = 0.12

@@ -338,9 +338,31 @@ class TestCTAGuiInteractions(unittest.TestCase):
             ]
             self.assertGreater(len(amber_rings), 0)
 
+            # Smooth Mode state persists across Smooth -> Realtime -> Smooth switches (no reset/recalc)
+            target_key = app._train_key(target)
+            saved_state = app._motion_ctrl.get_state(target_key)
+            saved_s_before_off = saved_state.s_miles
+            saved_speed_before_off = saved_state.speed_mps
+            saved_result_count = len(app._smooth_results)
+
             app._toggle_smooth_mode()
             self.assertFalse(app.smooth_mode)
-            self.assertEqual(len(app._smooth_results), 0)
+            self.assertEqual(len(app._smooth_results), saved_result_count)
+            self.assertIs(app._motion_ctrl.get_state(target_key), saved_state)
+            # In Realtime mode, holding rings are hidden on the map even though Smooth state persists
+            amber_rings_realtime = [
+                i for i in c.find_withtag("dynamic")
+                if c.type(i) in ("oval", "arc")
+                and str(c.itemcget(i, "outline")).upper() == COLOR_HOLDING.upper()
+            ]
+            self.assertEqual(len(amber_rings_realtime), 0)
+
+            app._last_anim_mono = time.monotonic()
+            app._toggle_smooth_mode()
+            self.assertTrue(app.smooth_mode)
+            self.assertIs(app._motion_ctrl.get_state(target_key), saved_state)
+            self.assertAlmostEqual(app._motion_ctrl.get_state(target_key).s_miles, saved_s_before_off, places=4)
+            self.assertAlmostEqual(app._motion_ctrl.get_state(target_key).speed_mps, saved_speed_before_off, places=4)
         finally:
             app.destroy()
 

@@ -100,14 +100,16 @@
    - has its own effective gate strictly ahead of `lead.gate_s_miles` (i.e., can actually pass the held station), and
    - is closing from behind (`(chaser.s_miles - lead.s_miles) * dir_sign <= ANTI_PASS_BEHIND_EPS_MILES`) or already pushing the lead,
    then the lead train's effective gate may extend to at most `chaser.s_miles + LEAD_PASS_BUFFER_MILES * dir_sign` (`+0.05 mi`), clamped to track bounds, until the lead train's own GPS moves (which immediately clears `active_pushers` and `push_limit_s_miles`). Groups MUST be evaluated rear-to-front along `dir_sign` so chained pushing (3+ trains) is deterministic regardless of dictionary order, inactive pushers MUST be pruned every tick, and `step_all()` returns an isolated snapshot copy.
-4. **Linear Kinematics & No Jumps:**
+4. **Linear Kinematics, No Jumps & Persistent Background Tracking:**
    - All acceleration and deceleration MUST obey `<= MAX_ACCEL_MPH_PER_SEC` (`2.8 mph/s`) using trapezoidal integration and `BRAKE_SAFETY_FACTOR` (`0.88`) so trains brake smoothly to `0 mph` right at the gate.
    - Frame `dt` is clamped to `MAX_DT_SECONDS` (`0.25s`); existing state is preserved across polls unless route/segment/direction changes or position jumps by `> HARD_RESET_GAP_MILES` (`3.5 mi`).
-   - Toggling Smooth Mode On mid-session MUST seed movement history from `CTAMapApp._train_movement` so Rule 2 update-frequency comparisons remain accurate.
-5. **Bidirectional Delta-to-Zero Pacing:**
-   - Behind true GPS (`delta < -DELTA_DEADBAND_MILES`): accelerate up to `MAX_TOP_SPEED_MPH` (`55 mph`) over `CATCHUP_HORIZON_SEC` (`8s`).
-   - Ahead of true GPS (`delta > +DELTA_DEADBAND_MILES`) while ETA is active: smoothly trim speed down over `TRIM_HORIZON_SEC` (`10s`) toward `MIN_CRUISE_MPH` (`12 mph`, or soft creep floor when far ahead).
-   - Expired ETA while ahead of stale GPS: cruise gently to the gate and hold.
+   - Smooth Mode kinematics MUST remain **persistent** across Realtime ↔ Smooth toggles: polls always sync `SmoothMotionController` and 1 Hz Realtime ticks advance it via `advance_by()` (sub-steps `<= MAX_DT_SECONDS`), so toggling between Realtime and Smooth switches only the display without resetting or recalculating smooth positions/velocities. Only Live ↔ Simulation mode switches reset `SmoothMotionController`.
+5. **Bidirectional Delta-to-Zero Pacing & Hard `±0.25 mi` Guardrails:**
+   - **Far ahead (`delta > +FAR_DELTA_THRESHOLD_MILES`, `> +0.25 mi`):** Target speed drops to **`0.0 mph`** (`Stopped`), decelerating linearly to a complete stop until true GPS catches back up within `<= +0.25 mi`.
+   - **Far behind (`delta < -FAR_DELTA_THRESHOLD_MILES`, `< -0.25 mi`):** Target speed boosts to **`FAR_BEHIND_SPEED_MULTIPLIER` (`3×`) cruise speed** (`96.0 mph` nominal, still obeying linear accel and strict station-gate braking) until the gap closes back within `>= -0.25 mi`.
+   - **Moderate behind (`-0.25 mi <= delta < -DELTA_DEADBAND_MILES`):** Accelerate up to `MAX_TOP_SPEED_MPH` (`55 mph`) over `CATCHUP_HORIZON_SEC` (`8s`).
+   - **Moderate ahead (`+DELTA_DEADBAND_MILES < delta <= +0.25 mi`) while ETA is active:** Smoothly trim speed down over `TRIM_HORIZON_SEC` (`10s`) toward `MIN_CRUISE_MPH` (`12 mph`, or `0.75×` soft floor past `0.12 mi`).
+   - **Expired ETA while moderately ahead (`<= +0.25 mi`):** Cruise gently to the gate and hold.
 
 ---
 

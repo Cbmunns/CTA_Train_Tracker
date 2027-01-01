@@ -44,6 +44,8 @@ MAX_ACCEL_MPS2 = cfg.MAX_ACCEL_MPH_PER_SEC * _MPH_TO_MPS
 NORMAL_CRUISE_MPH = cfg.NORMAL_CRUISE_MPH
 MAX_TOP_SPEED_MPH = cfg.MAX_TOP_SPEED_MPH
 MIN_CRUISE_MPH = cfg.MIN_CRUISE_MPH
+FAR_DELTA_THRESHOLD_MILES = cfg.FAR_DELTA_THRESHOLD_MILES
+FAR_BEHIND_SPEED_MULTIPLIER = cfg.FAR_BEHIND_SPEED_MULTIPLIER
 LEAD_PASS_BUFFER_MILES = cfg.LEAD_PASS_BUFFER_MILES
 MOVE_WINDOW_SECONDS = cfg.MOVE_WINDOW_SECONDS
 HARD_RESET_GAP_MILES = cfg.HARD_RESET_GAP_MILES
@@ -573,7 +575,12 @@ class SmoothMotionController:
     ) -> Tuple[float, str]:
         """Choose desired cruise speed (mph->mps) to actively drive delta -> 0.
 
-        Uses proportional speed trimming in BOTH directions:
+        Hard +/- FAR_DELTA_THRESHOLD_MILES (0.25 mi) guardrails vs current true
+        last location:
+        - More than +0.25 mi AHEAD of true GPS: come to a complete stop (0.0 mph).
+        - More than -0.25 mi BEHIND true GPS: accelerate to 3x cruise speed.
+
+        Within +/- 0.25 mi, uses proportional speed trimming in both directions:
         - Behind true GPS (delta < 0): ramp up toward MAX_TOP_SPEED_MPH to catch up.
         - Ahead of true GPS (delta > 0): smoothly trim speed down to let true GPS
           catch back up toward 0.00 mi delta.
@@ -585,13 +592,21 @@ class SmoothMotionController:
 
         base_mph = NORMAL_CRUISE_MPH * (icfg.DELAYED_CRUISE_FACTOR if state.is_delayed else 1.0)
         min_floor = MIN_CRUISE_MPH * (icfg.DELAYED_MIN_CRUISE_FACTOR if state.is_delayed else 1.0)
-        desired_mph = base_mph
-        reason = "Cruising"
 
         # Signed delta from last true live GPS position along travel direction.
         #   delta < 0 => smooth is BEHIND true (must speed up to close gap)
-        #   delta > 0 => smooth is AHEAD of true (must slow down toward 0 delta)
+        #   delta > 0 => smooth is AHEAD of true (must slow down / stop toward 0 delta)
         delta_miles = (state.s_miles - state.verified_s_miles) * state.dir_sign
+
+        # 0. Hard +/- 0.25 mi delta overrides (complete stop ahead; 3x cruise speed behind).
+        if delta_miles > cfg.FAR_DELTA_THRESHOLD_MILES:
+            return 0.0, "Stopped"
+        if delta_miles < -cfg.FAR_DELTA_THRESHOLD_MILES:
+            sprint_mph = max(MAX_TOP_SPEED_MPH, base_mph * cfg.FAR_BEHIND_SPEED_MULTIPLIER)
+            return sprint_mph * _MPH_TO_MPS, "Catching up"
+
+        desired_mph = base_mph
+        reason = "Cruising"
 
         # 1. ETA pacing baseline (gives nominal speed between stations).
         eta_sec: Optional[float] = None
@@ -617,7 +632,7 @@ class SmoothMotionController:
                     desired_mph = max(min_floor, min(desired_mph, eta_needed_mph))
                     reason = "Padding"
 
-        # 2. Active delta-to-zero proportional speed trim (BOTH behind and ahead!).
+        # 2. Active delta-to-zero proportional speed trim within +/- 0.25 mi.
         if delta_miles < -_DELTA_DEADBAND_MILES:
             # Behind true GPS: close the gap quickly using up to MAX_TOP_SPEED_MPH.
             lag = -delta_miles
@@ -626,15 +641,12 @@ class SmoothMotionController:
             reason = "Catching up"
         elif delta_miles > _DELTA_DEADBAND_MILES and (eta_sec is None or eta_sec > 0.0):
             # Ahead of true GPS while ETA is still active: smoothly pull cruise speed
-            # down toward 0 delta. When far ahead (> TRIM_FAR_LEAD_MILES), drop to a gentle
-            # creep so true position catches back up cleanly without freezing mid-track.
+            # down toward 0 delta before hitting the +0.25 mi complete-stop threshold.
             lead = delta_miles
             pull_mph = (lead / _TRIM_HORIZON_SEC) * 3600.0
             trim_target = desired_mph - pull_mph
             if lead > icfg.TRIM_SOFT_LEAD_MILES:
-                soft_floor = min_floor * (
-                    icfg.TRIM_SOFT_FLOOR_FAR_FACTOR if lead > icfg.TRIM_FAR_LEAD_MILES else icfg.TRIM_SOFT_FLOOR_NEAR_FACTOR
-                )
+                soft_floor = min_floor * icfg.TRIM_SOFT_FLOOR_NEAR_FACTOR
                 desired_mph = max(soft_floor, min(base_mph - pull_mph, trim_target))
                 reason = "Padding"
             elif eta_sec is None or eta_sec > icfg.TRIM_GENTLE_ETA_THRESHOLD_SEC:
@@ -643,12 +655,34 @@ class SmoothMotionController:
                     reason = "Padding"
 
         hard_floor = (
-            min_floor * icfg.TRIM_SOFT_FLOOR_FAR_FACTOR
-            if (delta_miles > icfg.TRIM_FAR_LEAD_MILES and (eta_sec is None or eta_sec > 0.0))
+            min_floor * icfg.TRIM_SOFT_FLOOR_NEAR_FACTOR
+            if (delta_miles > icfg.TRIM_SOFT_LEAD_MILES and (eta_sec is None or eta_sec > 0.0))
             else min_floor
         )
         desired_mph = max(hard_floor, min(MAX_TOP_SPEED_MPH, desired_mph))
         return desired_mph * _MPH_TO_MPS, reason
+
+    def advance_by(self, dt_seconds: float, now: datetime) -> Dict[str, SmoothMotionResult]:
+        """Advance tracked trains by ``dt_seconds`` in sub-steps ``<= MAX_DT_SECONDS``.
+
+        Keeps Smooth Mode state accurate during both 60 fps Smooth ticks and
+        1 Hz Realtime background ticks so Smooth Mode persists across toggles.
+        """
+        total_dt = max(0.0, min(icfg.MAX_ADVANCE_SECONDS, dt_seconds))
+        if total_dt <= 0.0 or not self._states:
+            return self.snapshot_results()
+        if total_dt <= MAX_DT_SECONDS:
+            return self.step_all(total_dt, now)
+
+        n_steps = max(1, int(math.ceil(total_dt / MAX_DT_SECONDS)))
+        step_dt = total_dt / n_steps
+        now_tz = ensure_chicago_tz(now)
+        start_ts = now_tz - timedelta(seconds=total_dt)
+        results = self.snapshot_results()
+        for i in range(1, n_steps + 1):
+            step_now = start_ts + timedelta(seconds=step_dt * i)
+            results = self.step_all(step_dt, step_now)
+        return results
 
     def step_all(self, dt_seconds: float, now: datetime) -> Dict[str, SmoothMotionResult]:
         """Advance every tracked train by ``dt_seconds`` with linear kinematics."""
@@ -667,7 +701,7 @@ class SmoothMotionController:
             remaining = (eff_gate_s - state.s_miles) * state.dir_sign
 
             # Gate hold: NEVER pass an unverified station (or +0.05 mi anti-pass cap)!
-            if remaining <= STATION_STOP_EPS_MILES and state.speed_mps <= MAX_ACCEL_MPS2 * dt * 1.5:
+            if remaining <= STATION_STOP_EPS_MILES and state.speed_mps <= MAX_ACCEL_MPS2 * dt:
                 # Never snap backward if already pushed beyond gate_s_miles.
                 if remaining >= -STATION_STOP_EPS_MILES:
                     state.s_miles = eff_gate_s
@@ -681,7 +715,11 @@ class SmoothMotionController:
             state.holding_at_station_id = None
             cruise_mps, cruise_reason = self._compute_target_cruise_mps(state, now, effective_gate_s=eff_gate_s)
             if pusher_speed_mps is not None:
-                cruise_mps = min(MAX_TOP_SPEED_MPH * _MPH_TO_MPS, max(cruise_mps, pusher_speed_mps))
+                max_push_mps = max(
+                    MAX_TOP_SPEED_MPH,
+                    NORMAL_CRUISE_MPH * cfg.FAR_BEHIND_SPEED_MULTIPLIER,
+                ) * _MPH_TO_MPS
+                cruise_mps = min(max_push_mps, max(cruise_mps, pusher_speed_mps))
             state.target_speed_mph = cruise_mps / _MPH_TO_MPS
 
             # Kinematic linear braking envelope (_BRAKE_SAFETY_FACTOR guarantees smooth
@@ -715,7 +753,10 @@ class SmoothMotionController:
             else:
                 state.s_miles += ds * state.dir_sign
                 state.speed_mps = v1
-                if v_brake_cap < cruise_mps - 0.15 * _MPH_TO_MPS and v1 <= v0 + 1e-9:
+                if v1 <= 0.0 and cruise_mps <= 0.0:
+                    state.speed_mps = 0.0
+                    state.phase = cruise_reason
+                elif v_brake_cap < cruise_mps - 0.15 * _MPH_TO_MPS and v1 <= v0 + 1e-9:
                     state.phase = "Braking"
                 elif v1 > v0 + 0.05 * _MPH_TO_MPS:
                     state.phase = "Accelerating"

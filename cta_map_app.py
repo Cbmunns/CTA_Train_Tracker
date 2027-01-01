@@ -722,23 +722,28 @@ class CTAMapApp(tk.Tk):
 
     def _toggle_smooth_mode(self) -> None:
         self.smooth_mode = not self.smooth_mode
-        self._last_anim_mono = time.monotonic()
+        now_mono = time.monotonic()
         now = chicago_now()
         if self.smooth_mode:
             self.smooth_btn.configure(
                 text="Smooth: On", bg=cfg.COLOR_SMOOTH_ON_BG, fg=cfg.COLOR_HEADER_FG,
                 activebackground=cfg.COLOR_SMOOTH_ON_ACTIVE_BG, activeforeground=cfg.COLOR_HEADER_FG,
             )
-            self._motion_ctrl.reset()
             if self.trains:
-                self._motion_ctrl.sync_trains(
-                    self.trains,
-                    now,
-                    initialize_at_eta=True,
-                    movement_timestamps=self.movement_tracker.movement_timestamps(),
-                    movement_now=self.last_response_ts or now,
-                )
-                self._smooth_results = self._motion_ctrl.snapshot_results()
+                if not self._smooth_results:
+                    self._motion_ctrl.sync_trains(
+                        self.trains,
+                        now,
+                        initialize_at_eta=False,
+                        movement_timestamps=self.movement_tracker.movement_timestamps(),
+                        movement_now=self.last_response_ts or now,
+                    )
+                    self._smooth_results = self._motion_ctrl.snapshot_results()
+                else:
+                    dt = max(0.0, now_mono - self._last_anim_mono)
+                    if dt > 0.0:
+                        self._smooth_results = self._motion_ctrl.advance_by(dt, now)
+            self._last_anim_mono = now_mono
             if self._tick_after_id is not None:
                 try:
                     self.after_cancel(self._tick_after_id)
@@ -750,8 +755,7 @@ class CTAMapApp(tk.Tk):
                 text="Smooth: Off", bg=cfg.COLOR_BTN_BG, fg=cfg.COLOR_TEXT_PRIMARY,
                 activebackground=cfg.COLOR_BORDER, activeforeground=cfg.COLOR_TEXT_PRIMARY,
             )
-            self._motion_ctrl.reset()
-            self._smooth_results = {}
+            # Keep _motion_ctrl and _smooth_results persistent across Realtime <-> Smooth switches.
         self._redraw_map(now=now)
         if self.sidebar_panel.visible:
             self._update_detail_card(now=now)
@@ -904,11 +908,11 @@ class CTAMapApp(tk.Tk):
             if self.polling_active and not self._fetch_in_flight and now_mono >= self.next_poll_at:
                 self._trigger_fetch(manual=False)
 
-            if self.smooth_mode and self.trains:
+            if self.trains:
                 dt = max(0.0, now_mono - self._last_anim_mono)
                 self._last_anim_mono = now_mono
-                self._smooth_results = self._motion_ctrl.step_all(dt, now)
-                if self._drag_state is None:
+                self._smooth_results = self._motion_ctrl.advance_by(dt, now)
+                if self.smooth_mode and self._drag_state is None:
                     self._redraw_map(now=now)
                     did_redraw = True
             else:
@@ -1019,14 +1023,13 @@ class CTAMapApp(tk.Tk):
                 self.last_response_ts = obs_ts
                 self.movement_tracker.update(self.trains, obs_ts)
                 self._update_bunching_state(self.trains)
-                if self.smooth_mode:
-                    self._motion_ctrl.sync_trains(
-                        self.trains,
-                        cur_now,
-                        initialize_at_eta=False,
-                        movement_now=obs_ts,
-                    )
-                    self._smooth_results = self._motion_ctrl.snapshot_results()
+                self._motion_ctrl.sync_trains(
+                    self.trains,
+                    cur_now,
+                    initialize_at_eta=False,
+                    movement_now=obs_ts,
+                )
+                self._smooth_results = self._motion_ctrl.snapshot_results()
                 mode_word = "Simulated" if self.simulation_mode else "Live"
                 ts_txt = self.last_response_ts.strftime("%H:%M:%S")
                 sched_note = (

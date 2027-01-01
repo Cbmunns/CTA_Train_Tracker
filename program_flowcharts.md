@@ -34,10 +34,10 @@ flowchart TD
         J --> K["_drain_results(): loop queue.get_nowait(); discard stale gen != _mode_generation"]
         K --> L{"Result kind?"}
         L -- "ok (FetchResult)" --> M["Replace self.trains, clear _train_seg_cache, obs_ts = response_timestamp or cur_now"]
-        M --> N{"smooth_mode?"}
-        N -- "Yes" --> O["sync_trains(initialize_at_eta=False, movement_now=obs_ts) & snapshot_results()"]
+        M --> O["Always sync SmoothMotionController(initialize_at_eta=False, movement_now=obs_ts) & snapshot_results()"]
+        O --> N{"smooth_mode?"}
+        N -- "Yes" --> Q["Update MovementTracker(obs_ts) & BunchingTracker; status & sidebar if visible"]
         N -- "No" --> P["_redraw_map() immediately"]
-        O --> Q["Update MovementTracker(obs_ts) & BunchingTracker; status & sidebar if visible"]
         P --> Q
         L -- "ratelimit" --> R["Push next_poll_at >= now + retry_after; log warning & show error"]
         L -- "creds / apierr / err" --> S["Log redacted error (with worker exc_info for err); show status banner"]
@@ -48,11 +48,11 @@ flowchart TD
         K -- "Queue empty" --> T
 
         T -- "Yes" --> U["_trigger_fetch(): guard missing live creds, acquire per-mode lock non-blocking, tag gen, spawn cta-api-poll thread"]
-        T -- "No" --> V{"smooth_mode and self.trains?"}
+        T -- "No" --> V{"self.trains?"}
         U --> V
 
-        V -- "Yes" --> W["dt = now_mono - _last_anim_mono; step_all(dt, now) -> isolated snapshot"]
-        W --> X{"_drag_state is None?"}
+        V -- "Yes" --> W["dt = now_mono - _last_anim_mono; advance_by(dt, now) -> persistent smooth snapshot"]
+        W --> X{"smooth_mode and _drag_state is None?"}
         X -- "Yes" --> Y["_redraw_map() dynamic layer"]
         X -- "No" --> Z{"1 Hz UI timer elapsed or not smooth_mode?"}
         V -- "No" --> Z
@@ -233,10 +233,10 @@ flowchart TD
         B2 --> B3{"remaining <= 0.0002 mi and nearly stopped?"}
         B3 -- "Yes" --> B4["Hold at eff_gate (never snap backward), speed=0, phase='Holding'"]
         B3 -- "No" --> B5["_compute_target_cruise_mps(effective_gate_s=eff_gate)"]
-        B5 --> B6["1. ETA baseline: Catching up (<=55 mph) or Padding (>=12 mph)"]
-        B6 --> B7["2. Bidirectional delta trim: delta = (s - verified_s) * dir_sign"]
+        B5 --> B6["0. Hard +/-0.25 mi overrides: > +0.25 mi -> Stopped (0 mph); < -0.25 mi -> 3x cruise speed"]
+        B6 --> B7["1-2. Within +/-0.25 mi: ETA baseline + bidirectional delta trim (12..55 mph)"]
         B7 -- "delta < -0.005 mi (behind)" --> B8["Boost toward 55 mph over 8s catchup horizon"]
-        B7 -- "delta > +0.005 mi (ahead, active ETA)" --> B9["Trim down toward 6-12 mph over 10s horizon"]
+        B7 -- "delta > +0.005 mi (ahead, active ETA)" --> B9["Trim down toward 9-12 mph over 10s horizon"]
         B7 -- "Within deadband or expired ETA" --> B10["Keep cruise/gate approach target"]
         B8 --> B11["Braking cap: sqrt(2 * accel * 0.88 * remaining)"]
         B9 --> B11
