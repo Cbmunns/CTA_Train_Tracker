@@ -42,7 +42,7 @@
 | `cta_renderer.py` | `MapViewport` camera, marker/overlap geometry (`1.25×` dots, `1.5×` half-circles & G/Y/R moved-age arrows), two-layer `MapCanvasRenderer` (static cache + dynamic layer, hover>select callouts). |
 | `cta_sidebar.py` | Collapsible 7-column sortable `ActiveTrainsSidebar` (dedup-guarded Treeview + detail card) and click-to-jump `BunchingLogWindow`. |
 | `cta_widgets.py` | Shared status color exports and Map Key / Active Trains Key builders. |
-| `cta_map_app.py` | Tkinter coordinator: resilient `try/finally` tick loop, always-on persistent Smooth Mode tracking, `_mode_generation` + per-mode single-flight fetch locks (`_live_fetch_lock`/`_sim_fetch_lock`), `_sim_lock`, CLI (`--simulate`, `--poll-seconds`, `--verbose`, `--log-file`). |
+| `cta_map_app.py` | Tkinter coordinator: resilient `try/finally` tick loop, `2–10s` (1s step) Poll slider respecting rate-limit backoff, always-on persistent Smooth Mode tracking, `_mode_generation` + per-mode single-flight fetch locks (`_live_fetch_lock`/`_sim_fetch_lock`), `_sim_lock`, CLI (`--simulate`, `--poll-seconds`, `--verbose`, `--log-file`). |
 | `test_cta_app.py` + `tests/` | Modular validation suite (`tests/test_*.py`) aggregated via `load_tests` (`53 / 53` passing). |
 | `rules_and_definitions.md` | Authoritative operational rules across all 8 core functions. |
 | `program_flowcharts.md` | Source-verified Mermaid flowcharts for all 7 subsystems. |

@@ -8,7 +8,7 @@
 **Modules:** `cta_rate_limiter.py`, `cta_api.py`, `credentials.py` (gitignored)
 
 - **Caps:** `MAX_TX_PER_MINUTE = 30` over a rolling `WINDOW_SECONDS = 60.0` **monotonic** window; `MAX_TX_PER_DAY = 50,000` per UTC day persisted atomically via PID-scoped `.tmp` + `replace()` in `.cta_rate_state.json` (cleaning up `.tmp` on `OSError`).
-- **Single-Call Batching:** All 8 lines (`red,blue,brn,g,org,p,pink,y`) fetch in **1** `ttpositions.aspx?outputType=JSON` call per poll; UI poll interval clamps `>= MIN_SAFE_POLL_INTERVAL_SECONDS` (`2.0s`).
+- **Single-Call Batching:** All 8 lines (`red,blue,brn,g,org,p,pink,y`) fetch in **1** `ttpositions.aspx?outputType=JSON` call per poll; UI poll interval clamps `>= MIN_SAFE_POLL_INTERVAL_SECONDS` (`2.0s`), with a UI `Poll` slider adjustable in `1s` increments across `2–10s` (never overriding active rate-limit backoff).
 - **Pre-Quota Validation & Counting:** Missing/placeholder keys (`CredentialsError`) and invalid/empty routes (`ValueError`) fail **before** acquiring quota. Quota is acquired **before** HTTP transport so failed calls consume slots; no silent retries bypass `RateLimiter`.
 - **Error Wrapping & Privacy:** `default_http_transport()` wraps `HTTPError`, `URLError`, `TimeoutError`, `HTTPException`, and `OSError` into redacted `CTAAPIError` (`from None`, closing `HTTPError` handles). Never read, log, or commit `credentials.py`; automated tests never hit live endpoints.
 - **Spec Lock:** `RATE_LIMIT_SPEC_VERSION` (`"1.0.0"`) and `API_SPEC_VERSION` (`"1.1.0"`) stay synchronized with `tests/test_config_and_rules.py`.

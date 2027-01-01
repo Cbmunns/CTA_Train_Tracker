@@ -21,6 +21,8 @@ from cta_map_app import (
     COLOR_STALE,
     CTAMapApp,
     HALF_CIRCLE_SIZE_SCALE,
+    POLL_SLIDER_MAX_SECONDS,
+    POLL_SLIDER_MIN_SECONDS,
     TRAIN_COUNTER_MIN_ZOOM,
     compute_train_radius,
 )
@@ -584,5 +586,47 @@ class TestCTAGuiInteractions(unittest.TestCase):
                 self.assertFalse(app._fetch_in_flight)
             finally:
                 app._sim_fetch_lock.release()
+        finally:
+            app.destroy()
+
+    def test_poll_interval_slider_bounds_steps_next_poll_and_rate_limit_floor(self) -> None:
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.update_idletasks()
+
+            # Slider is strictly 2..10s in 1s increments, starting at default 10s
+            self.assertEqual(POLL_SLIDER_MIN_SECONDS, 2)
+            self.assertEqual(POLL_SLIDER_MAX_SECONDS, 10)
+            self.assertEqual(float(app.poll_slider.cget("from")), 2.0)
+            self.assertEqual(float(app.poll_slider.cget("to")), 10.0)
+            self.assertEqual(float(app.poll_slider.cget("resolution")), 1.0)
+            self.assertEqual(app.poll_interval_var.get(), 10)
+            self.assertEqual(app.poll_value_lbl.cget("text"), "10s")
+
+            # Clamping refuses values below 2s (protecting <= 30 tx/min) or above 10s
+            self.assertEqual(app.set_poll_interval(0), 2.0)
+            self.assertEqual(app.poll_interval_var.get(), 2)
+            self.assertEqual(app.poll_value_lbl.cget("text"), "2s")
+            self.assertEqual(app.set_poll_interval(25), 10.0)
+            self.assertEqual(app.poll_interval_var.get(), 10)
+            self.assertEqual(app.poll_value_lbl.cget("text"), "10s")
+
+            # Adjusting slider updates next_poll_at both downward and upward relative to last poll
+            now_mono = time.monotonic()
+            app._last_poll_started_mono = now_mono - 1.0
+            app.next_poll_at = app._last_poll_started_mono + 10.0
+            app.set_poll_interval(3)
+            self.assertLessEqual(app.next_poll_at - time.monotonic(), 2.2)
+
+            app.set_poll_interval(9)
+            self.assertGreaterEqual(app.next_poll_at - time.monotonic(), 7.5)
+            self.assertLessEqual(app.next_poll_at - time.monotonic(), 8.2)
+
+            # Active rate-limit backoff floor cannot be bypassed by dragging slider down to 2s
+            backoff = time.monotonic() + 25.0
+            app._rate_limit_until_mono = backoff
+            app.set_poll_interval(2)
+            self.assertGreaterEqual(app.next_poll_at, backoff)
         finally:
             app.destroy()

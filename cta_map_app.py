@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from datetime import datetime
+import math
 from pathlib import Path
 import queue
 import threading
@@ -100,6 +101,10 @@ ARROW_SIZE_SCALE = cfg.ARROW_SIZE_SCALE
 _TRACK_DRAW_ORDER = icfg.TRACK_DRAW_ORDER
 _CHICAGO_COS_LAT = icfg.CHICAGO_COS_LAT
 
+# Safe UI poll-interval slider bounds derived directly from cta_api hard minimums (2..10s, 1s step).
+POLL_SLIDER_MIN_SECONDS: int = int(math.ceil(MIN_SAFE_POLL_INTERVAL_SECONDS))
+POLL_SLIDER_MAX_SECONDS: int = int(DEFAULT_POLL_INTERVAL_SECONDS)
+
 
 class CTAMapApp(tk.Tk):
     """Main Tkinter window coordinating polling, analytics, rendering, and sidebar UI."""
@@ -138,6 +143,14 @@ class CTAMapApp(tk.Tk):
         self.simulation_mode = bool(start_simulated)
         self.polling_active = True
         self.next_poll_at = time.monotonic() + icfg.INITIAL_POLL_DELAY_SEC
+        self._last_poll_started_mono: Optional[float] = None
+        self._rate_limit_until_mono: float = 0.0
+        init_slider_sec = max(
+            POLL_SLIDER_MIN_SECONDS,
+            min(POLL_SLIDER_MAX_SECONDS, int(round(self.poll_interval))),
+        )
+        self.poll_interval_var = tk.IntVar(value=init_slider_sec)
+        self._last_slider_sec: int = init_slider_sec
         self._mode_generation: int = 0
         self._in_flight_generation: Optional[int] = None
         self._live_fetch_lock = threading.Lock()
@@ -511,6 +524,42 @@ class CTAMapApp(tk.Tk):
         tk.Button(filter_bar, text="All", command=lambda: self._set_all_lines(True), bg=cfg.COLOR_MAP_BG, relief=tk.GROOVE, font=(cfg.UI_FONT_FAMILY, 8), padx=6).pack(side=tk.LEFT, padx=(10, 2))
         tk.Button(filter_bar, text="None", command=lambda: self._set_all_lines(False), bg=cfg.COLOR_MAP_BG, relief=tk.GROOVE, font=(cfg.UI_FONT_FAMILY, 8), padx=6).pack(side=tk.LEFT, padx=2)
 
+        poll_ctrl = tk.Frame(filter_bar, bg=cfg.COLOR_UI_BG)
+        poll_ctrl.pack(side=tk.RIGHT, padx=(8, 10))
+        tk.Label(
+            poll_ctrl, text="Poll:", bg=cfg.COLOR_UI_BG, fg=cfg.COLOR_TEXT_SECONDARY,
+            font=(cfg.UI_FONT_FAMILY, 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        self.poll_slider = tk.Scale(
+            poll_ctrl,
+            from_=POLL_SLIDER_MIN_SECONDS,
+            to=POLL_SLIDER_MAX_SECONDS,
+            resolution=1,
+            orient=tk.HORIZONTAL,
+            variable=self.poll_interval_var,
+            command=self._on_poll_slider_changed,
+            showvalue=False,
+            length=105,
+            sliderlength=14,
+            highlightthickness=0,
+            bd=0,
+            bg=cfg.COLOR_UI_BG,
+            troughcolor=cfg.COLOR_BORDER,
+            activebackground=cfg.COLOR_BTN_PRIMARY_BG,
+            cursor="hand2",
+        )
+        self.poll_slider.pack(side=tk.LEFT, padx=(0, 4))
+        self.poll_value_lbl = tk.Label(
+            poll_ctrl,
+            text=f"{int(round(self.poll_interval))}s",
+            bg=cfg.COLOR_UI_BG,
+            fg=cfg.COLOR_TEXT_PRIMARY,
+            font=(cfg.TELEMETRY_FONT_FAMILY, 9, "bold"),
+            width=3,
+            anchor=tk.E,
+        )
+        self.poll_value_lbl.pack(side=tk.LEFT)
+
         body = tk.Frame(self, bg=cfg.COLOR_UI_BG)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
@@ -614,8 +663,44 @@ class CTAMapApp(tk.Tk):
         )
         _log.info("Switched mode to %s (generation=%d)", "simulation" if self.simulation_mode else "live", self._mode_generation)
         self.next_poll_at = time.monotonic()
+        self._last_poll_started_mono = None
+        self._rate_limit_until_mono = 0.0
         self._redraw_map()
         self._refresh_sidebar()
+
+    def _on_poll_slider_changed(self, raw_value: str) -> None:
+        try:
+            sec = int(round(float(raw_value)))
+        except (TypeError, ValueError):
+            return
+        if sec == self._last_slider_sec:
+            return
+        self.set_poll_interval(sec)
+
+    def set_poll_interval(self, seconds: int) -> float:
+        """Clamp UI poll interval to [2, 10]s (1s steps) and update next_poll_at safely."""
+        clamped = max(
+            POLL_SLIDER_MIN_SECONDS,
+            min(POLL_SLIDER_MAX_SECONDS, int(round(seconds))),
+        )
+        new_interval = max(MIN_SAFE_POLL_INTERVAL_SECONDS, float(clamped))
+        self.poll_interval = new_interval
+        self._last_slider_sec = clamped
+        if self.poll_interval_var.get() != clamped:
+            self.poll_interval_var.set(clamped)
+        if hasattr(self, "poll_value_lbl"):
+            self.poll_value_lbl.configure(text=f"{clamped}s")
+
+        now_mono = time.monotonic()
+        if self._last_poll_started_mono is not None:
+            target_next = max(now_mono, self._last_poll_started_mono + new_interval)
+            target_next = min(target_next, now_mono + new_interval)
+        else:
+            target_next = min(self.next_poll_at, now_mono + new_interval)
+        self.next_poll_at = max(target_next, self._rate_limit_until_mono)
+        if hasattr(self, "telemetry_lbl"):
+            self._update_telemetry_bar()
+        return self.poll_interval
 
     def _toggle_polling(self) -> None:
         self.polling_active = not self.polling_active
@@ -963,7 +1048,9 @@ class CTAMapApp(tk.Tk):
 
         gen = self._mode_generation
         self._in_flight_generation = gen
-        self.next_poll_at = time.monotonic() + self.poll_interval
+        now_mono = time.monotonic()
+        self._last_poll_started_mono = now_mono
+        self.next_poll_at = max(now_mono + self.poll_interval, self._rate_limit_until_mono)
         client = self.sim_client if self.simulation_mode else self.api_client
 
         def worker() -> None:
@@ -1053,9 +1140,9 @@ class CTAMapApp(tk.Tk):
                     _log.error("Unexpected payload type for 'ratelimit' result: %s", type(payload).__name__)
                     continue
                 exc = payload
-                self.next_poll_at = max(
-                    self.next_poll_at, time.monotonic() + max(1.0, exc.retry_after_seconds)
-                )
+                backoff_until = time.monotonic() + max(1.0, exc.retry_after_seconds)
+                self._rate_limit_until_mono = max(self._rate_limit_until_mono, backoff_until)
+                self.next_poll_at = max(self.next_poll_at, self._rate_limit_until_mono)
                 self.status_message = f"Rate limit guard blocked request: {exc}"
                 self.status_is_error = True
                 _log.warning("Rate limit guard blocked request: %s", exc)

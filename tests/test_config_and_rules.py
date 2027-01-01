@@ -49,6 +49,12 @@ class TestParityAndConstants(unittest.TestCase):
         self.assertLessEqual(tx_per_min, 30.0)
         self.assertLessEqual(tx_per_day, 50_000.0)
 
+        # Even at the fastest allowed poll slider setting (2s), steady-state stays within hard caps.
+        max_slider_tx_per_min = 60.0 / MIN_SAFE_POLL_INTERVAL_SECONDS
+        max_slider_tx_per_day = 86_400.0 / MIN_SAFE_POLL_INTERVAL_SECONDS
+        self.assertLessEqual(max_slider_tx_per_min, MAX_TX_PER_MINUTE)
+        self.assertLessEqual(max_slider_tx_per_day, MAX_TX_PER_DAY)
+
     def test_cannot_configure_limits_above_policy(self) -> None:
         with self.assertRaises(ValueError):
             RateLimiter(max_per_minute=31, persist_state=False)
