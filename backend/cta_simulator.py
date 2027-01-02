@@ -15,11 +15,13 @@ from engine.cta_data import (
 
 _DEFAULT_TRAINS_PER_LINE = cfg.SIM_DEFAULT_TRAINS_PER_LINE
 _RUN_START_BY_LINE = cfg.SIM_RUN_START_BY_LINE
+# CTA Appendix C trDr mapping for forward (+1) vs reverse (-1) travel along LINE_TRACKS.
 _FORWARD_TRDR_BY_LINE: dict[str, tuple[str, str]] = {
     "red": ("5", "1"), "blue": ("5", "1"), "brn": ("5", "1"), "g": ("5", "1"),
     "org": ("1", "5"), "p": ("5", "1"), "pink": ("1", "5"), "y": ("5", "1"),
 }
 
+# Precomputed (a_sta, b_sta, edge_miles, fwd_bearing, rev_bearing) tuples per segment.
 _SIM_EDGES: dict[tuple[str, int], tuple[tuple[CTAStation, CTAStation, float, float, float], ...]] = {
     (code, s_idx): tuple(
         (a, b, max(icfg.SIM_MIN_EDGE_MILES, haversine_miles(a.lat, a.lon, b.lat, b.lon)),
@@ -102,6 +104,7 @@ class CTATrainSimulator:
                         break
                     rem_dist -= to_end
                     if tr.station_idx + 1 >= n_edges:
+                        # Exit one-way Loop routes onto the outbound two-way trunk at the hub.
                         seq = LINE_TRACKS[tr.route_code][tr.segment_index]
                         hub_idx = seq.index(seq[-1])
                         tr.station_idx = hub_idx - 1 if 0 < hub_idx < len(seq) - 1 else tr.station_idx

@@ -46,6 +46,7 @@ CTA_LINES: dict[str, CTALine] = {
 }
 
 ALL_ROUTE_CODES: tuple[str, ...] = ("red", "blue", "brn", "g", "org", "p", "pink", "y")
+# Preferred exterior label sides for elevated Loop stations.
 LOOP_LABEL_SIDE: dict[str, str] = {
     "40730": "left", "40040": "left", "41700": "right", "40680": "right",
     "40260": "above", "40380": "above", "40850": "below", "40160": "below",
@@ -175,6 +176,8 @@ STATIONS: tuple[CTAStation, ...] = tuple(CTAStation(*r) for r in _STATION_ROWS)
 STATION_BY_ID: dict[str, CTAStation] = {s.station_id: s for s in STATIONS}
 STATIONS_BY_ROUTE: dict[str, tuple[CTAStation, ...]] = {c: tuple(s for s in STATIONS if c in s.lines) for c in ALL_ROUTE_CODES}
 
+# Real-world WGS84 coordinates stay on STATIONS; schematic offsets live in DISPLAY_COORDS.
+# Ordered station-ID sequences defining true track topology for all 8 lines.
 LINE_TRACKS: dict[str, tuple[tuple[str, ...], ...]] = {
     "red": (("40900", "41190", "40100", "41300", "40760", "40880", "41380", "40340", "41200", "40770", "40540",
              "40080", "41420", "41320", "41220", "40650", "40630", "41450", "40330", "41660", "41090", "40560",
@@ -203,6 +206,7 @@ LINE_POLYLINES: dict[str, list[list[tuple[float, float]]]] = {
     for c, segs in LINE_TRACKS.items()
 }
 
+# Virtual corner & Y-merge anchors used only for schematic rendering.
 VIRTUAL_NODES: dict[str, tuple[float, float]] = {
     "_LOOP_NW": (41.8872, -87.6362), "_LOOP_NE": (41.8872, -87.6202),
     "_LOOP_SE": (41.8746, -87.6202), "_LOOP_SW": (41.8746, -87.6362),
@@ -221,6 +225,7 @@ VIRTUAL_NODES: dict[str, tuple[float, float]] = {
     "_G_SOUTH_E": (41.8190, -87.6186),
 }
 
+# Octilinear schematic display coordinates (within MAX_DISPLAY_COORD_DRIFT_DEG of real GPS).
 DISPLAY_COORDS: dict[str, tuple[float, float]] = {
     "40380": (41.8872, -87.6312), "40260": (41.8872, -87.6269), "41700": (41.8830, -87.6202),
     "40680": (41.8780, -87.6202), "40850": (41.8746, -87.6269), "40160": (41.8746, -87.6322),
@@ -277,6 +282,8 @@ DISPLAY_COORDS: dict[str, tuple[float, float]] = {
     "40140": (42.0389, -87.7495), "41680": (42.0262, -87.7495),
 }
 
+# Display sequences retain trailing hub stops for 1:1 train projection;
+# Y_MERGE_DRAW_SLICE trims canvas strokes so Y-stems never double-render.
 DISPLAY_TRACK_SEQUENCES: dict[str, tuple[tuple[str, ...], ...]] = {
     "red": (("40900", "41190", "40100", "41300", "40760", "40880", "41380", "40340", "41200", "40770", "40540",
              "40080", "41420", "41320", "41210", "40530", "41220", "_RED_FULL_S", "40650", "40630", "_RED_ST_N",
@@ -313,6 +320,7 @@ DISPLAY_TRACK_SEQUENCES: dict[str, tuple[tuple[str, ...], ...]] = {
 Y_MERGE_DRAW_SLICE: dict[tuple[str, int], tuple[int, int]] = {
     ("brn", 0): (0, -2), ("p", 0): (0, -2), ("pink", 0): (0, -3), ("org", 0): (0, -4), ("g", 1): (1, -1),
 }
+# Fixed lane orders & stem node sets keeping shared corridors flush and non-crossing.
 GLOBAL_LANE_ORDER: tuple[str, ...] = ("y", "brn", "pink", "p", "red", "org", "g", "blue")
 LOOP_ORDER_INNER_TO_OUTER: tuple[str, ...] = ("pink", "org", "g", "p", "brn")
 LOOP_NODE_IDS = frozenset({"_LOOP_NW", "_LOOP_NE", "_LOOP_SE", "_LOOP_SW", "40380", "40260", "41700", "40680", "40850", "40160", "40040", "40730"})
@@ -324,6 +332,7 @@ NORTH_MAIN_NODE_IDS = frozenset({
     "_FULL_S", "40660", "_RED_FULL_S", "41220", "40530", "41210", "41320",
     "41420", "40080", "40540", "40770", "41200", "40340", "41380", "40880", "40760",
 })
+# Directed one-way Loop edges for directional chevrons (Brown CCW; P/Org/Pink CW).
 _CW_LOOP = (("40380", "40260"), ("41700", "40680"), ("40850", "40160"), ("40040", "40730"))
 LOOP_ONE_WAY_ARROWS: dict[str, tuple[tuple[str, str], ...]] = {
     "brn": (("40730", "40040"), ("40160", "40850"), ("40680", "41700"), ("40260", "40380")),

@@ -26,7 +26,11 @@ _TRDR_SIGN: dict[str, dict[str, int]] = {
 _Y_STEM_DIRS = {"_WELLS_JOIN": (0.0, -1.0), "_SE_JOIN": (0.0, 1.0), "_PINK_STEP_E": (-1.0, 0.0)}
 
 
+# ---------------------------------------------------------------------------
+# Spatial & Corridor Geometry Helpers
+# ---------------------------------------------------------------------------
 def get_display_latlon(node_id: str) -> tuple[float, float]:
+    """Return normalized schematic (lat, lon) for drawing tracks and nodes."""
     if node_id in DISPLAY_COORDS:
         return DISPLAY_COORDS[node_id]
     if node_id in VIRTUAL_NODES:
@@ -81,15 +85,18 @@ def _span_arc_table(poly: Sequence[tuple[float, float]], p0_i: int, p1_i: int):
 
 
 def _canon_normal(a: str, b: str, ax: float, ay: float, bx: float, by: float, lcx: float, lcy: float) -> tuple[float, float]:
+    """Return deterministic unit normal for a canonical track edge."""
     dx, dy = bx - ax, by - ay
     length = math.hypot(dx, dy)
     if length < 1e-6:
         return (0.0, 0.0)
     n1, n2 = (-dy / length, dx / length), (dy / length, -dx / length)
     if _is_loop_edge(a, b):
+        # Orient Loop normals outward from the Loop rectangle center.
         ox, oy = (ax + bx) * 0.5 - lcx, (ay + by) * 0.5 - lcy
         return n1 if n1[0] * ox + n1[1] * oy >= 0.0 else n2
-    if {a, b} == {"_SE_BEND", "_ROOS_N"}:
+    # Force east normal on SE Wabash -> Roosevelt connector so Orange stays west of Green.
+    if (a == "_SE_BEND" and b == "_ROOS_N") or (a == "_ROOS_N" and b == "_SE_BEND"):
         return n1 if n1[0] >= 0.0 else n2
     return (n1 if n1[0] >= 0.0 else n2) if abs(dy) >= abs(dx) else (n1 if n1[1] <= 0.0 else n2)
 
@@ -162,21 +169,24 @@ def round_polyline_corners(
 
 
 def _seg_offset(code, a, b, ek, vis, edge_lines, west, east, g_off, pk_off, gap) -> float:
-    if code == "blue" and "40380" in (a, b) and (a in ("_BLUE_CL_W", "_BLUE_CL_E") or b in ("_BLUE_CL_W", "_BLUE_CL_E")):
-        return pk_off - gap
+    """Resolve signed perpendicular offset for one segment edge along its canonical normal."""
+    if code == "blue" and (a == "40380" or b == "40380") and (a in ("_BLUE_CL_W", "_BLUE_CL_E") or b in ("_BLUE_CL_W", "_BLUE_CL_E")):
+        return pk_off - gap  # Blue runs directly beneath innermost Pink along Clark/Lake.
     if code in ("brn", "p") and a in WELLS_STEM_NODE_IDS and b in WELLS_STEM_NODE_IDS:
         return -(west.index(code) - (len(west) - 1) / 2.0) * gap if code in west else 0.0
     if code in ("org", "g") and a in SE_STEM_NODE_IDS and b in SE_STEM_NODE_IDS:
         return (east.index(code) - (len(east) - 1) / 2.0) * gap if code in east else 0.0
     if a in ROOS_TRUNK_NODE_IDS and b in ROOS_TRUNK_NODE_IDS:
+        # Fixed Roosevelt columns: Red=0, Orange=+1g, Green=+2g.
         return (gap if "red" in vis else 0.0) if code == "org" else (((gap if "red" in vis else 0.0) + (gap if "org" in vis else 0.0)) if code == "g" else 0.0)
     if a in NORTH_MAIN_NODE_IDS and b in NORTH_MAIN_NODE_IDS:
+        # Fixed North Main spine: Brown=-1g, Purple=0, Red=+1g.
         return -gap if code == "brn" else (gap if code == "red" else 0.0)
     if code in ("g", "pink") and a in LAKE_WEST_NODE_IDS and b in LAKE_WEST_NODE_IDS:
         return g_off if code == "g" else g_off - gap
-    if code == "g" and {a, b} in ({"_PINK_STEP_W", "_PINK_STEP_E"}, {"_PINK_STEP_E", "_LOOP_NW"}):
+    if code == "g" and ((a == "_PINK_STEP_W" and b == "_PINK_STEP_E") or (a == "_PINK_STEP_E" and b == "_LOOP_NW")):
         return g_off
-    if code == "pink" and {a, b} == {"_PINK_STEP_E", "_LOOP_NW"}:
+    if code == "pink" and ((a == "_PINK_STEP_E" and b == "_LOOP_NW") or (a == "_LOOP_NW" and b == "_PINK_STEP_E")):
         return pk_off
     return _edge_offset(ek, code, edge_lines, gap)
 
@@ -219,7 +229,7 @@ def compute_corridor_lanes(
                 (ax, ay), (bx, by) = base_pts[i], base_pts[i + 1]
                 ek = _canon(a, b)
                 nx, ny = _canon_normal(ek[0], ek[1], ax, ay, bx, by, lcx, lcy)
-                if code == "pink" and {a, b} == {"_PINK_STEP_W", "_PINK_STEP_E"}:
+                if code == "pink" and ((a == "_PINK_STEP_W" and b == "_PINK_STEP_E") or (a == "_PINK_STEP_E" and b == "_PINK_STEP_W")):
                     oa, ob = (g_off - lane_gap_px, pk_off) if a == "_PINK_STEP_W" else (pk_off, g_off - lane_gap_px)
                     seg_lines.append(((ax + nx * oa, ay + ny * oa), (bx + nx * ob, by + ny * ob), (bx - ax, by - ay)))
                     seg_offs.append(pk_off)
@@ -353,12 +363,16 @@ def snap_to_line_track(lat: float, lon: float, route_code: str, heading_deg: flo
     return al + t * (bl - al), ao + t * (bo - ao), br
 
 
+# ---------------------------------------------------------------------------
+# Train Matching, Lane Projection & Direction Rules
+# ---------------------------------------------------------------------------
 def project_train_to_screen_lane(
     raw_lat: float, raw_lon: float, route_code: str, heading_deg: float,
     route_screen_polylines, geo_to_screen,
     cached_match: tuple[int, int, float, float] | None = None,
     dir_sign: int | None = None,
 ) -> tuple[float, float, float]:
+    """Project a train onto its rendered parallel lane using cached arc-length tables."""
     polys = route_screen_polylines.get(route_code, ())
     if not polys:
         return (*geo_to_screen(raw_lat, raw_lon), heading_deg)
@@ -366,6 +380,7 @@ def project_train_to_screen_lane(
     poly = polys[b_seg]
     span = _REAL_TO_DISPLAY_SLICE.get((route_code, b_seg, b_edge))
     if span is not None:
+        # Derive travel sign from dir_sign (or real edge bearing) so schematic bends never flip arrows 180°.
         if dir_sign is not None:
             e_dir = 1 if dir_sign >= 0 else -1
         else:
@@ -373,24 +388,34 @@ def project_train_to_screen_lane(
             e_dir = -1 if rfwd is not None and abs(((rfwd - b_hdg + 180.0) % 360.0) - 180.0) > 90.0 else 1
         ia, ib = span
         nidx = getattr(poly, "node_indices", None)
-        p0_i, p1_i = (nidx[ia], nidx[ib] + 1) if nidx is not None and ib < len(nidx) else (ia, ib + 1)
+        if nidx is not None and ib < len(nidx):
+            p0_i, p1_i = nidx[ia], nidx[ib] + 1
+        else:
+            p0_i, p1_i = ia, ib + 1
         n_sub = p1_i - p0_i - 1
         if n_sub > 0:
             cache = getattr(poly, "_edge_arc_cache", None)
             if cache is not None:
-                data = cache.get((p0_i, p1_i))
+                key = (p0_i, p1_i)
+                data = cache.get(key)
                 if data is None:
-                    data = cache[(p0_i, p1_i)] = _span_arc_table(poly, p0_i, p1_i)
+                    data = _span_arc_table(poly, p0_i, p1_i)
+                    cache[key] = data
             else:
                 data = _span_arc_table(poly, p0_i, p1_i)
             cum, total, brngs = data
             td = b_t * total
-            k = min(n_sub - 1, bisect_left(cum, td))
+            k = bisect_left(cum, td)
+            if k >= n_sub:
+                k = n_sub - 1
             prev = 0.0 if k == 0 else cum[k - 1]
             slen = cum[k] - prev
             lt = 0.0 if slen < 1e-6 else max(0.0, min(1.0, (td - prev) / slen))
             p0, p1 = poly[p0_i + k], poly[p0_i + k + 1]
-            return p0[0] + lt * (p1[0] - p0[0]), p0[1] + lt * (p1[1] - p0[1]), brngs[k] if e_dir >= 0 else (brngs[k] + 180.0) % 360.0
+            px = p0[0] + lt * (p1[0] - p0[0])
+            py = p0[1] + lt * (p1[1] - p0[1])
+            br = brngs[k]
+            return px, py, (br if e_dir >= 0 else (br + 180.0) % 360.0)
     rx, ry = geo_to_screen(raw_lat, raw_lon)
     bx, by, bd2, bbr = rx, ry, float("inf"), b_hdg
     for pl in polys:
@@ -440,11 +465,14 @@ def infer_track_direction_sign(
     route_code: str, seg_idx: int, edge_idx: int, heading_deg: float,
     tr_dr: str = "", next_station_id: str = "", observed_heading_deg: float | None = None,
 ) -> int:
+    """Return authoritative direction (+1/-1): Loop > observed GPS > trDr > nextStaId > heading."""
     segs = LINE_TRACKS.get(route_code)
     seq = segs[seg_idx] if segs and 0 <= seg_idx < len(segs) else None
+    # 1. One-way Loop interior/exit edges (Brown CCW; Purple/Orange/Pink CW) are always +1.
     if seq and 0 <= edge_idx < len(seq) - 1 and is_one_way_loop_edge(route_code, seq[edge_idx], seq[edge_idx + 1]):
         return 1
     fwd = get_real_edge_bearing(route_code, seg_idx, edge_idx)
+    # 2. Observed GPS displacement (>= 0.03 mi) overrides stale/mislabeled API trDr.
     if observed_heading_deg is not None and fwd is not None:
         od = abs(((fwd - observed_heading_deg + 180.0) % 360.0) - 180.0)
         if od <= 60.0:
@@ -461,11 +489,13 @@ def infer_track_direction_sign(
     if fwd is not None and abs(heading_deg) > 1e-6:
         hd = abs(((fwd - heading_deg + 180.0) % 360.0) - 180.0)
         hdg_sign = 1 if hd <= 55.0 else (-1 if hd >= 125.0 else None)
+    # 3. CTA Appendix C trDr unless both next_station_id and heading agree against it.
     dr = _TRDR_SIGN.get(route_code, {}).get((tr_dr or "").strip())
     if dr is not None:
         if next_sign is not None and hdg_sign is not None and next_sign == hdg_sign and next_sign != dr:
             return next_sign
         return dr
+    # 4. Unambiguous next_station_id, then 5. compass heading alignment.
     if next_sign is not None:
         return next_sign
     return 1 if fwd is None or abs(((fwd - heading_deg + 180.0) % 360.0) - 180.0) <= 90.0 else -1

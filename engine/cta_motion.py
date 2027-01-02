@@ -106,6 +106,7 @@ def _infer_direction_sign(geom: TrackSegmentGeometry, edge_idx: int, aligned_hea
 
 def _resolve_gate_station(geom: TrackSegmentGeometry, edge_idx: int, verified_s: float, dir_sign: int,
                           next_station_id: str, max_station_skip: int = 4) -> tuple[int, float, str]:
+    """Rule 1: symmetric +/-0.02 mi station gate; never advance past an unverified station."""
     _ = (next_station_id, max_station_skip)
     last = len(geom.station_ids) - 1
     if dir_sign >= 0:
@@ -175,6 +176,7 @@ def format_smooth_offset(offset_miles: float) -> str:
 
 
 class SmoothMotionController:
+    """Persistent client-side ETA-guided kinematics (~60 fps Smooth / 1 Hz Realtime background)."""
     def __init__(self) -> None:
         self._states: dict[str, SmoothTrainState] = {}
         self._results: dict[str, SmoothMotionResult] = {}
@@ -277,6 +279,7 @@ class SmoothMotionController:
             self._results.pop(stale, None)
 
     def _compute_anti_pass_ceilings(self, now: datetime) -> dict[str, tuple[float, float | None]]:
+        """Rule 2: faster-updating rear chaser allows lead +0.05 mi buffer (evaluated rear->front)."""
         by_track: dict[tuple[str, int, int], list[SmoothTrainState]] = {}
         for st in self._states.values():
             by_track.setdefault((st.route_code, st.seg_idx, st.dir_sign), []).append(st)
@@ -316,6 +319,7 @@ class SmoothMotionController:
         return out
 
     def _target_cruise_mps(self, st: SmoothTrainState, now: datetime, eff_gate_s: float) -> tuple[float, str]:
+        """Hard guardrails (>+0.25 mi -> 0 mph stop; <-0.25 mi -> 3x speed) + delta-to-zero trim."""
         rem = (eff_gate_s - st.s_miles) * st.dir_sign
         if rem <= STATION_STOP_EPS_MILES:
             return 0.0, "Holding"
@@ -366,6 +370,7 @@ class SmoothMotionController:
         return res
 
     def step_all(self, dt_seconds: float, now: datetime) -> dict[str, SmoothMotionResult]:
+        """Advance all trains linearly (<= 5.6 mph/s accel/brake) and return isolated snapshot."""
         dt = max(0.0, min(MAX_DT_SECONDS, dt_seconds))
         if dt <= 0.0:
             return self.snapshot_results()

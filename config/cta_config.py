@@ -1,19 +1,21 @@
 """High-level user-tweakable CTA Train Map settings (no API keys or hard quota caps)."""
 from __future__ import annotations
 
-AT_STATION_MILES: float = 0.02
-MOVEMENT_EPS_DEG: float = 1e-5
+# --- Spatial definitions & map bounding box ---
+AT_STATION_MILES: float = 0.02        # Radius (mi) counting a train as "at" a station
+MOVEMENT_EPS_DEG: float = 1e-5        # Min GPS delta (~1 m) treated as real movement
 MAP_LAT_MIN: float = 41.705
 MAP_LAT_MAX: float = 42.088
 MAP_LON_MIN: float = -87.925
 MAP_LON_MAX: float = -87.585
-LOOP_CENTER_LAT: float = 41.8809
+LOOP_CENTER_LAT: float = 41.8809      # Loop box center for outward lane normals
 LOOP_CENTER_LON: float = -87.6282
 
+# --- Status thresholds & colors (white map theme) ---
 DUE_THRESHOLD_SECONDS: float = 30.0
-AGE_AGING_SECONDS: int = 45
+AGE_AGING_SECONDS: int = 45           # Fresh < 45s | Aging 45-89s | Stale >= 90s
 AGE_STALE_SECONDS: int = 90
-CENTER_COUNTER_MAX_SECONDS: int = 1000
+CENTER_COUNTER_MAX_SECONDS: int = 1000  # Switch in-dot counter to "Xm" at >= 1000s
 
 COLOR_FRESH = "#15803D"
 COLOR_AGING = "#CA8A04"
@@ -59,6 +61,7 @@ COLOR_YELLOW_TRACK_OUTLINE = "#9A7B00"
 COLOR_YELLOW_SWATCH_OUTLINE = "#713F12"
 COLOR_TRANSFER_PEDWAY = "#64748B"
 
+# --- Official CTA brand colors (fill, contrasting text) & readable label tints ---
 LINE_BRAND_COLORS: dict[str, tuple[str, str]] = {
     "red": ("#C60C30", "#FFFFFF"), "blue": ("#00A1DE", "#FFFFFF"),
     "brn": ("#62361B", "#FFFFFF"), "g": ("#009B3A", "#FFFFFF"),
@@ -70,6 +73,7 @@ LINE_LABEL_TEXT_COLOR: dict[str, str] = {
     "org": "#C9330F", "p": "#4B1F8C", "pink": "#B0386B", "y": "#8A6D00",
 }
 
+# --- Markers, station labels & zoom visibility tiers ---
 TRAIN_SIZE_SCALE: float = 1.25
 HALF_CIRCLE_SIZE_SCALE: float = 1.50
 ARROW_SIZE_SCALE: float = 1.50
@@ -82,6 +86,7 @@ MAX_LEADER_REACH_PX: float = 42.0
 LEADER_MIN_DISP_PX: float = 14.0
 LABEL_ROTATION_ANGLE_DEG: float = 45.0
 
+# --- Smooth Mode kinematics (linear accel, +/-0.25 mi guardrails, Rule 2 anti-pass) ---
 MAX_ACCEL_MPH_PER_SEC: float = 5.6
 NORMAL_CRUISE_MPH: float = 32.0
 MAX_TOP_SPEED_MPH: float = 55.0
@@ -93,6 +98,7 @@ LEAD_PASS_BUFFER_MILES: float = 0.05
 MOVE_WINDOW_SECONDS: float = 180.0
 HARD_RESET_GAP_MILES: float = 3.5
 
+# --- Window, sidebar, zoom & frame cadence ---
 APP_TITLE = "Chicago CTA 'L' Active Train Map"
 UI_FONT_FAMILY = "Segoe UI"
 TELEMETRY_FONT_FAMILY = "Consolas"
@@ -111,6 +117,7 @@ LOOP_FOCUS_ZOOM: float = 7.6
 SMOOTH_FRAME_TARGET_MS: int = 16
 STATIC_TICK_INTERVAL_MS: int = 1000
 
+# --- Simulation Mode fleet defaults (local mock payloads only) ---
 SIM_DEFAULT_SEED: int = 42
 SIM_DEFAULT_TRAINS_PER_LINE: dict[str, int] = {
     "red": 10, "blue": 10, "brn": 6, "g": 7, "org": 5, "p": 5, "pink": 5, "y": 2,

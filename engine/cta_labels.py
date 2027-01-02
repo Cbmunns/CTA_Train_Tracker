@@ -196,6 +196,7 @@ def _pt_box_dist(px: float, py: float, b: BBox) -> float:
 
 
 def _build_collision_grids(route_polys, node_boxes: Sequence[BBox], clearance: float, vw: int, vh: int):
+    """Index viewport-visible track segments and station nodes into 64px spatial grids."""
     sh = icfg.SPATIAL_GRID_CELL_SHIFT
     margin = cfg.MAX_LEADER_REACH_PX + icfg.LABEL_VIEWPORT_MARGIN_PAD_PX
     mx, my = (vw >> sh) + 1, (vh >> sh) + 1
@@ -209,12 +210,16 @@ def _build_collision_grids(route_polys, node_boxes: Sequence[BBox], clearance: f
                 if x1 < -margin or x0 > vw + margin or y1 < -margin or y0 > vh + margin:
                     continue
                 ent = (p1, p2, x0 - clearance, y0 - clearance, x1 + clearance, y1 + clearance)
-                for gx in range(max(0, int(ent[2]) >> sh), min(mx, int(ent[4]) >> sh) + 1):
-                    for gy in range(max(0, int(ent[3]) >> sh), min(my, int(ent[5]) >> sh) + 1):
+                gx0, gx1 = max(0, int(ent[2]) >> sh), min(mx, int(ent[4]) >> sh)
+                gy0, gy1 = max(0, int(ent[3]) >> sh), min(my, int(ent[5]) >> sh)
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
                         tg.setdefault((gx, gy), []).append(ent)
     for nb in node_boxes:
-        for gx in range(max(0, int(nb[0]) >> sh), min(mx, int(nb[2]) >> sh) + 1):
-            for gy in range(max(0, int(nb[1]) >> sh), min(my, int(nb[3]) >> sh) + 1):
+        gx0, gx1 = max(0, int(nb[0]) >> sh), min(mx, int(nb[2]) >> sh)
+        gy0, gy1 = max(0, int(nb[1]) >> sh), min(my, int(nb[3]) >> sh)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
                 ng.setdefault((gx, gy), []).append(nb)
     return tg, ng
 
@@ -242,6 +247,7 @@ def compute_station_label_layout(
     ep = icfg.LABEL_VIEWPORT_EDGE_PAD_PX
 
     def _clean(b: BBox) -> bool:
+        # Use explicit for-loops here instead of any() generators to avoid inner-loop frame overhead.
         x0, y0, x1, y1 = b
         if x0 < ep or y0 < ep or x1 > viewport_w - ep or y1 > viewport_h - ep:
             return False
@@ -249,14 +255,25 @@ def compute_station_label_layout(
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
                 cell = (gx, gy)
-                if any(x0 < px1 and x1 > px0 and y0 < py1 and y1 > py0 for px0, py0, px1, py1 in pgrid.get(cell, ())):
-                    return False
-                if any(x0 < nx1 and x1 > nx0 and y0 < ny1 and y1 > ny0 for nx0, ny0, nx1, ny1 in ngrid.get(cell, ())):
-                    return False
+                p_list = pgrid.get(cell)
+                if p_list:
+                    for px0, py0, px1, py1 in p_list:
+                        if x0 < px1 and x1 > px0 and y0 < py1 and y1 > py0:
+                            return False
+                n_list = ngrid.get(cell)
+                if n_list:
+                    for nx0, ny0, nx1, ny1 in n_list:
+                        if x0 < nx1 and x1 > nx0 and y0 < ny1 and y1 > ny0:
+                            return False
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
-                for p1, p2, s0, t0, s1, t1 in tgrid.get((gx, gy), ()):
-                    if not (x1 < s0 or x0 > s1 or y1 < t0 or y0 > t1) and segment_intersects_rect(p1, p2, b, pad=clr):
+                t_list = tgrid.get((gx, gy))
+                if not t_list:
+                    continue
+                for p1, p2, s0, t0, s1, t1 in t_list:
+                    if x1 < s0 or x0 > s1 or y1 < t0 or y0 > t1:
+                        continue
+                    if segment_intersects_rect(p1, p2, b, pad=clr):
                         return False
         return True
 
@@ -330,7 +347,11 @@ def compute_station_label_layout(
                         for s in (0.0, 12.0, -12.0, 22.0, -22.0):
                             _add_h(sn, dist, s)
 
-        pick = next((c for c in cands if _clean(c[0])), None)
+        pick = None
+        for cand in cands:
+            if _clean(cand[0]):
+                pick = cand
+                break
         if pick is None:
             pred = {"left": lambda a: a[0] < -0.1, "right": lambda a: a[0] > 0.1,
                     "above": lambda a: a[1] < -0.1, "below": lambda a: a[1] > 0.1}.get(forced)
@@ -387,24 +408,34 @@ def choose_callout_box(
     ost, sst, stamp = [0] * len(obstacle_boxes), [0] * len(saabbs), 0
 
     def _score(b: BBox) -> tuple[float, bool]:
+        # Stamp-deduplicated grid lookup scores overlap area + track hits without allocating sets.
         nonlocal stamp
         stamp += 1
+        cur_stamp = stamp
         bx0, by0, bx1, by1 = b
         ov, th = 0.0, 0
         for gx in range(math.floor(bx0) >> sh, (math.floor(bx1) >> sh) + 1):
             for gy in range(math.floor(by0) >> sh, (math.floor(by1) >> sh) + 1):
                 cell = (gx, gy)
-                for idx in ogrid.get(cell, ()):
-                    if ost[idx] != stamp:
-                        ost[idx] = stamp
+                o_list = ogrid.get(cell)
+                if o_list:
+                    for idx in o_list:
+                        if ost[idx] == cur_stamp:
+                            continue
+                        ost[idx] = cur_stamp
                         ob = obstacle_boxes[idx]
                         if bx0 < ob[2] and bx1 > ob[0] and by0 < ob[3] and by1 > ob[1]:
                             ov += (min(bx1, ob[2]) - max(bx0, ob[0])) * (min(by1, ob[3]) - max(by0, ob[1]))
-                for idx in sgrid.get(cell, ()):
-                    if sst[idx] != stamp:
-                        sst[idx] = stamp
+                s_list = sgrid.get(cell)
+                if s_list:
+                    for idx in s_list:
+                        if sst[idx] == cur_stamp:
+                            continue
+                        sst[idx] = cur_stamp
                         p1, p2, s0, t0, s1, t1 = saabbs[idx]
-                        if not (bx1 < s0 or bx0 > s1 or by1 < t0 or by0 > t1) and segment_intersects_rect(p1, p2, b, track_pad):
+                        if bx1 < s0 or bx0 > s1 or by1 < t0 or by0 > t1:
+                            continue
+                        if segment_intersects_rect(p1, p2, b, track_pad):
                             th += 1
         return ov + th * icfg.CALLOUT_TRACK_HIT_PENALTY, (ov == 0.0 and th == 0)
 

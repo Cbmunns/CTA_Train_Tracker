@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 
+# --- Geographic projection & static network validation bounds ---
 CHICAGO_CENTER_LAT: float = 41.88
 CHICAGO_COS_LAT: float = math.cos(math.radians(CHICAGO_CENTER_LAT))
 EARTH_RADIUS_MILES: float = 3958.7613
@@ -12,6 +13,7 @@ VALIDATION_LON_MIN: float = -88.0
 VALIDATION_LON_MAX: float = -87.5
 MAX_DISPLAY_COORD_DRIFT_DEG: float = 0.015
 
+# --- Corridor lane width, rounding & miter clamp internals ---
 TRACK_DRAW_ORDER: tuple[str, ...] = ("blue", "red", "y", "brn", "p", "g", "org", "pink")
 DEFAULT_LANE_GAP_PX: float = 5.5
 LINE_WIDTH_MIN: int = 3
@@ -51,6 +53,7 @@ GRID_STEP_DEG: float = 0.05
 LOOP_ARROW_MIN_SEG_LEN_PX: float = 18.0
 LOOP_ARROW_DOUBLE_SEG_LEN_PX: float = 78.0
 
+# --- Marker, station node & bunching highlight pixel geometry ---
 TRAIN_BASE_RADIUS_MIN_PX: float = 6.2
 TRAIN_BASE_RADIUS_MAX_PX: float = 9.5
 TRAIN_BASE_RADIUS_LW_MULT: float = 1.42
@@ -72,6 +75,7 @@ BUNCHING_ARROW_LENGTH_PX: float = 22.0
 BUNCHING_ARROW_OUTLINE_WIDTH_PX: float = 5.0
 BUNCHING_ARROW_FILL_WIDTH_PX: float = 2.8
 
+# --- Smooth Mode solver tuning (braking safety, ETA pacing & delta trim) ---
 DELAYED_CRUISE_FACTOR: float = 0.45
 DELAYED_MIN_CRUISE_FACTOR: float = 0.55
 DELAYED_EXPIRED_ETA_MIN_MPH: float = 24.0
@@ -93,6 +97,7 @@ ETA_CATCHUP_DELTA_MAX_MILES: float = 0.12
 ETA_SPEED_HYSTERESIS_MPH: float = 2.0
 MIN_TRACK_EDGE_MILES: float = 0.01
 
+# --- Spatial grid (bit shift 6 -> 64 px) & callout placement ---
 SPATIAL_GRID_CELL_SHIFT: int = 6
 LABEL_VIEWPORT_MARGIN_PAD_PX: float = 120.0
 LABEL_VIEWPORT_EDGE_PAD_PX: float = 3.0
@@ -119,6 +124,7 @@ CALLOUT_SEARCH_GAPS_PX: tuple[float, ...] = (20.0, 38.0, 62.0, 92.0, 130.0, 175.
 CALLOUT_LEADER_MIN_DIST_PX: float = 6.0
 CALLOUT_TRAIN_OBSTACLE_PAD_PX: float = 8.0
 
+# --- UI layout bounds, zoom step multipliers & startup timers ---
 WINDOW_MIN_WIDTH: int = 1080
 WINDOW_MIN_HEIGHT: int = 680
 CANVAS_DEFAULT_WIDTH: int = 740
@@ -146,6 +152,7 @@ INITIAL_TICK_DELAY_MS: int = 200
 INITIAL_POLL_DELAY_SEC: float = 0.2
 UI_REFRESH_INTERVAL_SEC: float = 1.0
 
+# --- Simulation Mode internal bounds ---
 SIM_MIN_EDGE_MILES: float = 0.05
 SIM_INIT_PROGRESS_MIN: float = 0.05
 SIM_INIT_PROGRESS_MAX: float = 0.9

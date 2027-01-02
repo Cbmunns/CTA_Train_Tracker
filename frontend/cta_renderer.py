@@ -76,6 +76,7 @@ class RenderState:
 
 
 class MapViewport:
+    """Geographic center/zoom state and zero-Tcl screen <-> lat/lon projections."""
     def __init__(self) -> None:
         self.center_lat = (MAP_LAT_MIN + MAP_LAT_MAX) * 0.5
         self.center_lon = (MAP_LON_MIN + MAP_LON_MAX) * 0.5
@@ -121,6 +122,7 @@ class MapViewport:
 
 
 class MapCanvasRenderer:
+    """Two-layer Tk Canvas renderer: cached static network layer + fast dynamic train layer."""
     def __init__(self, canvas: tk.Canvas, viewport: MapViewport) -> None:
         self.canvas, self.viewport = canvas, viewport
         self.train_hit_targets: list[tuple[str, float, float, float, TrainPosition]] = []
@@ -439,6 +441,7 @@ class MapCanvasRenderer:
                               width=icfg.BUNCHING_ARROW_FILL_WIDTH_PX, arrow=tk.LAST, arrowshape=(9, 11, 4.2),
                               capstyle=tk.ROUND, tags=("dynamic", "bunching_arrow"))
         if c.find_withtag("station_node"):
+            # Keep neon-yellow bunching strokes below station dots; pointer arrows stay on top.
             c.tag_lower("bunching_highlight", "station_node")
 
     def _draw_train_marker(self, tr: TrainPosition, key: str, tx: float, ty: float, hdg: float, r: float,
@@ -580,6 +583,7 @@ class MapCanvasRenderer:
                     if pinned:
                         self.dynamic_station_label_hit_targets.append((sid, *fbox, sta.name))
 
+        # Highlight priority: hovered > selected train callout > clicked station 3+3 arrivals card.
         target = hov_c or sel_c
         if target is not None:
             tr, tx, ty, hdg = target

@@ -23,6 +23,7 @@ from engine.cta_data import (
 
 _log = get_logger("api")
 
+# Parity-locked API spec version (must match tests/test_config_and_rules.py).
 API_SPEC_VERSION = "1.1.0"
 CTA_POSITIONS_URL = "https://lapi.transitchicago.com/api/1.0/ttpositions.aspx"
 DEFAULT_CREDENTIALS_PATH = Path(__file__).resolve().parent.parent / "credentials.py"
@@ -156,6 +157,7 @@ def load_api_key(credentials_path: Path = DEFAULT_CREDENTIALS_PATH) -> str:
 
 
 def default_http_transport(url: str, timeout: float) -> str:
+    """Perform one HTTPS GET and wrap errors into redacted CTAAPIError (no key leaks)."""
     req = Request(url, headers={"Accept": "application/json", "User-Agent": "CTATrainMapViewer/1.0"}, method="GET")
     try:
         with urlopen(req, timeout=timeout) as resp:
@@ -210,6 +212,7 @@ def _is_scheduled(item: dict[str, Any]) -> bool:
 
 
 def parse_positions_response(payload_text: str, snap_tracks: bool = True) -> FetchResult:
+    """Parse ttpositions JSON: drop scheduled/invalid coords and dedupe train_key by fresher prdt."""
     try:
         data = json.loads(payload_text)
     except ValueError as exc:
@@ -310,6 +313,7 @@ class CTATrainClient:
     def fetch_train_positions(
         self, routes: Iterable[str] | None = None, wait_for_slot: bool = False, max_wait_seconds: float | None = None
     ) -> FetchResult:
+        """Validate credentials & routes BEFORE quota; acquire slot BEFORE transport (no silent retries)."""
         api_key = self._resolve_api_key()
         target = _validate_routes(routes) if routes is not None else self.routes
         if wait_for_slot:

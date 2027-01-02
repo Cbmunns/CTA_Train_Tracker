@@ -31,6 +31,7 @@ class _USCentralFallbackTz(tzinfo):
         return "CDT" if self.dst(dt) != _ZERO else "CST"
 
     def fromutc(self, dt: datetime) -> datetime:
+        # Post-2007 US Central DST: spring forward 2nd Sun Mar 08:00 UTC; fall back 1st Sun Nov 07:00 UTC.
         if not isinstance(dt, datetime):
             raise TypeError("fromutc() requires a datetime argument")
         if dt.tzinfo is not self:

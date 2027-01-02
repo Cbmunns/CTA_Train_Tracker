@@ -17,6 +17,7 @@ from frontend.cta_widgets import build_sidebar_key_table
 
 
 class ActiveTrainsSidebar:
+    """Collapsible 7-column sortable table with row diffing, auto-width columns, and detail card."""
     def __init__(
         self, parent: tk.Widget, search_var: tk.StringVar,
         on_search_changed: Callable[[], None], on_sort_changed: Callable[[], None],
@@ -179,6 +180,7 @@ class ActiveTrainsSidebar:
         return items
 
     def refresh(self, trains: Sequence[TrainPosition], visible_route_set: set[str], last_moved_fn: Callable[[str], datetime | None], now: datetime) -> None:
+        """Diff (values, tag) via _row_cache to skip redundant Tcl updates; no-op when collapsed."""
         if not self.visible:
             return
         cur_order = list(self.train_tree.get_children())
@@ -255,6 +257,7 @@ class ActiveTrainsSidebar:
 
 
 class BunchingLogWindow:
+    """Popup showing edge & forward/rear train-pair bunching counters with vertical scrollbars."""
     def __init__(
         self, master: tk.Misc, tracker: BunchingTracker,
         on_edge_click: Callable[[DirectedEdge], None], on_pair_click: Callable[[tuple[str, str]], None],

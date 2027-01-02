@@ -44,6 +44,7 @@ POLL_SLIDER_MAX_SECONDS = int(DEFAULT_POLL_INTERVAL_SECONDS)
 
 
 class CTAMapApp(tk.Tk):
+    """Main window coordinating polling, rate limits, trackers, rendering, and sidebar UI."""
     def __init__(self, start_simulated: bool = False, poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS) -> None:
         super().__init__()
         self.title(cfg.APP_TITLE)
@@ -109,7 +110,9 @@ class CTAMapApp(tk.Tk):
         self._fit_after_id = self.after(icfg.INITIAL_FIT_DELAY_MS, self._fit_map_to_network)
         self._tick_after_id = self.after(icfg.INITIAL_TICK_DELAY_MS, self._tick_loop)
 
+    # ------------------------------------------------------------------
     # Compatibility properties forwarding to extracted components
+    # ------------------------------------------------------------------
     @property
     def _fetch_in_flight(self) -> bool: return self._in_flight_generation == self._mode_generation
     @_fetch_in_flight.setter
@@ -647,6 +650,7 @@ class CTAMapApp(tk.Tk):
         self._update_detail_card()
 
     def _tick_loop(self) -> None:
+        """Main resilient tick loop: 16 ms in Smooth Mode, 1000 ms in Realtime Mode."""
         if self._closing:
             return
         t0 = time.monotonic()
@@ -687,6 +691,7 @@ class CTAMapApp(tk.Tk):
                     self._tick_after_id = None
 
     def _trigger_fetch(self, manual: bool = False) -> None:
+        """Launch a single-flight background poll tagged with _mode_generation."""
         if self._fetch_in_flight:
             return
         if not self.simulation_mode and not self.api_client.credentials_path.exists():
@@ -726,6 +731,7 @@ class CTAMapApp(tk.Tk):
             self.status_message, self.status_is_error = "Requesting updated train positions...", False
 
     def _drain_results(self, now: datetime | None = None) -> bool:
+        """Consume worker queue results, discarding stale polls from prior Live/Sim modes."""
         did_redraw, cur_now = False, now or chicago_now()
         while True:
             try:

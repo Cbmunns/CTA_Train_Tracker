@@ -21,6 +21,9 @@ DrawRef = tuple[str, int, int]
 _EST_DWELL_SEC, _EST_CRUISE_FACTOR = 25.0, 0.78
 
 
+# ---------------------------------------------------------------------------
+# Train Classification, Due Check & Sidebar Sorting
+# ---------------------------------------------------------------------------
 def is_train_due(tr: TrainPosition, now: datetime) -> bool:
     return tr.is_approaching or (tr.arrival_time is not None and seconds_between(tr.arrival_time, now) <= cfg.DUE_THRESHOLD_SECONDS)
 
@@ -120,6 +123,7 @@ def find_bunched_edge_details(
     matches: list[tuple[str, str, int, int, float, float]],
     directions: dict[str, tuple[str, str]] | None = None,
 ) -> dict[DirectedEdge, tuple[DrawRef, set[str]]]:
+    """Find directed edges with 2+ same-line, same-direction trains (+/-0.02 mi node tolerance)."""
     edge_trains: dict[DirectedEdge, set[str]] = {}
     past_start: dict[DirectedEdge, bool] = {}
     draw_refs: dict[DirectedEdge, DrawRef] = {}
@@ -160,6 +164,7 @@ def find_bunched_edge_details(
                 past_start[de] = True
             draw_refs.setdefault(de, (code, seg_idx, ei))
 
+    # Suppress departing edge (u, v) when all trains remain at u and are already bunched on incoming (prev, u).
     cands = {de: tks for de, tks in edge_trains.items() if len(tks) >= 2}
     return {
         de: (draw_refs[de], tks) for de, tks in cands.items()
@@ -199,6 +204,7 @@ def format_train_pair_label(pair: tuple[str, str]) -> str:
 
 
 class BunchingTracker:
+    """Tracks active real-GPS bunching flags and edge-triggered event/pair counters."""
     def __init__(self) -> None:
         self.active_edges: dict[DirectedEdge, DrawRef] = {}
         self.edge_counts: dict[DirectedEdge, int] = {}
@@ -299,6 +305,7 @@ def compute_station_next_trains(
     station_id: str, trains: Sequence[TrainPosition], seg_match_fn: Callable[[TrainPosition], SegMatch],
     now: datetime, visible_route_set: set[str] | None = None, per_direction: int = 3,
 ) -> dict[str, list[StationArrivalEntry]]:
+    """Predict next 3 approaching trains per direction (6 total) with O(1) route pre-filtering."""
     buckets: dict[str, list[StationArrivalEntry]] = {"1": [], "5": []}
     sta = STATION_BY_ID.get(station_id)
     if sta is None:

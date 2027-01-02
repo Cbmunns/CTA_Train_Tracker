@@ -24,6 +24,7 @@ def _redact_arg(arg: object) -> object:
 
 
 class RedactingFilter(logging.Filter):
+    """Scrub API keys from record messages, args (incl. Exception objects), and exc_text."""
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = redact_secrets(record.msg)
@@ -40,6 +41,7 @@ class RedactingFilter(logging.Filter):
 
 
 class RedactingFormatter(logging.Formatter):
+    """Scrub API keys from the fully formatted log line, including tracebacks."""
     def format(self, record: logging.LogRecord) -> str:
         return redact_secrets(super().format(record))
 

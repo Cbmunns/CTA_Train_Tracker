@@ -15,6 +15,7 @@ from backend.cta_logging import get_logger
 
 _log = get_logger("rate_limiter")
 
+# Hard policy caps (must stay decoupled from config/*.py).
 RATE_LIMIT_SPEC_VERSION = "1.0.0"
 MAX_TX_PER_MINUTE = 30
 WINDOW_SECONDS = 60.0
@@ -131,6 +132,7 @@ class RateLimiter:
                 self._tx_today = cnt
 
     def _save_daily_state_locked(self) -> None:
+        # Atomic PID-scoped temp write + replace() so restarts cannot lose or corrupt daily count.
         if self.state_file is None:
             return
         payload = {"utc_day": self._utc_day, "tx_today": self._tx_today,
@@ -156,6 +158,7 @@ class RateLimiter:
             self._save_daily_state_locked()
 
     def acquire(self) -> None:
+        """Reserve one quota slot immediately or raise RateLimitExceededError."""
         with self._lock:
             now_mono = self._monotonic()
             reason, retry = self._retry_after_locked(now_mono)
@@ -178,6 +181,7 @@ class RateLimiter:
             return False
 
     def wait_and_acquire(self, max_wait_seconds: float | None = None) -> None:
+        """Sleep until a per-minute slot opens; never waits past the daily cap."""
         deadline = self._monotonic() + max(0.0, max_wait_seconds) if max_wait_seconds is not None else None
         while True:
             with self._lock:

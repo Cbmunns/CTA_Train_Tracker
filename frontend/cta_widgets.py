@@ -20,6 +20,8 @@ MAP_KEY_ITEMS: tuple[tuple[str, str], ...] = (
     ("nearest", "Blue dashed = Nearest station"), ("next", "Green dashed = Next station"),
     ("bunching", "Neon yellow = Bunching (2+)"),
 )
+# Like-kind semantic pairs kept together whenever width allows:
+# (Stations), (Train markers), (Status rings), (Selected station rings), (Bunching).
 MAP_KEY_GROUPS: tuple[tuple[int, ...], ...] = ((0, 1), (2, 3), (4, 5), (6, 7), (8,))
 
 
@@ -27,6 +29,7 @@ def pack_key_groups_into_rows(
     item_widths: Sequence[int], groups: Sequence[tuple[int, ...]], max_width: int,
     item_gap_px: int = 10, group_gap_px: int = 17,
 ) -> tuple[tuple[tuple[int, ...], ...], ...]:
+    """Pack legend groups into balanced rows via First-Fit Decreasing, splitting only on narrow widths."""
     if not groups or not item_widths:
         return ()
     limit = max(1, int(max_width))
