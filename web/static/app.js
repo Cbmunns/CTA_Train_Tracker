@@ -1,4 +1,8 @@
-/* Zero-dependency SVG + Glass UI client matching the original Hybrid 3+5 concept & Type C Mini Railcar Capsules. */
+/* Zero-dependency SVG + Glass UI client:
+ * - Hybrid 3+5 floating glass chrome + exact Type C Mini Railcar Capsules
+ * - Exact main-branch track spacing, rounded corridors, transfer pills,
+ *   Loop one-way chevrons, and collision-free cta_labels.py station labels
+ */
 (() => {
   "use strict";
 
@@ -12,6 +16,7 @@
   const $ = (id) => document.getElementById(id);
 
   let NET = null;
+  let SCENE = null;
   let STATE = null;
   const visibleLines = new Set();
   const pinnedStations = new Set();
@@ -23,11 +28,11 @@
   let sortCol = "line";
   let sortAsc = true;
   let pollTimer = null;
+  let sceneTimer = null;
+  let sceneSeq = 0;
 
-  // Camera state in 1000x1000 SVG world space.
-  // Offset cx slightly right so Chicago sits centered in the open left half behind the floating right card.
-  const DEFAULT_CAM = { cx: 810, cy: 500, zoom: 1.0 };
-  let cam = { ...DEFAULT_CAM };
+  // Exact MapViewport camera state (matching main branch)
+  let cam = { lat: 41.8965, lon: -87.755, zoom: 1.0 };
   let drag = null;
 
   const svg = $("map-svg");
@@ -37,11 +42,88 @@
   const lineShortBadge = {
     red: "R", blue: "B", brn: "Br", g: "G", org: "O", p: "P", pink: "Pk", y: "Y",
   };
-  // Darker readable ink color for Yellow line text on white table rows
   const lineTextInk = (code, hex) => (code === "y" ? "#a16207" : hex);
 
-  function strokeScale() {
-    return Math.max(0.18, 1.0 / Math.pow(cam.zoom, 0.72));
+  function stageSize() {
+    const r = $("map-stage").getBoundingClientRect();
+    return { w: Math.max(300, Math.round(r.width)), h: Math.max(300, Math.round(r.height)) };
+  }
+
+  function openCanvasCenterX(w) {
+    const dr = $("drawer");
+    if (dr.classList.contains("collapsed")) return w * 0.5;
+    const drLeft = dr.getBoundingClientRect().left - $("map-stage").getBoundingClientRect().left;
+    return (120 + Math.max(360, drLeft)) * 0.5;
+  }
+
+  function viewportScaleFor(w, h, zoom) {
+    const cosLat = Math.cos((41.88 * Math.PI) / 180);
+    const lonSpan = (NET.world.lon_max - NET.world.lon_min) * cosLat;
+    const latSpan = NET.world.lat_max - NET.world.lat_min;
+    const base = Math.min((w - 80) / lonSpan, (h - 70) / latSpan);
+    return { scale: base * zoom, lonScale: base * zoom * cosLat };
+  }
+
+  function shiftedCenterLon(targetLon, w, h, zoom) {
+    const { lonScale } = viewportScaleFor(w, h, zoom);
+    const dxPx = (w * 0.5) - openCanvasCenterX(w);
+    return targetLon + dxPx / lonScale;
+  }
+
+  function setDefaultCam() {
+    const { w, h } = stageSize();
+    cam.zoom = 1.0;
+    cam.lat = NET.world.center_lat;
+    cam.lon = shiftedCenterLon(NET.world.center_lon, w, h, cam.zoom);
+  }
+
+  function setLoopCam() {
+    const { w, h } = stageSize();
+    cam.zoom = NET.world.loop_zoom;
+    cam.lat = NET.world.loop_lat;
+    cam.lon = shiftedCenterLon(NET.world.loop_lon, w, h, cam.zoom);
+  }
+
+  function activeRoutesParam() {
+    return NET.route_order.filter((c) => visibleLines.has(c)).join(",");
+  }
+
+  function viewQueryString(includeMode = false) {
+    const { w, h } = stageSize();
+    const qs = new URLSearchParams({
+      w: String(w),
+      h: String(h),
+      lat: cam.lat.toFixed(6),
+      lon: cam.lon.toFixed(6),
+      zoom: cam.zoom.toFixed(4),
+      routes: activeRoutesParam(),
+    });
+    if (includeMode) qs.set("sta_mode", labelMode);
+    return qs.toString();
+  }
+
+  function liveProject(lat, lon) {
+    if (!SCENE) return { x: 0, y: 0 };
+    return {
+      x: SCENE.w * 0.5 + (lon - cam.lon) * SCENE.scale_lon,
+      y: SCENE.h * 0.5 - (lat - cam.lat) * SCENE.scale_lat,
+    };
+  }
+
+  function applyInstantPreviewTransform() {
+    if (!SCENE) return;
+    const tx = (SCENE.lon - cam.lon) * SCENE.scale_lon;
+    const ty = -(SCENE.lat - cam.lat) * SCENE.scale_lat;
+    const sz = cam.zoom / SCENE.zoom;
+    const cx = SCENE.w * 0.5, cy = SCENE.h * 0.5;
+    if (Math.abs(sz - 1) < 1e-4) {
+      vpGroup.setAttribute("transform", `translate(${tx.toFixed(2)} ${ty.toFixed(2)})`);
+    } else {
+      vpGroup.setAttribute(
+        "transform",
+        `translate(${(cx + tx).toFixed(2)} ${(cy + ty).toFixed(2)}) scale(${sz.toFixed(4)}) translate(${(-cx).toFixed(2)} ${(-cy).toFixed(2)})`
+      );
+    }
   }
 
   function compactEta(t) {
@@ -62,270 +144,248 @@
     return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
   }
 
-  function applyCamera() {
-    const tx = 500 - cam.cx * cam.zoom;
-    const ty = 500 - cam.cy * cam.zoom;
-    vpGroup.setAttribute("transform", `translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${cam.zoom.toFixed(4)})`);
-    updateZoomScaledLayers();
-    updateLabelVisibility();
-    updateLoopArrowVisibility();
-    renderBunching();
-    renderSelectedStationRings();
-    renderTrains();
-  }
-
-  function updateZoomScaledLayers() {
-    const inv = strokeScale();
-    const lw = 4.5 * inv;
-    $("layer-geo-labels").style.display = cam.zoom < 2.6 ? "" : "none";
-
-    for (const pl of $("layer-tracks").querySelectorAll("polyline")) {
-      const k = pl.getAttribute("data-kind");
-      if (k === "halo") pl.setAttribute("stroke-width", (lw + 2.2 * inv).toFixed(2));
-      else if (k === "y-in") pl.setAttribute("stroke-width", Math.max(0.6, lw - 1.8 * inv).toFixed(2));
-      else pl.setAttribute("stroke-width", lw.toFixed(2));
-    }
-    for (const elN of $("layer-stations").querySelectorAll("line")) {
-      const k = elN.getAttribute("data-kind");
-      elN.setAttribute("stroke-width", ((k === "outer" ? 8.0 : 5.2) * inv).toFixed(2));
-    }
-    for (const elC of $("layer-stations").querySelectorAll("circle")) {
-      const isT = elC.getAttribute("data-term") === "1";
-      elC.setAttribute("r", ((isT ? 4.4 : 3.0) * inv).toFixed(2));
-      elC.setAttribute("stroke-width", ((isT ? 1.8 : 1.3) * inv).toFixed(2));
-    }
-    for (const lk of $("layer-transfers").querySelectorAll("polyline")) {
-      const solid = lk.getAttribute("data-solid") === "1";
-      lk.setAttribute("stroke-width", ((solid ? 2.0 : 1.4) * inv).toFixed(2));
-    }
-    for (const a of $("layer-loop-arrows").querySelectorAll("g")) {
-      const base = a.getAttribute("data-base");
-      a.setAttribute("transform", `${base} scale(${(inv * 1.12).toFixed(3)})`);
-    }
-  }
-
-  function worldToScreen(wx, wy) {
-    const pt = svg.createSVGPoint();
-    pt.x = (wx * cam.zoom) + (500 - cam.cx * cam.zoom);
-    pt.y = (wy * cam.zoom) + (500 - cam.cy * cam.zoom);
-    const m = svg.getScreenCTM();
-    if (!m) return { x: 0, y: 0 };
-    const sp = pt.matrixTransform(m);
-    const stage = $("map-stage").getBoundingClientRect();
-    return { x: sp.x - stage.left, y: sp.y - stage.top };
-  }
-
   function ptsAttr(pts) {
     return pts.map((p) => `${p[0]},${p[1]}`).join(" ");
   }
 
-  function buildStaticMap() {
-    // Full-bleed subtle dot-matrix land texture extending well past 0..1000
+  function mapTkAnchor(anchor) {
+    const a = String(anchor || "w").toLowerCase();
+    if (a.includes("e")) return "end";
+    if (a.includes("w")) return "start";
+    return "middle";
+  }
+
+  async function refreshScene(immediate = false) {
+    clearTimeout(sceneTimer);
+    const run = async () => {
+      if (!NET) return;
+      const mySeq = ++sceneSeq;
+      const [sceneRes, stateRes] = await Promise.all([
+        fetch(`/api/scene?${viewQueryString(true)}`, { cache: "no-store" }),
+        fetch(`/api/state?${viewQueryString(false)}`, { cache: "no-store" }),
+      ]);
+      if (mySeq !== sceneSeq) return;
+      if (sceneRes.ok) {
+        SCENE = await sceneRes.json();
+        svg.setAttribute("viewBox", `0 0 ${SCENE.w} ${SCENE.h}`);
+        vpGroup.setAttribute("transform", "");
+        renderScene();
+      }
+      if (stateRes.ok) {
+        STATE = await stateRes.json();
+        renderAll();
+      }
+    };
+    if (immediate) await run();
+    else sceneTimer = setTimeout(run, 70);
+  }
+
+  function renderScene() {
+    if (!SCENE) return;
+    const lw = SCENE.line_width;
+
+    // Subtle full-bleed dot land pattern
     const gGrid = $("layer-grid");
     gGrid.innerHTML = "";
-    el("rect", { x: -1200, y: -600, width: 3400, height: 2200, fill: "url(#land-dots)" }, gGrid);
+    el("rect", { x: -1200, y: -1200, width: SCENE.w + 2400, height: SCENE.h + 2400, fill: "url(#land-dots)" }, gGrid);
 
-    // Lake Michigan extending far east/north/south so full-bleed viewport stays continuous behind floating card
+    // Lake Michigan & Chicago River
     const gWater = $("layer-water");
     gWater.innerHTML = "";
-    const lakePts = NET.lake_polygon.map(([x, y]) => [x, y]);
-    // Extend eastern lake boundary far offscreen so no clipped vertical edge shows under the right card
-    const maxLakeX = Math.max(...lakePts.map((p) => p[0]));
-    const extendedLake = lakePts.map(([x, y]) => {
-      if (x >= maxLakeX - 2) return [2200, y];
-      if (y <= 15) return [x, -500];
-      if (y >= 985) return [x, 1500];
-      return [x, y];
-    });
-    el("polygon", {
-      points: ptsAttr(extendedLake),
-      fill: "#e6f2f9", stroke: "#c5ddef", "stroke-width": 1.3,
-    }, gWater);
-    for (const seg of NET.river_lines) {
+    if (SCENE.lake_polygon.length >= 3) {
+      el("polygon", {
+        points: ptsAttr(SCENE.lake_polygon),
+        fill: "#e8f3fa", stroke: "#c2dcef", "stroke-width": 1.3,
+      }, gWater);
+    }
+    for (const seg of SCENE.river_lines) {
       el("polyline", {
         points: ptsAttr(seg), fill: "none", stroke: "#d4e8f5",
-        "stroke-width": 3.2, "stroke-linecap": "round", "stroke-linejoin": "round",
+        "stroke-width": SCENE.river_w, "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gWater);
     }
 
-    // Subtle geographic labels
+    // Geographic labels (hidden inside Loop zoom matching clean editorial view)
     const gGeo = $("layer-geo-labels");
     gGeo.innerHTML = "";
-    for (const g of NET.geo_labels) {
-      const t = el("text", {
-        x: g.x, y: g.y, "text-anchor": "middle", "font-size": g.size * 1.12,
-        class: g.text === "LAKE MICHIGAN" ? "geo-label lake" : "geo-label",
-      }, gGeo);
-      t.textContent = g.text;
+    if (SCENE.zoom < 2.6) {
+      for (const g of SCENE.geo_labels) {
+        const t = el("text", {
+          x: g.x, y: g.y, "text-anchor": "middle", "font-size": g.size,
+          class: g.text === "LAKE MICHIGAN" ? "geo-label lake" : "geo-label",
+        }, gGeo);
+        t.textContent = g.text;
+      }
     }
 
-    renderTracksAndStations();
-  }
-
-  function renderTracksAndStations() {
+    // Exact main-branch concentric rounded corridor tracks
     const gTracks = $("layer-tracks");
-    const gXfer = $("layer-transfers");
-    const gArrows = $("layer-loop-arrows");
-    const gSta = $("layer-stations");
-    const gLbl = $("layer-labels");
-    gTracks.innerHTML = gXfer.innerHTML = gArrows.innerHTML = gSta.innerHTML = gLbl.innerHTML = "";
-
-    const lw = 4.5;
+    gTracks.innerHTML = "";
     for (const code of NET.draw_order) {
-      if (!visibleLines.has(code)) continue;
-      const segs = NET.tracks_svg[code] || [];
+      const segs = SCENE.tracks[code];
+      if (!segs || !segs.length) continue;
       const col = NET.lines[code].color;
+      // Halo pass first so crossings separate cleanly just like main
       for (const pts of segs) {
-        if (pts.length < 2) continue;
-        const pa = ptsAttr(pts);
         el("polyline", {
-          points: pa, fill: "none", stroke: "#f8fafc", "stroke-width": lw + 2.4,
-          "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "halo",
+          points: ptsAttr(pts), fill: "none", stroke: "#f8fafc", "stroke-width": lw + 2,
+          "stroke-linecap": "round", "stroke-linejoin": "round",
         }, gTracks);
+      }
+      for (const pts of segs) {
         if (code === "y") {
           el("polyline", {
-            points: pa, fill: "none", stroke: "#9a7b00", "stroke-width": lw,
-            "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "main",
+            points: ptsAttr(pts), fill: "none", stroke: "#9a7b00", "stroke-width": lw,
+            "stroke-linecap": "round", "stroke-linejoin": "round",
           }, gTracks);
           el("polyline", {
-            points: pa, fill: "none", stroke: col, "stroke-width": lw - 1.9,
-            "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "y-in",
+            points: ptsAttr(pts), fill: "none", stroke: col, "stroke-width": Math.max(1, lw - 2),
+            "stroke-linecap": "round", "stroke-linejoin": "round",
           }, gTracks);
         } else {
           el("polyline", {
-            points: pa, fill: "none", stroke: col, "stroke-width": lw,
-            "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "main",
+            points: ptsAttr(pts), fill: "none", stroke: col, "stroke-width": lw,
+            "stroke-linecap": "round", "stroke-linejoin": "round",
           }, gTracks);
         }
       }
     }
 
-    // One-way Loop chevrons
-    for (const a of NET.loop_arrows) {
-      if (!visibleLines.has(a.route)) continue;
-      const base = `translate(${a.x} ${a.y}) rotate(${a.angle})`;
-      const grp = el("g", { transform: base, "data-base": base }, gArrows);
+    // Exact main-branch Loop one-way chevrons
+    const gArrows = $("layer-loop-arrows");
+    gArrows.innerHTML = "";
+    for (const a of SCENE.loop_arrows) {
+      const cs = a.size;
+      const grp = el("g", { transform: `translate(${a.x} ${a.y}) rotate(${a.angle})` }, gArrows);
       el("polyline", {
-        points: "-2.2,-2.5 2.0,0 -2.2,2.5", fill: "none", stroke: "#ffffff",
-        "stroke-width": 1.3, "stroke-linecap": "round", "stroke-linejoin": "round",
+        points: `${(-cs * 0.52).toFixed(2)},${(-cs * 0.62).toFixed(2)} ${(cs * 0.52).toFixed(2)},0 ${(-cs * 0.52).toFixed(2)},${(cs * 0.62).toFixed(2)}`,
+        fill: "none", stroke: "#ffffff", "stroke-width": a.sw,
+        "stroke-linecap": "round", "stroke-linejoin": "round",
       }, grp);
     }
 
-    // Loop Red <-> Blue pedestrian transfer links
-    if (visibleLines.has("red") && visibleLines.has("blue")) {
-      for (const lk of NET.transfer_links) {
-        el("polyline", {
-          points: ptsAttr(lk.points), fill: "none",
-          stroke: lk.kind === "solid" ? "#0f172a" : "#64748b",
-          "stroke-width": lk.kind === "solid" ? 2.0 : 1.5,
-          "stroke-dasharray": lk.kind === "dashed" ? "3,3" : "",
-          "stroke-linecap": "round", "data-solid": lk.kind === "solid" ? "1" : "0",
-        }, gXfer);
-      }
+    // Exact main-branch Red <-> Blue pedestrian links
+    const gXfer = $("layer-transfers");
+    gXfer.innerHTML = "";
+    for (const lk of SCENE.transfer_links) {
+      el("polyline", {
+        points: ptsAttr(lk.points), fill: "none",
+        stroke: lk.kind === "solid" ? "#0f172a" : "#64748b",
+        "stroke-width": lk.sw,
+        "stroke-dasharray": lk.kind === "dashed" ? "3,3" : "",
+        "stroke-linecap": "round",
+      }, gXfer);
     }
 
-    // Station nodes
-    for (const s of NET.stations) {
-      const vLines = s.lines.filter((c) => visibleLines.has(c));
-      if (!vLines.length) continue;
+    // Exact main-branch station nodes & transfer pills
+    const gSta = $("layer-stations");
+    gSta.innerHTML = "";
+    for (const s of SCENE.stations) {
       const nodeG = el("g", { class: "sta-node", "data-sid": s.id }, gSta);
-      if (vLines.length >= 2 && s.span >= 2.0) {
+      if (s.is_pill) {
         el("line", {
           x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-          stroke: "#0f172a", "stroke-width": 8.0, "stroke-linecap": "round", "data-kind": "outer",
+          stroke: "#0f172a", "stroke-width": s.pill_outer + 2.6, "stroke-linecap": "round",
         }, nodeG);
         el("line", {
           x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-          stroke: "#ffffff", "stroke-width": 5.2, "stroke-linecap": "round", "data-kind": "inner",
+          stroke: "#ffffff", "stroke-width": Math.max(1.5, s.pill_outer - 0.6), "stroke-linecap": "round",
         }, nodeG);
       } else {
-        const r = s.is_terminal ? 4.4 : 3.0;
-        const col = (s.is_terminal || s.is_transfer) ? "#0f172a" : NET.lines[vLines[0]].color;
+        const col = (s.is_terminal || s.is_transfer) ? "#0f172a" : NET.lines[s.lines[0]].color;
         el("circle", {
-          cx: s.x, cy: s.y, r, fill: "#ffffff", stroke: col,
-          "stroke-width": (s.is_terminal || s.is_transfer) ? 1.8 : 1.3,
-          "data-term": s.is_terminal ? "1" : "0",
+          cx: s.x, cy: s.y, r: s.r, fill: "#ffffff", stroke: col,
+          "stroke-width": (s.is_terminal || s.is_transfer) ? 2.0 : 1.5,
         }, nodeG);
       }
       nodeG.addEventListener("click", (ev) => {
         ev.stopPropagation();
         onStationClick(s.id);
       });
-
-      // Keep terminal labels cleanly offset away from parked railcar capsules
-      let dx = 12, dy = 2.5, anchor = "start";
-      if (s.is_terminal) {
-        if (s.compact.includes("O'Hare")) { dx = -4; dy = -16; anchor = "middle"; }
-        else if (s.compact.includes("Linden")) { dx = -10; dy = 2; anchor = "end"; }
-        else if (s.compact.includes("Dempster")) { dx = -10; dy = 3; anchor = "end"; }
-        else if (s.compact.includes("Howard")) { dx = 14; dy = -4; anchor = "start"; }
-        else if (s.compact.includes("Kimball")) { dx = -10; dy = -12; anchor = "end"; }
-        else if (s.compact.includes("Harlem")) { dx = -4; dy = -15; anchor = "middle"; }
-        else if (s.compact.includes("Forest Park")) { dx = -10; dy = 14; anchor = "end"; }
-        else if (s.compact.includes("Cermak")) { dx = -8; dy = 15; anchor = "end"; }
-        else if (s.compact.includes("Midway")) { dx = -12; dy = 13; anchor = "end"; }
-        else if (s.compact.includes("Ashland")) { dx = -8; dy = 16; anchor = "end"; }
-        else if (s.compact.includes("Cottage")) { dx = 14; dy = 10; anchor = "start"; }
-        else if (s.compact.includes("95th")) { dx = 12; dy = 4; anchor = "start"; }
-      } else if (s.loop_side === "left") { dx = -12; dy = 2.5; anchor = "end"; }
-      else if (s.loop_side === "right") { dx = 12; dy = 2.5; anchor = "start"; }
-      else if (s.loop_side === "above") { dx = 0; dy = -11; anchor = "middle"; }
-      else if (s.loop_side === "below") { dx = 0; dy = 14; anchor = "middle"; }
-
-      const txt = el("text", {
-        x: s.x + dx, y: s.y + dy, "text-anchor": anchor,
-        "font-size": s.is_terminal ? 11.2 : 8.5,
-        class: "sta-label", "data-sid": s.id,
-        "data-bx": s.x, "data-by": s.y, "data-dx": dx, "data-dy": dy,
-        "data-term": s.is_terminal ? "1" : "0",
-        "data-xfer": s.is_transfer ? "1" : "0",
-        "data-loop": s.loop_side ? "1" : "0",
-      }, gLbl);
-      txt.textContent = s.compact;
-      txt.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        onStationClick(s.id);
-      });
     }
 
-    updateZoomScaledLayers();
-    updateLabelVisibility();
-    updateLoopArrowVisibility();
-  }
+    // Exact main-branch collision-free station labels (engine/cta_labels.py)
+    const gLbl = $("layer-labels");
+    gLbl.innerHTML = "";
+    // Leader lines pass underneath label cards
+    for (const item of SCENE.labels) {
+      if (!item.leader) continue;
+      const [bx0, by0, bx1, by1] = item.box;
+      el("line", {
+        x1: item.sx, y1: item.sy,
+        x2: Math.max(bx0, Math.min(bx1, item.sx)),
+        y2: Math.max(by0, Math.min(by1, item.sy)),
+        stroke: "#94a3b8", "stroke-width": 1, "stroke-dasharray": "2,2",
+      }, gLbl);
+    }
 
-  function updateLoopArrowVisibility() {
-    $("layer-loop-arrows").style.display = cam.zoom >= NET.thresholds.loop_arrows_min_zoom ? "" : "none";
-  }
-
-  function updateLabelVisibility() {
-    const inv = strokeScale();
-    const labels = $("layer-labels").querySelectorAll("text.sta-label");
-    const fs = 10.6 * inv;
-    for (const t of labels) {
-      const sid = t.getAttribute("data-sid");
-      const isTerm = t.getAttribute("data-term") === "1";
-      const isXfer = t.getAttribute("data-xfer") === "1";
-      const isLoop = t.getAttribute("data-loop") === "1";
-      let show = false;
-      if (labelMode === "All") show = true;
-      else if (labelMode === "Off") show = pinnedStations.has(sid);
-      else {
-        if (isTerm) show = true;
-        else if (isXfer && cam.zoom >= 2.2) show = true;
-        else if (isLoop && cam.zoom >= 3.2) show = true;
-        else if (cam.zoom >= 4.0) show = true;
+    for (const item of SCENE.labels) {
+      if (item.angle !== 0) {
+        const row = item.rows[0];
+        const t = el("text", {
+          x: 0, y: 0,
+          transform: `translate(${item.ax} ${item.ay}) rotate(${-item.angle})`,
+          "text-anchor": mapTkAnchor(item.anchor),
+          "dominant-baseline": "middle",
+          "font-size": item.font_px,
+          "font-weight": row.bold ? 700 : 600,
+          fill: row.color,
+          class: "sta-text-rot",
+        }, gLbl);
+        t.textContent = row.text;
+        if (row.sid) {
+          t.style.cursor = "pointer";
+          t.addEventListener("click", (ev) => { ev.stopPropagation(); onStationClick(row.sid); });
+        }
+      } else {
+        const [bx0, by0, bx1, by1] = item.box;
+        el("rect", {
+          x: bx0, y: by0, width: Math.max(1, bx1 - bx0), height: Math.max(1, by1 - by0),
+          rx: item.is_multi ? 3.5 : 2.5,
+          fill: item.is_multi ? "rgba(255,255,255,0.96)" : "rgba(248,250,252,0.88)",
+          stroke: item.is_multi ? "#cbd5e1" : "none",
+          "stroke-width": item.is_multi ? 1 : 0,
+        }, gLbl);
+        for (let rIdx = 0; rIdx < item.rows.length; rIdx++) {
+          const row = item.rows[rIdx];
+          const rowCy = by0 + 2.0 + (rIdx + 0.5) * item.line_h;
+          let tx = bx0 + 3.0;
+          if (item.is_multi) {
+            const dx = bx0 + 6.0;
+            el("circle", {
+              cx: dx, cy: rowCy, r: 2.8,
+              fill: NET.lines[row.line].color,
+              stroke: row.line === "y" ? "#713f12" : "none",
+              "stroke-width": row.line === "y" ? 0.8 : 0,
+            }, gLbl);
+            tx = bx0 + item.swatch_w + 2.0;
+          }
+          const t = el("text", {
+            x: tx, y: rowCy, "dominant-baseline": "central",
+            "font-size": item.font_px,
+            "font-weight": row.bold ? 700 : 600,
+            fill: row.color,
+            class: "sta-text",
+          }, gLbl);
+          t.textContent = row.text;
+          if (row.sid) {
+            t.style.cursor = "pointer";
+            t.addEventListener("click", (ev) => { ev.stopPropagation(); onStationClick(row.sid); });
+          }
+        }
       }
-      t.style.display = show ? "" : "none";
-      if (show) {
-        const bx = Number(t.getAttribute("data-bx"));
-        const by = Number(t.getAttribute("data-by"));
-        const dx = Number(t.getAttribute("data-dx"));
-        const dy = Number(t.getAttribute("data-dy"));
-        const offMul = isLoop ? Math.max(inv, 0.25) * 1.45 : inv;
-        t.setAttribute("x", (bx + dx * offMul).toFixed(2));
-        t.setAttribute("y", (by + dy * offMul).toFixed(2));
-        t.setAttribute("font-size", (isTerm ? fs * 1.06 : fs * 0.88).toFixed(2));
-        t.setAttribute("stroke-width", (2.8 * inv).toFixed(2));
+    }
+
+    // Pinned labels when labelMode === "Off"
+    if (labelMode === "Off" && pinnedStations.size > 0) {
+      for (const s of SCENE.stations) {
+        if (!pinnedStations.has(s.id)) continue;
+        const txt = s.name.split(" (")[0];
+        const t = el("text", {
+          x: s.x + 9, y: s.y + 3, "font-size": 10.5, "font-weight": 700,
+          fill: "#0f172a", class: "sta-text-rot",
+        }, gLbl);
+        t.textContent = txt;
       }
     }
   }
@@ -334,41 +394,37 @@
     const gB = $("layer-bunching");
     const gA = $("layer-bunching-arrows");
     gB.innerHTML = gA.innerHTML = "";
-    if (!STATE || !STATE.show_bunching) return;
+    if (!STATE || !STATE.show_bunching || !SCENE) return;
 
-    const inv = strokeScale();
+    const lw = SCENE.line_width;
     for (const b of STATE.bunched_edges) {
       if (!visibleLines.has(b.route) || b.points.length < 2) continue;
       const pa = ptsAttr(b.points);
       el("polyline", {
-        points: pa, fill: "none", stroke: "#0f172a", "stroke-width": 13.8 * inv,
-        "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-opacity": 0.16,
+        points: pa, fill: "none", stroke: "#0f172a", "stroke-width": lw + 12,
+        "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-opacity": 0.20,
       }, gB);
       el("polyline", {
-        points: pa, fill: "none", stroke: "#efff00", "stroke-width": 12.2 * inv,
+        points: pa, fill: "none", stroke: "#efff00", "stroke-width": lw + 10,
         "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#bunch-glow)",
       }, gB);
       el("polyline", {
-        points: pa, fill: "none", stroke: "#ffffff", "stroke-width": 6.6 * inv,
+        points: pa, fill: "none", stroke: "#ffffff", "stroke-width": lw + 2,
         "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gB);
       el("polyline", {
-        points: pa, fill: "none", stroke: NET.lines[b.route].color, "stroke-width": 4.3 * inv,
+        points: pa, fill: "none", stroke: NET.lines[b.route].color, "stroke-width": lw,
         "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gB);
       if (b.mid) {
         const [mx, my, nx, ny] = b.mid;
-        const tx = mx + nx * (9 * inv), ty = my + ny * (9 * inv);
-        const sx = mx + nx * (27 * inv), sy = my + ny * (27 * inv);
-        el("line", {
-          x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#0f172a", "stroke-width": 3.8 * inv, "stroke-linecap": "round",
-        }, gA);
-        el("line", {
-          x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#efff00", "stroke-width": 2.2 * inv, "stroke-linecap": "round",
-        }, gA);
+        const tx = mx + nx * 6, ty = my + ny * 6;
+        const sx = mx + nx * 28, sy = my + ny * 28;
+        el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#0f172a", "stroke-width": 5, "stroke-linecap": "round" }, gA);
+        el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#efff00", "stroke-width": 2.8, "stroke-linecap": "round" }, gA);
         const ang = Math.atan2(ty - sy, tx - sx) * 180 / Math.PI;
-        const tip = el("g", { transform: `translate(${tx} ${ty}) rotate(${ang}) scale(${inv})` }, gA);
-        el("polygon", { points: "2,0 -7,-4.6 -7,4.6", fill: "#efff00", stroke: "#0f172a", "stroke-width": 1.0 }, tip);
+        const tip = el("g", { transform: `translate(${tx} ${ty}) rotate(${ang})` }, gA);
+        el("polygon", { points: "2,0 -6.5,-4.4 -6.5,4.4", fill: "#efff00", stroke: "#0f172a", "stroke-width": 1.0 }, tip);
       }
     }
   }
@@ -376,32 +432,35 @@
   function renderSelectedStationRings() {
     const gR = $("layer-station-rings");
     gR.innerHTML = "";
-    if (!STATE || !selectedTrainKey) return;
+    if (!STATE || !SCENE || !selectedTrainKey) return;
     const tr = STATE.trains.find((t) => t.key === selectedTrainKey);
     if (!tr) return;
     const pairs = [
       [tr.nearest_id, NET.colors.nearest_ring],
       [tr.next_id, NET.colors.next_ring],
     ];
-    const inv = strokeScale();
     for (const [sid, col] of pairs) {
-      const s = NET.stations.find((st) => st.id === sid);
+      const s = SCENE.stations.find((st) => st.id === sid);
       if (!s) continue;
-      el("line", {
-        x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-        stroke: col, "stroke-width": 15 * inv, "stroke-dasharray": `${4 * inv},${3 * inv}`, "stroke-linecap": "round", fill: "none",
-      }, gR);
-      el("line", {
-        x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-        stroke: "#ffffff", "stroke-width": 10 * inv, "stroke-linecap": "round", fill: "none",
-      }, gR);
+      if (s.is_pill) {
+        el("line", {
+          x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
+          stroke: col, "stroke-width": s.pill_outer + 7.5, "stroke-dasharray": "4,3", "stroke-linecap": "round", fill: "none",
+        }, gR);
+        el("line", {
+          x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
+          stroke: "#ffffff", "stroke-width": s.pill_outer + 2.5, "stroke-linecap": "round", fill: "none",
+        }, gR);
+      } else {
+        el("circle", {
+          cx: s.x, cy: s.y, r: s.r + 4.5, fill: "none", stroke: col,
+          "stroke-width": 2.4, "stroke-dasharray": "3.5,2.5",
+        }, gR);
+      }
     }
   }
 
-  /**
-   * Build SVG path for Concept C · Mini Railcar Capsule:
-   * smoothly rounded rear tail (rBack = H/2) + flatter rounded 'L' cab front (rFront).
-   */
+  /** Exact Concept C · Mini Railcar Capsule (rounded tail + flatter 'L' cab front). */
   function railcarPath(L, H, pad = 0) {
     const x0 = -(L / 2 + pad);
     const x1 = (L / 2 + pad);
@@ -409,23 +468,23 @@
     const y1 = (H / 2 + pad);
     const h = H + pad * 2;
     const rBack = h / 2;
-    const rFront = Math.min(h * 0.26, 3.4 * strokeScale() + pad * 0.5);
+    const rFront = Math.min(h * 0.27, 3.3 + pad * 0.45);
     return `M ${x0 + rBack} ${y0} L ${x1 - rFront} ${y0} Q ${x1} ${y0} ${x1} ${y0 + rFront} L ${x1} ${y1 - rFront} Q ${x1} ${y1} ${x1 - rFront} ${y1} L ${x0 + rBack} ${y1} A ${rBack} ${rBack} 0 0 1 ${x0 + rBack} ${y0} Z`;
   }
 
   function renderTrains() {
     const gT = $("layer-trains");
     gT.innerHTML = "";
-    if (!STATE) return;
+    if (!STATE || !SCENE) return;
 
     const vis = STATE.trains.filter((t) => visibleLines.has(t.route));
-    const inv = strokeScale();
-    const showTimer = cam.zoom >= NET.thresholds.counter_min_zoom;
+    const lw = SCENE.line_width;
+    const showTimer = SCENE.zoom >= NET.thresholds.counter_min_zoom;
 
-    // Exact Concept C proportions: wider capsule when zoomed to house crisp inline "25s" directly on line body
-    const carLen = (showTimer ? 34 : 23) * inv;
-    const carWid = (showTimer ? 15.5 : 12.2) * inv;
-    const touchDist = (showTimer ? 28 : 20) * inv;
+    // Proportional to main branch's track spacing so parallel Loop trains stay separated
+    const carLen = showTimer ? Math.max(29, lw * 5.2) : Math.max(17, lw * 4.4);
+    const carWid = showTimer ? Math.max(13.8, lw * 2.45) : Math.max(9.5, lw * 2.25);
+    const touchDist = carLen * 0.85;
 
     const overlapSet = new Set();
     for (let i = 0; i < vis.length; i++) {
@@ -447,73 +506,55 @@
       const scaleBoost = (isSel || isHov) ? 1.12 : 1.0;
       const L = (isOv ? carLen * 0.86 : carLen) * scaleBoost;
       const W = (isOv ? carWid * 0.88 : carWid) * scaleBoost;
-      const off = isOv ? (W * 0.52) : 0;
+      const off = isOv ? (W * 0.50) : 0;
       const cx = tr.x + rightX * off;
       const cy = tr.y + rightY * off;
 
       const g = el("g", { class: "train-g", "data-key": tr.key }, gT);
       const rotG = el("g", { transform: `translate(${cx.toFixed(2)} ${cy.toFixed(2)}) rotate(${(tr.heading - 90).toFixed(1)})` }, g);
 
-      // Outer Status Ring (Concept C spec: solid purple Delayed, dashed amber Holding, crisp dark Selected)
+      // Status outer ring (solid purple Delayed, dashed amber Holding, dark Selected)
       if (isSel || isHov) {
-        el("path", {
-          d: railcarPath(L, W, 3.0 * inv),
-          fill: "none", stroke: "#0f172a", "stroke-width": 2.2 * inv,
-        }, rotG);
+        el("path", { d: railcarPath(L, W, 2.8), fill: "none", stroke: "#0f172a", "stroke-width": 2.2 }, rotG);
       } else if (tr.is_holding) {
-        el("path", {
-          d: railcarPath(L, W, 3.2 * inv),
-          fill: "none", stroke: "#d97706", "stroke-width": 2.2 * inv,
-          "stroke-dasharray": `${3.4 * inv},${2.2 * inv}`, "stroke-linecap": "round",
-        }, rotG);
+        el("path", { d: railcarPath(L, W, 3.0), fill: "none", stroke: "#d97706", "stroke-width": 2.0, "stroke-dasharray": "3.2,2.1", "stroke-linecap": "round" }, rotG);
       } else if (tr.is_delayed) {
-        el("path", {
-          d: railcarPath(L, W, 3.0 * inv),
-          fill: "#ffffff", stroke: "#7e22ce", "stroke-width": 2.5 * inv,
-        }, rotG);
+        el("path", { d: railcarPath(L, W, 2.8), fill: "#ffffff", stroke: "#7e22ce", "stroke-width": 2.3 }, rotG);
       }
 
-      // Main Concept C Mini Railcar Capsule body (solid CTA line color + crisp white halo)
+      // Solid brand-color Mini Railcar Capsule + white halo
       el("path", {
         d: railcarPath(L, W, 0),
-        fill: tr.line_color, stroke: "#ffffff", "stroke-width": 1.35 * inv,
+        fill: tr.line_color, stroke: "#ffffff", "stroke-width": 1.35,
         filter: "url(#capsule-shadow)",
       }, rotG);
 
-      // Leading vertical white-bordered status-color windshield slot (NO triangle chevron!)
-      const winW = (showTimer ? 4.4 : 4.2) * inv * scaleBoost;
-      const winH = Math.max(2.6 * inv, W - 3.8 * inv);
-      const winPadRight = 1.9 * inv * scaleBoost;
-      const winX = (L / 2) - winW - winPadRight;
+      // Leading vertical white-bordered status-color windshield slot
+      const winW = (showTimer ? 4.2 : 3.8) * scaleBoost;
+      const winH = Math.max(2.6, W - 3.6);
+      const winPadRight = 1.8 * scaleBoost;
       el("rect", {
-        x: winX, y: -winH / 2, width: winW, height: winH,
-        rx: Math.min(1.4 * inv, winW * 0.35),
-        fill: tr.age_color, stroke: "#ffffff", "stroke-width": 1.25 * inv,
+        x: (L / 2) - winW - winPadRight, y: -winH / 2, width: winW, height: winH,
+        rx: Math.min(1.3, winW * 0.34),
+        fill: tr.age_color, stroke: "#ffffff", "stroke-width": 1.2,
       }, rotG);
 
-      // Upright inline age counter ("25s") rendered DIRECTLY on the line-color body (NO dark pill box!)
+      // Upright inline age text ("25s") directly on the solid line-color body
       if (showTimer && tr.age_sec >= 0) {
         const label = tr.age_sec < 1000 ? `${tr.age_sec}s` : `${Math.floor(tr.age_sec / 60)}m`;
-        const fs = 8.4 * inv * scaleBoost;
-        // Shift text slightly behind the front windshield so it centers cleanly in the solid body
+        const fs = 8.4 * scaleBoost;
         const bodyShift = -(winW + winPadRight) * 0.48;
-        const tx = cx + cosR * bodyShift;
-        const ty = cy + sinR * bodyShift;
         const tt = el("text", {
-          x: tx.toFixed(2), y: (ty + fs * 0.34).toFixed(2),
-          "text-anchor": "middle",
-          "font-size": fs.toFixed(2), "font-weight": 800,
+          x: (cx + cosR * bodyShift).toFixed(2),
+          y: (cy + sinR * bodyShift + fs * 0.34).toFixed(2),
+          "text-anchor": "middle", "font-size": fs.toFixed(1), "font-weight": 800,
           "font-family": "Inter,Segoe UI,sans-serif",
-          fill: tr.text_color,
-          "pointer-events": "none",
+          fill: tr.text_color, "pointer-events": "none",
         }, g);
         tt.textContent = label;
       }
 
-      g.addEventListener("mouseenter", () => {
-        hoveredTrainKey = tr.key;
-        showTrainCallout(tr);
-      });
+      g.addEventListener("mouseenter", () => { hoveredTrainKey = tr.key; showTrainCallout(tr); });
       g.addEventListener("mouseleave", () => {
         if (hoveredTrainKey === tr.key) hoveredTrainKey = null;
         if (selectedTrainKey) {
@@ -523,10 +564,7 @@
           hideCallout();
         }
       });
-      g.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        selectTrainByKey(tr.key);
-      });
+      g.addEventListener("click", (ev) => { ev.stopPropagation(); selectTrainByKey(tr.key); });
     }
   }
 
@@ -543,17 +581,16 @@
     showTrainCallout(tr);
   }
 
-  function positionCallout(wx, wy) {
+  function positionCallout(sx, sy) {
     const stage = $("map-stage").getBoundingClientRect();
-    const pt = worldToScreen(wx, wy);
     callout.classList.remove("hidden");
     const cw = callout.offsetWidth || 240;
     const ch = callout.offsetHeight || 130;
     const drawerEl = $("drawer");
     const maxRight = drawerEl.classList.contains("collapsed") ? stage.width - 16 : drawerEl.getBoundingClientRect().left - stage.left - 14;
-    let left = pt.x + 20;
-    let top = pt.y - ch * 0.5;
-    if (left + cw > maxRight) left = pt.x - cw - 20;
+    let left = sx + 22;
+    let top = sy - ch * 0.5;
+    if (left + cw > maxRight) left = sx - cw - 22;
     left = Math.max(132, Math.min(maxRight - cw, left));
     top = Math.max(72, Math.min(stage.height - ch - 62, top));
     callout.style.left = `${left}px`;
@@ -590,7 +627,7 @@
       if (pinnedStations.has(sid)) pinnedStations.delete(sid);
       else pinnedStations.add(sid);
       $("btn-clear-pins").disabled = pinnedStations.size === 0;
-      updateLabelVisibility();
+      renderScene();
     }
     if (selectedStationId === sid) {
       selectedStationId = null;
@@ -600,13 +637,12 @@
     }
     selectedStationId = sid;
     renderSelectedStationRings();
-    const s = NET.stations.find((st) => st.id === sid);
+    const s = SCENE ? SCENE.stations.find((st) => st.id === sid) : null;
     if (!s) return;
     const res = await fetch(`/api/station/${encodeURIComponent(sid)}`);
     if (!res.ok) return;
     const data = await res.json();
-    const primaryCol = data.lines[0] ? data.lines[0].color : "#0f172a";
-    callout.style.borderColor = primaryCol;
+    callout.style.borderColor = data.lines[0] ? data.lines[0].color : "#0f172a";
     const badges = data.lines.map((l) => `<span class="line-pill" style="background:${l.color};color:${l.text_color}">${l.short}</span>`).join(" ");
     const dirs = data.directions.map((d) => {
       const rows = d.trains.length
@@ -626,7 +662,6 @@
     mb.className = `mode-text ${STATE.simulation_mode ? "sim" : "live"}`;
     $("btn-live").classList.toggle("active", !STATE.simulation_mode);
     $("btn-sim").classList.toggle("active", STATE.simulation_mode);
-
     dot.className = `status-dot${STATE.status_is_error ? " err" : (STATE.simulation_mode ? " sim" : "")}`;
     dot.title = STATE.status_message;
 
@@ -644,26 +679,18 @@
 
     const rl = STATE.rate_limit;
     const frac = Math.max(0.05, Math.min(1, rl.tx_1m / Math.max(1, rl.max_1m)));
-    const arcLen = 22;
     const arc = $("rate-arc");
-    arc.setAttribute("stroke-dashoffset", (arcLen * (1 - frac)).toFixed(2));
+    arc.setAttribute("stroke-dashoffset", (22 * (1 - frac)).toFixed(2));
     arc.setAttribute("stroke", frac >= 0.9 ? "#ef4444" : (frac >= 0.65 ? "#f59e0b" : "#22c55e"));
     $("telemetry-text").textContent = `${rl.tx_1m}/${rl.max_1m} · ${formatDayQuota(rl.tx_day)}/${formatDayQuota(rl.max_day)}`;
     $("quota-wrap").title = `${STATE.status_message} · Next poll: ${STATE.polling_active ? `${rl.next_poll_s}s` : "PAUSED"}`;
 
     const toast = $("status-toast");
-    if (STATE.status_is_error) {
-      toast.textContent = STATE.status_message;
-      toast.classList.remove("hidden");
-    } else {
-      toast.classList.add("hidden");
-    }
+    if (STATE.status_is_error) { toast.textContent = STATE.status_message; toast.classList.remove("hidden"); }
+    else { toast.classList.add("hidden"); }
 
-    const bs = $("btn-smooth");
-    bs.className = `rail-btn${STATE.smooth_mode ? " active-smooth" : ""}`;
-
-    const bb = $("btn-bunching");
-    bb.className = `rail-btn${STATE.show_bunching ? " active-bunch" : ""}`;
+    $("btn-smooth").className = `rail-btn${STATE.smooth_mode ? " active-smooth" : ""}`;
+    $("btn-bunching").className = `rail-btn${STATE.show_bunching ? " active-bunch" : ""}`;
 
     const k = STATE.kpis;
     $("log-count").textContent = (k.edge_events || k.pair_events) ? `${k.edge_events}E·${k.pair_events}P` : "0";
@@ -715,20 +742,19 @@
     }).join("");
 
     for (const trEl of tb.querySelectorAll("tr")) {
-      trEl.addEventListener("click", () => {
+      trEl.addEventListener("click", async () => {
         const key = trEl.getAttribute("data-key");
         const t = STATE.trains.find((x) => x.key === key);
         if (!t) return;
         selectedTrainKey = key;
         selectedStationId = null;
-        cam.cx = t.x + (320 / cam.zoom); // keep selected car centered in the open left half
-        cam.cy = t.y;
-        if (cam.zoom < 3.2) cam.zoom = 3.6;
-        applyCamera();
-        renderSelectedStationRings();
-        renderTable();
-        updateDetailCard();
-        showTrainCallout(t);
+        const { w, h } = stageSize();
+        cam.zoom = Math.max(cam.zoom, 3.0);
+        cam.lat = t.lat;
+        cam.lon = shiftedCenterLon(t.lon, w, h, cam.zoom);
+        await refreshScene(true);
+        const updated = STATE.trains.find((x) => x.key === key);
+        if (updated) showTrainCallout(updated);
       });
     }
   }
@@ -760,30 +786,39 @@
       ? STATE.bunching_log.pairs.map((p) => `<div class="modal-row" data-fwd="${p.fwd}"><span>${p.label}</span><span class="mono"><b>×${p.count}</b></span></div>`).join("")
       : `<div class="empty-note">No bunched train pairs recorded yet.</div>`;
     for (const r of eList.querySelectorAll(".modal-row")) {
-      r.addEventListener("click", () => {
-        const route = r.getAttribute("data-route");
-        visibleLines.add(route);
+      r.addEventListener("click", async () => {
+        visibleLines.add(r.getAttribute("data-route"));
         syncLineChips();
-        renderTracksAndStations();
-        const sA = NET.stations.find((s) => s.id === r.getAttribute("data-from"));
-        const sB = NET.stations.find((s) => s.id === r.getAttribute("data-to"));
-        if (sA && sB) {
-          cam.zoom = Math.max(cam.zoom, 4.8);
-          cam.cx = (sA.x + sB.x) / 2 + (190 / cam.zoom);
-          cam.cy = (sA.y + sB.y) / 2;
-          applyCamera();
+        const edge = STATE.bunched_edges.find((e) => e.from === r.getAttribute("data-from") && e.to === r.getAttribute("data-to"));
+        if (edge && edge.points.length >= 2) {
+          const mx = (edge.points[0][0] + edge.points[edge.points.length - 1][0]) * 0.5;
+          const my = (edge.points[0][1] + edge.points[edge.points.length - 1][1]) * 0.5;
+          if (SCENE) {
+            const { w, h } = stageSize();
+            const lat = SCENE.lat - (my - SCENE.h * 0.5) / SCENE.scale_lat;
+            const lon = SCENE.lon + (mx - SCENE.w * 0.5) / SCENE.scale_lon;
+            cam.zoom = Math.max(cam.zoom, 5.0);
+            cam.lat = lat;
+            cam.lon = shiftedCenterLon(lon, w, h, cam.zoom);
+          }
         }
         $("bunch-modal").classList.add("hidden");
+        await refreshScene(true);
       });
     }
     for (const r of pList.querySelectorAll(".modal-row")) {
-      r.addEventListener("click", () => {
+      r.addEventListener("click", async () => {
         const t = STATE.trains.find((x) => x.key === r.getAttribute("data-fwd"));
         if (t) {
-          visibleLines.add(t.route); syncLineChips(); renderTracksAndStations();
-          selectedTrainKey = t.key; cam.zoom = Math.max(cam.zoom, 4.8);
-          cam.cx = t.x + (190 / cam.zoom); cam.cy = t.y;
-          applyCamera(); renderSelectedStationRings(); updateDetailCard(); showTrainCallout(t);
+          visibleLines.add(t.route); syncLineChips();
+          selectedTrainKey = t.key;
+          const { w, h } = stageSize();
+          cam.zoom = Math.max(cam.zoom, 5.0);
+          cam.lat = t.lat;
+          cam.lon = shiftedCenterLon(t.lon, w, h, cam.zoom);
+          await refreshScene(true);
+          const u = STATE.trains.find((x) => x.key === t.key);
+          if (u) showTrainCallout(u);
         }
         $("bunch-modal").classList.add("hidden");
       });
@@ -813,10 +848,7 @@
         if (visibleLines.has(code)) visibleLines.delete(code);
         else visibleLines.add(code);
         syncLineChips();
-        renderTracksAndStations();
-        renderBunching();
-        renderTrains();
-        renderTable();
+        refreshScene(true);
       });
       host.appendChild(b);
     }
@@ -829,8 +861,11 @@
       body: JSON.stringify({ action, value }),
     });
     if (res.ok) {
-      STATE = await res.json();
-      renderAll();
+      if (action === "toggle_bunching" || action === "toggle_smooth") await fetchState();
+      else {
+        STATE = await res.json();
+        await fetchState();
+      }
       schedulePoll();
     }
   }
@@ -854,7 +889,7 @@
 
   async function fetchState() {
     try {
-      const res = await fetch("/api/state", { cache: "no-store" });
+      const res = await fetch(`/api/state?${viewQueryString(false)}`, { cache: "no-store" });
       if (res.ok) { STATE = await res.json(); renderAll(); }
     } catch (_) {
       $("status-dot").className = "status-dot err";
@@ -882,23 +917,26 @@
     $("btn-log").addEventListener("click", () => { renderBunchModal(); $("bunch-modal").classList.remove("hidden"); });
     $("btn-close-bunch").addEventListener("click", () => $("bunch-modal").classList.add("hidden"));
     $("btn-reset-bunch").addEventListener("click", () => postControl("reset_bunching_counts"));
-    $("btn-lines-all").addEventListener("click", () => { NET.route_order.forEach((c) => visibleLines.add(c)); syncLineChips(); renderTracksAndStations(); renderBunching(); renderTrains(); renderTable(); });
-    $("btn-lines-none").addEventListener("click", () => { visibleLines.clear(); syncLineChips(); renderTracksAndStations(); renderBunching(); renderTrains(); renderTable(); });
+    $("btn-lines-all").addEventListener("click", () => { NET.route_order.forEach((c) => visibleLines.add(c)); syncLineChips(); refreshScene(true); });
+    $("btn-lines-none").addEventListener("click", () => { visibleLines.clear(); syncLineChips(); refreshScene(true); });
     $("btn-labels").addEventListener("click", () => {
       labelMode = LABEL_MODES[(LABEL_MODES.indexOf(labelMode) + 1) % LABEL_MODES.length];
       $("btn-labels").textContent = `Labels: ${labelMode}`;
-      updateLabelVisibility();
+      refreshScene(true);
     });
-    $("btn-clear-pins").addEventListener("click", () => { pinnedStations.clear(); $("btn-clear-pins").disabled = true; updateLabelVisibility(); });
-    $("btn-zoom-in").addEventListener("click", () => { cam.zoom = Math.min(24, cam.zoom * 1.32); applyCamera(); });
-    $("btn-zoom-out").addEventListener("click", () => { cam.zoom = Math.max(0.75, cam.zoom / 1.32); applyCamera(); });
-    $("btn-loop").addEventListener("click", () => {
-      cam.zoom = Math.max(5.8, NET.world.loop_zoom * 0.80);
-      cam.cx = NET.world.loop_x + (250 / cam.zoom);
-      cam.cy = NET.world.loop_y + (20 / cam.zoom);
-      applyCamera();
+    $("btn-clear-pins").addEventListener("click", () => { pinnedStations.clear(); $("btn-clear-pins").disabled = true; refreshScene(true); });
+    $("btn-zoom-in").addEventListener("click", () => {
+      cam.zoom = Math.min(24, cam.zoom * 1.25);
+      applyInstantPreviewTransform();
+      refreshScene(false);
     });
-    $("btn-fit").addEventListener("click", () => { cam = { ...DEFAULT_CAM }; applyCamera(); });
+    $("btn-zoom-out").addEventListener("click", () => {
+      cam.zoom = Math.max(0.75, cam.zoom / 1.25);
+      applyInstantPreviewTransform();
+      refreshScene(false);
+    });
+    $("btn-loop").addEventListener("click", () => { setLoopCam(); refreshScene(true); });
+    $("btn-fit").addEventListener("click", () => { setDefaultCam(); refreshScene(true); });
     $("search-input").addEventListener("input", renderTable);
     $("btn-reset-cols").addEventListener("click", () => {
       $("search-input").value = "";
@@ -929,28 +967,24 @@
       });
     }
 
-    // Delegate train clicks on layer so DOM refreshes never drop a click mid-gesture
     $("layer-trains").addEventListener("pointerdown", (e) => {
       const tg = e.target.closest(".train-g");
       if (tg) { e.stopPropagation(); selectTrainByKey(tg.getAttribute("data-key")); }
     });
 
-    // Smooth SVG pan & wheel zoom
     svg.addEventListener("pointerdown", (e) => {
-      if (e.target.closest(".train-g") || e.target.closest(".sta-node") || e.target.closest(".sta-label")) return;
-      drag = { x: e.clientX, y: e.clientY, cx: cam.cx, cy: cam.cy, moved: false };
+      if (e.target.closest(".train-g") || e.target.closest(".sta-node") || e.target.closest(".sta-text") || e.target.closest(".sta-text-rot")) return;
+      drag = { x: e.clientX, y: e.clientY, lat: cam.lat, lon: cam.lon, moved: false };
       svg.classList.add("dragging");
       svg.setPointerCapture(e.pointerId);
     });
     svg.addEventListener("pointermove", (e) => {
-      if (!drag) return;
+      if (!drag || !SCENE) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (Math.hypot(dx, dy) > 4) drag.moved = true;
-      const m = svg.getScreenCTM();
-      const s = m ? m.a : 1;
-      cam.cx = drag.cx - dx / (s * cam.zoom);
-      cam.cy = drag.cy - dy / (s * cam.zoom);
-      applyCamera();
+      cam.lon = drag.lon - dx / SCENE.scale_lon;
+      cam.lat = drag.lat + dy / SCENE.scale_lat;
+      applyInstantPreviewTransform();
     });
     svg.addEventListener("pointerup", () => {
       if (drag && !drag.moved) {
@@ -961,16 +995,30 @@
         renderTrains();
         updateDetailCard();
         renderTable();
+      } else if (drag && drag.moved) {
+        refreshScene(true);
       }
       drag = null;
       svg.classList.remove("dragging");
     });
     svg.addEventListener("wheel", (e) => {
       e.preventDefault();
-      const f = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-      cam.zoom = Math.max(0.75, Math.min(24, cam.zoom * f));
-      applyCamera();
+      if (!SCENE) return;
+      const rect = svg.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const latB = cam.lat - (py - SCENE.h * 0.5) / SCENE.scale_lat;
+      const lonB = cam.lon + (px - SCENE.w * 0.5) / SCENE.scale_lon;
+      const f = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+      const newZoom = Math.max(0.75, Math.min(24, cam.zoom * f));
+      const { scale, lonScale } = viewportScaleFor(SCENE.w, SCENE.h, newZoom);
+      cam.zoom = newZoom;
+      cam.lat = latB + (py - SCENE.h * 0.5) / scale;
+      cam.lon = lonB - (px - SCENE.w * 0.5) / lonScale;
+      applyInstantPreviewTransform();
+      refreshScene(false);
     }, { passive: false });
+    window.addEventListener("resize", () => refreshScene(false));
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         selectedTrainKey = selectedStationId = null;
@@ -988,10 +1036,10 @@
     const res = await fetch("/api/network");
     NET = await res.json();
     buildLineChips();
-    buildStaticMap();
     bindEvents();
-    applyCamera();
-    await fetchState();
+    setDefaultCam();
+    await refreshScene(true);
+    schedulePoll();
   }
 
   init();

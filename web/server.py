@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import webbrowser
 
 from backend.cta_api import (
@@ -74,6 +74,11 @@ from engine.cta_data import (
     infer_track_direction_sign,
     match_train_to_real_segment,
     project_train_to_screen_lane,
+)
+from engine.cta_labels import (
+    LabelLayoutResult,
+    StationLabelInput,
+    compute_station_label_layout,
 )
 from engine.cta_motion import SmoothMotionController, SmoothMotionResult, format_smooth_offset
 
@@ -132,6 +137,286 @@ def _polyline_mid_and_normal(pts: List[Tuple[float, float]]) -> Optional[List[fl
             return [round(p0[0] + (p1[0] - p0[0]) * t, 2), round(p0[1] + (p1[1] - p0[1]) * t, 2), round(nx, 3), round(ny, 3)]
         acc += sl
     return None
+
+
+def _zoom_metrics(zoom: float) -> Tuple[int, float, float]:
+    """Return exact main-branch (line_width, lane_gap_px, corner_radius_px) for zoom."""
+    line_width = max(
+        icfg.LINE_WIDTH_MIN,
+        min(
+            icfg.LINE_WIDTH_MAX,
+            int(round(icfg.LINE_WIDTH_BASE + icfg.LINE_WIDTH_ZOOM_SLOPE * min(icfg.LINE_WIDTH_ZOOM_CAP, zoom))),
+        ),
+    )
+    lane_gap_px = float(line_width) + (
+        icfg.LANE_GAP_LOW_ZOOM_PAD_PX if zoom < icfg.LANE_GAP_ZOOM_THRESHOLD else icfg.LANE_GAP_HIGH_ZOOM_PAD_PX
+    )
+    corner_radius_px = max(
+        icfg.CORNER_RADIUS_MIN_PX,
+        min(icfg.CORNER_RADIUS_MAX_PX, icfg.CORNER_RADIUS_BASE_PX + zoom * icfg.CORNER_RADIUS_ZOOM_SLOPE),
+    )
+    return line_width, lane_gap_px, corner_radius_px
+
+
+def _make_viewport_projector(w: float, h: float, c_lat: float, c_lon: float, zoom: float):
+    """Exact MapViewport projection closure matching frontend/cta_renderer.py."""
+    cw, ch = max(200.0, float(w)), max(200.0, float(h))
+    lon_span = (MAP_LON_MAX - MAP_LON_MIN) * icfg.CHICAGO_COS_LAT
+    lat_span = MAP_LAT_MAX - MAP_LAT_MIN
+    base_scale = min((cw - icfg.MAP_FIT_PAD_X_PX) / lon_span, (ch - icfg.MAP_FIT_PAD_Y_PX) / lat_span)
+    scale = base_scale * zoom
+    lon_scale = icfg.CHICAGO_COS_LAT * scale
+    half_w, half_h = cw * 0.5, ch * 0.5
+
+    def _proj(lat: float, lon: float) -> Tuple[float, float]:
+        return (half_w + (lon - c_lon) * lon_scale, half_h - (lat - c_lat) * scale)
+
+    return _proj, scale, lon_scale
+
+
+def _measure_label_text(text: str, size_pt: int, bold: bool) -> Tuple[float, float]:
+    """Fast font metric estimator matching browser Inter/Segoe UI at 96 dpi."""
+    px = size_pt * 1.33
+    avg = 0.59 if bold else 0.55
+    w = 0.0
+    for ch in text:
+        if ch in "ilIj.,:;|!' ":
+            w += px * 0.30
+        elif ch in "mwMW—–":
+            w += px * 0.86
+        elif ch.isupper():
+            w += px * (0.68 if bold else 0.64)
+        else:
+            w += px * avg
+    return w + 2.0, px * 1.24
+
+
+def _station_capsule_endpoints(pts: List[Tuple[float, float]]) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    if len(pts) == 1:
+        return pts[0], pts[0], pts[0]
+    best_a, best_b, best_d2 = pts[0], pts[1], -1.0
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            d2 = (pts[i][0] - pts[j][0]) ** 2 + (pts[i][1] - pts[j][1]) ** 2
+            if d2 > best_d2:
+                best_d2, best_a, best_b = d2, pts[i], pts[j]
+    return best_a, best_b, (cx, cy)
+
+
+def _compute_screen_scene(
+    w: int,
+    h: int,
+    c_lat: float,
+    c_lon: float,
+    zoom: float,
+    visible_routes: Tuple[str, ...],
+    sta_mode: str,
+) -> Tuple[Dict[str, Any], Dict[str, List[List[Tuple[float, float]]]], Any]:
+    """Compute exact main-branch screen-space tracks, transfers, Loop arrows, and labels."""
+    proj, scale, lon_scale = _make_viewport_projector(w, h, c_lat, c_lon, zoom)
+    line_width, lane_gap_px, corner_radius_px = _zoom_metrics(zoom)
+    route_polys, station_line_pos, _ = compute_corridor_lanes(
+        visible_routes=visible_routes,
+        geo_to_screen=proj,
+        lane_gap_px=lane_gap_px,
+        corner_radius_px=corner_radius_px,
+    )
+
+    tracks: Dict[str, List[List[List[float]]]] = {}
+    for code in icfg.TRACK_DRAW_ORDER:
+        if code not in route_polys:
+            continue
+        segs = []
+        for sp in route_polys[code]:
+            pts = sp.drawable_points() if hasattr(sp, "drawable_points") else sp
+            if len(pts) >= 2:
+                segs.append([[round(px, 2), round(py, 2)] for px, py in pts])
+        if segs:
+            tracks[code] = segs
+
+    # Exact main-branch one-way Loop direction chevrons
+    loop_arrows = []
+    if zoom >= cfg.LOOP_ARROWS_MIN_ZOOM:
+        chev_size = max(2.4, min(4.2, line_width * 0.62))
+        stroke_w = max(1.3, chev_size * 0.36)
+        for code, pairs in LOOP_ONE_WAY_ARROWS.items():
+            pls = route_polys.get(code)
+            seqs = DISPLAY_TRACK_SEQUENCES.get(code)
+            if not pls or not seqs:
+                continue
+            seq = seqs[0]
+            rpts = getattr(pls[0], "raw_points", pls[0])
+            if len(rpts) != len(seq):
+                continue
+            for a, b in pairs:
+                for i in range(len(seq) - 1):
+                    if seq[i] == a and seq[i + 1] == b:
+                        (x1, y1), (x2, y2) = rpts[i], rpts[i + 1]
+                        dx, dy = x2 - x1, y2 - y1
+                        sl = math.hypot(dx, dy)
+                        if sl < icfg.LOOP_ARROW_MIN_SEG_LEN_PX:
+                            break
+                        ang = math.degrees(math.atan2(dy, dx))
+                        fracs = (0.38, 0.62) if sl > icfg.LOOP_ARROW_DOUBLE_SEG_LEN_PX else (0.5,)
+                        for t in fracs:
+                            loop_arrows.append({
+                                "route": code,
+                                "x": round(x1 + dx * t, 2),
+                                "y": round(y1 + dy * t, 2),
+                                "angle": round(ang, 1),
+                                "size": round(chev_size, 2),
+                                "sw": round(stroke_w, 2),
+                            })
+                        break
+
+    # Exact main-branch Loop Red <-> Blue pedestrian links
+    transfer_links = []
+    if "red" in visible_routes and "blue" in visible_routes:
+        jb = station_line_pos.get("40070", {}).get("blue")
+        jr = station_line_pos.get("40560", {}).get("red")
+        if jb and jr and math.hypot(jr[0] - jb[0], jr[1] - jb[1]) >= 8.0:
+            transfer_links.append({
+                "kind": "solid",
+                "sw": round(max(1.8, line_width * 0.36), 2),
+                "points": [[round(jb[0], 2), round(jb[1], 2)], [round(jr[0], 2), round(jr[1], 2)]],
+            })
+        wb = station_line_pos.get("40370", {}).get("blue")
+        lr = station_line_pos.get("41660", {}).get("red")
+        if wb and lr and math.hypot(lr[0] - wb[0], lr[1] - wb[1]) >= 12.0:
+            cx_m, cy_m = (wb[0] + lr[0]) * 0.5, (wb[1] + lr[1]) * 0.5 - 6.0
+            pts_q = [
+                [round((1 - t) ** 2 * wb[0] + 2 * (1 - t) * t * cx_m + t * t * lr[0], 2),
+                 round((1 - t) ** 2 * wb[1] + 2 * (1 - t) * t * cy_m + t * t * lr[1], 2)]
+                for k in range(7) for t in (k / 6.0,)
+            ]
+            transfer_links.append({
+                "kind": "dashed",
+                "sw": round(max(1.4, line_width * 0.30), 2),
+                "points": pts_q,
+            })
+
+    # Exact main-branch station nodes & transfer pills
+    node_r = max(
+        icfg.STATION_NODE_RADIUS_MIN_PX,
+        min(icfg.STATION_NODE_RADIUS_MAX_PX, line_width * icfg.STATION_NODE_RADIUS_LW_MULT),
+    )
+    pill_outer = max(node_r * 2.15, line_width + 3.6)
+    station_inputs: List[StationLabelInput] = []
+    node_boxes: List[Tuple[float, float, float, float]] = []
+    stations_out = []
+    for sta in STATIONS:
+        per_line = station_line_pos.get(sta.station_id)
+        if not per_line:
+            continue
+        pts = list(per_line.values())
+        lines_here = tuple(per_line.keys())
+        p_a, p_b, (cx, cy) = _station_capsule_endpoints(pts)
+        if cx < -120 or cx > w + 120 or cy < -120 or cy > h + 120:
+            continue
+        span = math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1])
+        is_pill = len(lines_here) >= 2 and span >= 1.5
+        if is_pill:
+            half_pad = (pill_outer + 2.6) * 0.5
+            bbox = (min(p_a[0], p_b[0]) - half_pad, min(p_a[1], p_b[1]) - half_pad, max(p_a[0], p_b[0]) + half_pad, max(p_a[1], p_b[1]) + half_pad)
+        else:
+            tx_s, ty_s = pts[0]
+            r = node_r + (icfg.TERMINAL_NODE_RADIUS_BONUS_PX if sta.is_terminal else 0.0)
+            bbox = (tx_s - r - 1, ty_s - r - 1, tx_s + r + 1, ty_s + r + 1)
+        node_boxes.append(bbox)
+        station_inputs.append(
+            StationLabelInput(
+                station_id=sta.station_id, name=sta.name, lines=lines_here,
+                is_terminal=sta.is_terminal, is_transfer=sta.is_transfer,
+                cx=cx, cy=cy, bbox=bbox,
+            )
+        )
+        stations_out.append({
+            "id": sta.station_id,
+            "name": sta.name,
+            "lines": list(lines_here),
+            "is_terminal": sta.is_terminal,
+            "is_transfer": sta.is_transfer,
+            "is_pill": is_pill,
+            "x": round(cx, 2),
+            "y": round(cy, 2),
+            "pa": [round(p_a[0], 2), round(p_a[1], 2)],
+            "pb": [round(p_b[0], 2), round(p_b[1], 2)],
+            "r": round(node_r + (icfg.TERMINAL_NODE_RADIUS_BONUS_PX if sta.is_terminal else 0.0), 2),
+            "pill_outer": round(pill_outer, 2),
+        })
+
+    # Exact main-branch collision-free station label solver (engine/cta_labels.py)
+    layout: LabelLayoutResult = compute_station_label_layout(
+        visible_stations=station_inputs,
+        route_polys=route_polys,
+        node_boxes=node_boxes,
+        sta_mode=sta_mode,
+        zoom=zoom,
+        line_width=line_width,
+        viewport_w=w,
+        viewport_h=h,
+        measure_fn=_measure_label_text,
+    )
+    labels_out = []
+    for item in layout.items:
+        bx0, by0, bx1, by1 = item.box
+        labels_out.append({
+            "rows": [
+                {
+                    "text": row.text,
+                    "line": row.primary_line,
+                    "color": row.text_color,
+                    "bold": row.bold,
+                    "sid": row.station_id,
+                }
+                for row in item.rows
+            ],
+            "box": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+            "ax": round(item.anchor_x, 2),
+            "ay": round(item.anchor_y, 2),
+            "anchor": item.tk_anchor,
+            "angle": round(item.angle, 1),
+            "font_px": round(item.font_size * 1.33, 2),
+            "line_h": round(item.line_h, 2),
+            "swatch_w": round(item.swatch_w, 2),
+            "is_multi": item.is_multi,
+            "sx": round(item.station_cx, 2),
+            "sy": round(item.station_cy, 2),
+            "leader": item.displacement > cfg.LEADER_MIN_DISP_PX,
+        })
+
+    # Lake Michigan extended seamlessly east/north/south so full-bleed right card sits over water
+    lake_pts = [proj(lat, lon) for lat, lon in LAKE_MICHIGAN_POLYGON]
+    max_lx = max(p[0] for p in lake_pts) if lake_pts else w
+    ext_lake = []
+    for px, py in lake_pts:
+        if px >= max_lx - 1.0:
+            ext_lake.append([round(max(w + 600.0, px + 600.0), 2), round(py, 2)])
+        else:
+            ext_lake.append([round(px, 2), round(py, 2)])
+    river_lines = [[[round(proj(lat, lon)[0], 2), round(proj(lat, lon)[1], 2)] for lat, lon in seg] for seg in CHICAGO_RIVER_LINES]
+    geo_labels = [
+        {"text": t, "x": round(proj(la, lo)[0], 2), "y": round(proj(la, lo)[1], 2), "size": round(sz * 1.25, 1)}
+        for t, la, lo, sz in GEO_LABELS
+    ]
+
+    scene = {
+        "w": w, "h": h, "lat": round(c_lat, 6), "lon": round(c_lon, 6), "zoom": round(zoom, 4),
+        "scale_lat": round(scale, 4), "scale_lon": round(lon_scale, 4),
+        "line_width": line_width, "lane_gap": round(lane_gap_px, 2), "corner_radius": round(corner_radius_px, 2),
+        "river_w": max(2, int(2.5 * min(2.0, zoom ** 0.4))),
+        "tracks": tracks,
+        "loop_arrows": loop_arrows,
+        "transfer_links": transfer_links,
+        "stations": stations_out,
+        "labels": labels_out,
+        "lake_polygon": ext_lake,
+        "river_lines": river_lines,
+        "geo_labels": geo_labels,
+    }
+    return scene, route_polys, proj
 
 
 def _build_loop_arrows() -> List[Dict[str, Any]]:
@@ -216,7 +501,15 @@ def build_network_payload() -> Dict[str, Any]:
         })
 
     return {
-        "world": {"w": _MAP_W, "h": _MAP_H, "loop_x": round(loop_fx, 2), "loop_y": round(loop_fy, 2), "loop_zoom": cfg.LOOP_FOCUS_ZOOM},
+        "world": {
+            "w": _MAP_W, "h": _MAP_H,
+            "lat_min": MAP_LAT_MIN, "lat_max": MAP_LAT_MAX,
+            "lon_min": MAP_LON_MIN, "lon_max": MAP_LON_MAX,
+            "center_lat": round((MAP_LAT_MIN + MAP_LAT_MAX) * 0.5, 6),
+            "center_lon": round((MAP_LON_MIN + MAP_LON_MAX) * 0.5, 6),
+            "loop_lat": cfg.LOOP_FOCUS_LAT, "loop_lon": cfg.LOOP_FOCUS_LON,
+            "loop_x": round(loop_fx, 2), "loop_y": round(loop_fy, 2), "loop_zoom": cfg.LOOP_FOCUS_ZOOM,
+        },
         "route_order": list(ALL_ROUTE_CODES),
         "draw_order": list(icfg.TRACK_DRAW_ORDER),
         "lines": {
@@ -296,6 +589,8 @@ class CTAWebState:
 
         self.trains: List[TrainPosition] = []
         self._seg_cache: Dict[Tuple, Tuple[int, int, float, float]] = {}
+        self._scene_geom_key: Optional[Tuple] = None
+        self._scene_geom: Tuple[Any, Any] = (_WORLD_POLYS, _ref_proj)
         self.movement_tracker = MovementTracker()
         self.bunching_tracker = BunchingTracker()
         self.motion_ctrl = SmoothMotionController()
@@ -482,9 +777,42 @@ class CTAWebState:
             self._trigger_fetch()
         return self.build_state_payload()
 
-    def build_state_payload(self) -> Dict[str, Any]:
+    def get_scene_payload(
+        self,
+        w: int,
+        h: int,
+        c_lat: float,
+        c_lon: float,
+        zoom: float,
+        visible_routes: Tuple[str, ...],
+        sta_mode: str,
+    ) -> Dict[str, Any]:
+        scene, route_polys, proj = _compute_screen_scene(w, h, c_lat, c_lon, zoom, visible_routes, sta_mode)
+        with self._lock:
+            self._scene_geom_key = (w, h, round(c_lat, 5), round(c_lon, 5), round(zoom, 3), visible_routes)
+            self._scene_geom = (route_polys, proj)
+        return scene
+
+    def build_state_payload(
+        self,
+        view_params: Optional[Tuple[int, int, float, float, float, Tuple[str, ...]]] = None,
+    ) -> Dict[str, Any]:
         now = chicago_now()
         with self._lock:
+            if view_params is not None:
+                vw, vh, vlat, vlon, vzoom, vroutes = view_params
+                gkey = (vw, vh, round(vlat, 5), round(vlon, 5), round(vzoom, 3), vroutes)
+                if gkey == self._scene_geom_key:
+                    polys_use, proj_use = self._scene_geom
+                else:
+                    proj_use, _, _ = _make_viewport_projector(vw, vh, vlat, vlon, vzoom)
+                    _, gap, rad = _zoom_metrics(vzoom)
+                    polys_use, _, _ = compute_corridor_lanes(vroutes, proj_use, lane_gap_px=gap, corner_radius_px=rad)
+                    self._scene_geom_key = gkey
+                    self._scene_geom = (polys_use, proj_use)
+            else:
+                polys_use, proj_use = _WORLD_POLYS, _ref_proj
+
             limiter = self.sim_rate_limiter if self.simulation_mode else self.rate_limiter
             snap = limiter.snapshot()
             next_s = max(0, int(round(self.next_poll_at - time.monotonic())))
@@ -522,7 +850,7 @@ class CTAWebState:
 
                 wx, wy, lane_hdg = project_train_to_screen_lane(
                     tr.lat, tr.lon, tr.route_code, tr.heading,
-                    _WORLD_POLYS, _ref_proj, cached_match=(seg_idx, edge_idx, t, hdg),
+                    polys_use, proj_use, cached_match=(seg_idx, edge_idx, t, hdg),
                 )
                 trains_out.append({
                     "key": k,
@@ -553,6 +881,8 @@ class CTAWebState:
                     "prdt_age": prdt_age_txt,
                     "moved_label": self.movement_tracker.format_last_moved(k, now),
                     "heading_raw": int(round(tr.heading)),
+                    "lat": round(tr.lat, 6),
+                    "lon": round(tr.lon, 6),
                     "x": round(wx, 2),
                     "y": round(wy, 2),
                     "heading": round(lane_hdg, 1),
@@ -561,7 +891,9 @@ class CTAWebState:
 
             active_edges = []
             for de, ref in self.bunching_tracker.active_edges.items():
-                epts = get_real_edge_display_points(ref[0], ref[1], ref[2], _WORLD_POLYS)
+                if ref[0] not in polys_use:
+                    continue
+                epts = get_real_edge_display_points(ref[0], ref[1], ref[2], polys_use)
                 active_edges.append({
                     "route": de[0], "from": de[1], "to": de[2],
                     "label": format_edge_label(de),
@@ -679,8 +1011,26 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
         def _send_json(self, obj: Any, status: int = 200) -> None:
             self._send_bytes(json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", status)
 
+        @staticmethod
+        def _parse_view_params(qs: Dict[str, List[str]]):
+            if "w" not in qs or "h" not in qs:
+                return None
+            try:
+                vw = max(200, min(4000, int(float(qs["w"][0]))))
+                vh = max(200, min(4000, int(float(qs["h"][0]))))
+                vlat = float(qs.get("lat", [str((MAP_LAT_MIN + MAP_LAT_MAX) * 0.5)])[0])
+                vlon = float(qs.get("lon", [str((MAP_LON_MIN + MAP_LON_MAX) * 0.5)])[0])
+                vzoom = max(cfg.ZOOM_MIN, min(cfg.ZOOM_MAX, float(qs.get("zoom", ["1.0"])[0])))
+                raw_r = qs.get("routes", [",".join(ALL_ROUTE_CODES)])[0]
+                vroutes = tuple(r for r in raw_r.split(",") if r in CTA_LINES)
+                return (vw, vh, vlat, vlon, vzoom, vroutes)
+            except ValueError:
+                return None
+
         def do_GET(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
             if path in _MIME_TYPES:
                 fname, ctype = _MIME_TYPES[path]
                 fpath = _STATIC_DIR / fname
@@ -692,8 +1042,19 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
             if path == "/api/network":
                 self._send_bytes(network_json, "application/json; charset=utf-8")
                 return
+            if path == "/api/scene":
+                vp = self._parse_view_params(qs)
+                if vp is None:
+                    self._send_json({"error": "missing w/h"}, HTTPStatus.BAD_REQUEST)
+                    return
+                vw, vh, vlat, vlon, vzoom, vroutes = vp
+                sta_mode = qs.get("sta_mode", ["Auto"])[0]
+                if sta_mode not in ("Auto", "All", "Off"):
+                    sta_mode = "Auto"
+                self._send_json(app_state.get_scene_payload(vw, vh, vlat, vlon, vzoom, vroutes, sta_mode))
+                return
             if path == "/api/state":
-                self._send_json(app_state.build_state_payload())
+                self._send_json(app_state.build_state_payload(self._parse_view_params(qs)))
                 return
             if path.startswith("/api/station/"):
                 sid = path.removeprefix("/api/station/").strip()
