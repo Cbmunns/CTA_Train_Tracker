@@ -1,4 +1,4 @@
-/* Zero-dependency SVG + Glass UI client for the CTA 'L' Active Train Map (Hybrid 3+5 + Concept C). */
+/* Zero-dependency SVG + Glass UI client matching the original Hybrid 3+5 concept & Type C Mini Railcar Capsules. */
 (() => {
   "use strict";
 
@@ -15,6 +15,7 @@
   let STATE = null;
   const visibleLines = new Set();
   const pinnedStations = new Set();
+  const LABEL_MODES = ["Auto", "All", "Off"];
   let labelMode = "Auto";
   let selectedTrainKey = null;
   let hoveredTrainKey = null;
@@ -23,8 +24,10 @@
   let sortAsc = true;
   let pollTimer = null;
 
-  // Camera state in 1000x1000 SVG world space
-  let cam = { cx: 500, cy: 500, zoom: 1.0 };
+  // Camera state in 1000x1000 SVG world space.
+  // Offset cx slightly right so Chicago sits centered in the open left half behind the floating right card.
+  const DEFAULT_CAM = { cx: 810, cy: 500, zoom: 1.0 };
+  let cam = { ...DEFAULT_CAM };
   let drag = null;
 
   const svg = $("map-svg");
@@ -34,9 +37,10 @@
   const lineShortBadge = {
     red: "R", blue: "B", brn: "Br", g: "G", org: "O", p: "P", pink: "Pk", y: "Y",
   };
+  // Darker readable ink color for Yellow line text on white table rows
+  const lineTextInk = (code, hex) => (code === "y" ? "#a16207" : hex);
 
   function strokeScale() {
-    // Keep tracks, station pills, and capsules razor-crisp and separated across all zoom levels.
     return Math.max(0.18, 1.0 / Math.pow(cam.zoom, 0.72));
   }
 
@@ -48,6 +52,14 @@
     else if (s < 60) base = `${s}s`;
     else base = `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
     return t.is_delayed ? `${base} Dly` : base;
+  }
+
+  function formatCompactAge(ageTxt) {
+    return String(ageTxt || "").replace(/\s*ago$/i, "");
+  }
+
+  function formatDayQuota(n) {
+    return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
   }
 
   function applyCamera() {
@@ -64,8 +76,7 @@
 
   function updateZoomScaledLayers() {
     const inv = strokeScale();
-    const lw = 4.6 * inv;
-    // Hide huge background geo watermarks when deeply zoomed into the Loop
+    const lw = 4.5 * inv;
     $("layer-geo-labels").style.display = cam.zoom < 2.6 ? "" : "none";
 
     for (const pl of $("layer-tracks").querySelectorAll("polyline")) {
@@ -76,12 +87,12 @@
     }
     for (const elN of $("layer-stations").querySelectorAll("line")) {
       const k = elN.getAttribute("data-kind");
-      elN.setAttribute("stroke-width", ((k === "outer" ? 8.2 : 5.4) * inv).toFixed(2));
+      elN.setAttribute("stroke-width", ((k === "outer" ? 8.0 : 5.2) * inv).toFixed(2));
     }
     for (const elC of $("layer-stations").querySelectorAll("circle")) {
       const isT = elC.getAttribute("data-term") === "1";
-      elC.setAttribute("r", ((isT ? 4.6 : 3.2) * inv).toFixed(2));
-      elC.setAttribute("stroke-width", ((isT ? 1.9 : 1.4) * inv).toFixed(2));
+      elC.setAttribute("r", ((isT ? 4.4 : 3.0) * inv).toFixed(2));
+      elC.setAttribute("stroke-width", ((isT ? 1.8 : 1.3) * inv).toFixed(2));
     }
     for (const lk of $("layer-transfers").querySelectorAll("polyline")) {
       const solid = lk.getAttribute("data-solid") === "1";
@@ -89,7 +100,7 @@
     }
     for (const a of $("layer-loop-arrows").querySelectorAll("g")) {
       const base = a.getAttribute("data-base");
-      a.setAttribute("transform", `${base} scale(${(inv * 1.15).toFixed(3)})`);
+      a.setAttribute("transform", `${base} scale(${(inv * 1.12).toFixed(3)})`);
     }
   }
 
@@ -109,34 +120,40 @@
   }
 
   function buildStaticMap() {
-    // Subtle coordinate grid
+    // Full-bleed subtle dot-matrix land texture extending well past 0..1000
     const gGrid = $("layer-grid");
     gGrid.innerHTML = "";
-    for (let v = 0; v <= 1000; v += 62.5) {
-      el("line", { x1: v, y1: 0, x2: v, y2: 1000, stroke: "#e9eef5", "stroke-width": 0.9 }, gGrid);
-      el("line", { x1: 0, y1: v, x2: 1000, y2: v, stroke: "#e9eef5", "stroke-width": 0.9 }, gGrid);
-    }
+    el("rect", { x: -1200, y: -600, width: 3400, height: 2200, fill: "url(#land-dots)" }, gGrid);
 
-    // Lake Michigan & Chicago River
+    // Lake Michigan extending far east/north/south so full-bleed viewport stays continuous behind floating card
     const gWater = $("layer-water");
     gWater.innerHTML = "";
+    const lakePts = NET.lake_polygon.map(([x, y]) => [x, y]);
+    // Extend eastern lake boundary far offscreen so no clipped vertical edge shows under the right card
+    const maxLakeX = Math.max(...lakePts.map((p) => p[0]));
+    const extendedLake = lakePts.map(([x, y]) => {
+      if (x >= maxLakeX - 2) return [2200, y];
+      if (y <= 15) return [x, -500];
+      if (y >= 985) return [x, 1500];
+      return [x, y];
+    });
     el("polygon", {
-      points: ptsAttr(NET.lake_polygon),
-      fill: "#e3f1fa", stroke: "#bcdcf3", "stroke-width": 1.4,
+      points: ptsAttr(extendedLake),
+      fill: "#e6f2f9", stroke: "#c5ddef", "stroke-width": 1.3,
     }, gWater);
     for (const seg of NET.river_lines) {
       el("polyline", {
-        points: ptsAttr(seg), fill: "none", stroke: "#cfe7f6",
-        "stroke-width": 3.4, "stroke-linecap": "round", "stroke-linejoin": "round",
+        points: ptsAttr(seg), fill: "none", stroke: "#d4e8f5",
+        "stroke-width": 3.2, "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gWater);
     }
 
-    // Geographic labels
+    // Subtle geographic labels
     const gGeo = $("layer-geo-labels");
     gGeo.innerHTML = "";
     for (const g of NET.geo_labels) {
       const t = el("text", {
-        x: g.x, y: g.y, "text-anchor": "middle", "font-size": g.size * 1.15,
+        x: g.x, y: g.y, "text-anchor": "middle", "font-size": g.size * 1.12,
         class: g.text === "LAKE MICHIGAN" ? "geo-label lake" : "geo-label",
       }, gGeo);
       t.textContent = g.text;
@@ -153,7 +170,7 @@
     const gLbl = $("layer-labels");
     gTracks.innerHTML = gXfer.innerHTML = gArrows.innerHTML = gSta.innerHTML = gLbl.innerHTML = "";
 
-    const lw = 4.6;
+    const lw = 4.5;
     for (const code of NET.draw_order) {
       if (!visibleLines.has(code)) continue;
       const segs = NET.tracks_svg[code] || [];
@@ -162,7 +179,7 @@
         if (pts.length < 2) continue;
         const pa = ptsAttr(pts);
         el("polyline", {
-          points: pa, fill: "none", stroke: "#f8fafc", "stroke-width": lw + 2.6,
+          points: pa, fill: "none", stroke: "#f8fafc", "stroke-width": lw + 2.4,
           "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "halo",
         }, gTracks);
         if (code === "y") {
@@ -171,7 +188,7 @@
             "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "main",
           }, gTracks);
           el("polyline", {
-            points: pa, fill: "none", stroke: col, "stroke-width": lw - 2.0,
+            points: pa, fill: "none", stroke: col, "stroke-width": lw - 1.9,
             "stroke-linecap": "round", "stroke-linejoin": "round", "data-kind": "y-in",
           }, gTracks);
         } else {
@@ -215,18 +232,18 @@
       if (vLines.length >= 2 && s.span >= 2.0) {
         el("line", {
           x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-          stroke: "#0f172a", "stroke-width": 8.2, "stroke-linecap": "round", "data-kind": "outer",
+          stroke: "#0f172a", "stroke-width": 8.0, "stroke-linecap": "round", "data-kind": "outer",
         }, nodeG);
         el("line", {
           x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-          stroke: "#ffffff", "stroke-width": 5.4, "stroke-linecap": "round", "data-kind": "inner",
+          stroke: "#ffffff", "stroke-width": 5.2, "stroke-linecap": "round", "data-kind": "inner",
         }, nodeG);
       } else {
-        const r = s.is_terminal ? 4.6 : 3.2;
+        const r = s.is_terminal ? 4.4 : 3.0;
         const col = (s.is_terminal || s.is_transfer) ? "#0f172a" : NET.lines[vLines[0]].color;
         el("circle", {
           cx: s.x, cy: s.y, r, fill: "#ffffff", stroke: col,
-          "stroke-width": (s.is_terminal || s.is_transfer) ? 1.9 : 1.4,
+          "stroke-width": (s.is_terminal || s.is_transfer) ? 1.8 : 1.3,
           "data-term": s.is_terminal ? "1" : "0",
         }, nodeG);
       }
@@ -235,15 +252,29 @@
         onStationClick(s.id);
       });
 
-      // Station label offset scaled dynamically on zoom so Loop stops sit cleanly outside tracks
-      let dx = 10, dy = 2.5, anchor = "start";
-      if (s.loop_side === "left") { dx = -12; dy = 2.5; anchor = "end"; }
+      // Keep terminal labels cleanly offset away from parked railcar capsules
+      let dx = 12, dy = 2.5, anchor = "start";
+      if (s.is_terminal) {
+        if (s.compact.includes("O'Hare")) { dx = -4; dy = -16; anchor = "middle"; }
+        else if (s.compact.includes("Linden")) { dx = -10; dy = 2; anchor = "end"; }
+        else if (s.compact.includes("Dempster")) { dx = -10; dy = 3; anchor = "end"; }
+        else if (s.compact.includes("Howard")) { dx = 14; dy = -4; anchor = "start"; }
+        else if (s.compact.includes("Kimball")) { dx = -10; dy = -12; anchor = "end"; }
+        else if (s.compact.includes("Harlem")) { dx = -4; dy = -15; anchor = "middle"; }
+        else if (s.compact.includes("Forest Park")) { dx = -10; dy = 14; anchor = "end"; }
+        else if (s.compact.includes("Cermak")) { dx = -8; dy = 15; anchor = "end"; }
+        else if (s.compact.includes("Midway")) { dx = -12; dy = 13; anchor = "end"; }
+        else if (s.compact.includes("Ashland")) { dx = -8; dy = 16; anchor = "end"; }
+        else if (s.compact.includes("Cottage")) { dx = 14; dy = 10; anchor = "start"; }
+        else if (s.compact.includes("95th")) { dx = 12; dy = 4; anchor = "start"; }
+      } else if (s.loop_side === "left") { dx = -12; dy = 2.5; anchor = "end"; }
       else if (s.loop_side === "right") { dx = 12; dy = 2.5; anchor = "start"; }
       else if (s.loop_side === "above") { dx = 0; dy = -11; anchor = "middle"; }
       else if (s.loop_side === "below") { dx = 0; dy = 14; anchor = "middle"; }
+
       const txt = el("text", {
         x: s.x + dx, y: s.y + dy, "text-anchor": anchor,
-        "font-size": s.is_terminal ? 11.5 : 8.5,
+        "font-size": s.is_terminal ? 11.2 : 8.5,
         class: "sta-label", "data-sid": s.id,
         "data-bx": s.x, "data-by": s.y, "data-dx": dx, "data-dy": dy,
         "data-term": s.is_terminal ? "1" : "0",
@@ -293,8 +324,8 @@
         const offMul = isLoop ? Math.max(inv, 0.25) * 1.45 : inv;
         t.setAttribute("x", (bx + dx * offMul).toFixed(2));
         t.setAttribute("y", (by + dy * offMul).toFixed(2));
-        t.setAttribute("font-size", (isTerm ? fs * 1.08 : fs * 0.90).toFixed(2));
-        t.setAttribute("stroke-width", (2.6 * inv).toFixed(2));
+        t.setAttribute("font-size", (isTerm ? fs * 1.06 : fs * 0.88).toFixed(2));
+        t.setAttribute("stroke-width", (2.8 * inv).toFixed(2));
       }
     }
   }
@@ -310,11 +341,11 @@
       if (!visibleLines.has(b.route) || b.points.length < 2) continue;
       const pa = ptsAttr(b.points);
       el("polyline", {
-        points: pa, fill: "none", stroke: "#0f172a", "stroke-width": 14.5 * inv,
-        "stroke-linecap": "round", "stroke-linejoin": "round",
+        points: pa, fill: "none", stroke: "#0f172a", "stroke-width": 13.8 * inv,
+        "stroke-linecap": "round", "stroke-linejoin": "round", "stroke-opacity": 0.16,
       }, gB);
       el("polyline", {
-        points: pa, fill: "none", stroke: "#efff00", "stroke-width": 11.8 * inv,
+        points: pa, fill: "none", stroke: "#efff00", "stroke-width": 12.2 * inv,
         "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#bunch-glow)",
       }, gB);
       el("polyline", {
@@ -322,22 +353,22 @@
         "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gB);
       el("polyline", {
-        points: pa, fill: "none", stroke: NET.lines[b.route].color, "stroke-width": 4.4 * inv,
+        points: pa, fill: "none", stroke: NET.lines[b.route].color, "stroke-width": 4.3 * inv,
         "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gB);
       if (b.mid) {
         const [mx, my, nx, ny] = b.mid;
         const tx = mx + nx * (9 * inv), ty = my + ny * (9 * inv);
-        const sx = mx + nx * (29 * inv), sy = my + ny * (29 * inv);
+        const sx = mx + nx * (27 * inv), sy = my + ny * (27 * inv);
         el("line", {
-          x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#0f172a", "stroke-width": 4.0 * inv, "stroke-linecap": "round",
+          x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#0f172a", "stroke-width": 3.8 * inv, "stroke-linecap": "round",
         }, gA);
         el("line", {
-          x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#efff00", "stroke-width": 2.3 * inv, "stroke-linecap": "round",
+          x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#efff00", "stroke-width": 2.2 * inv, "stroke-linecap": "round",
         }, gA);
         const ang = Math.atan2(ty - sy, tx - sx) * 180 / Math.PI;
         const tip = el("g", { transform: `translate(${tx} ${ty}) rotate(${ang}) scale(${inv})` }, gA);
-        el("polygon", { points: "2,0 -7,-5 -7,5", fill: "#efff00", stroke: "#0f172a", "stroke-width": 1.1 }, tip);
+        el("polygon", { points: "2,0 -7,-4.6 -7,4.6", fill: "#efff00", stroke: "#0f172a", "stroke-width": 1.0 }, tip);
       }
     }
   }
@@ -367,17 +398,35 @@
     }
   }
 
+  /**
+   * Build SVG path for Concept C · Mini Railcar Capsule:
+   * smoothly rounded rear tail (rBack = H/2) + flatter rounded 'L' cab front (rFront).
+   */
+  function railcarPath(L, H, pad = 0) {
+    const x0 = -(L / 2 + pad);
+    const x1 = (L / 2 + pad);
+    const y0 = -(H / 2 + pad);
+    const y1 = (H / 2 + pad);
+    const h = H + pad * 2;
+    const rBack = h / 2;
+    const rFront = Math.min(h * 0.26, 3.4 * strokeScale() + pad * 0.5);
+    return `M ${x0 + rBack} ${y0} L ${x1 - rFront} ${y0} Q ${x1} ${y0} ${x1} ${y0 + rFront} L ${x1} ${y1 - rFront} Q ${x1} ${y1} ${x1 - rFront} ${y1} L ${x0 + rBack} ${y1} A ${rBack} ${rBack} 0 0 1 ${x0 + rBack} ${y0} Z`;
+  }
+
   function renderTrains() {
     const gT = $("layer-trains");
     gT.innerHTML = "";
     if (!STATE) return;
 
     const vis = STATE.trains.filter((t) => visibleLines.has(t.route));
-    // Larger Mini Railcar Capsules + crisp upright timer pill badges
     const inv = strokeScale();
-    const carLen = 25 * inv;
-    const carWid = 13.5 * inv;
-    const touchDist = 22 * inv;
+    const showTimer = cam.zoom >= NET.thresholds.counter_min_zoom;
+
+    // Exact Concept C proportions: wider capsule when zoomed to house crisp inline "25s" directly on line body
+    const carLen = (showTimer ? 34 : 23) * inv;
+    const carWid = (showTimer ? 15.5 : 12.2) * inv;
+    const touchDist = (showTimer ? 28 : 20) * inv;
+
     const overlapSet = new Set();
     for (let i = 0; i < vis.length; i++) {
       for (let j = i + 1; j < vis.length; j++) {
@@ -387,76 +436,75 @@
       }
     }
 
-    const showTimer = cam.zoom >= NET.thresholds.counter_min_zoom;
-
     for (const tr of vis) {
       const isSel = tr.key === selectedTrainKey;
       const isHov = tr.key === hoveredTrainKey;
       const isOv = overlapSet.has(tr.key);
       const rad = (tr.heading - 90) * Math.PI / 180;
-      const rightX = -Math.sin(rad), rightY = Math.cos(rad);
+      const cosR = Math.cos(rad), sinR = Math.sin(rad);
+      const rightX = -sinR, rightY = cosR;
 
-      const scaleBoost = (isSel || isHov) ? 1.14 : 1.0;
-      const L = (isOv ? carLen * 0.88 : carLen) * scaleBoost;
-      const W = (isOv ? carWid * 0.80 : carWid) * scaleBoost;
-      const off = isOv ? (W * 0.62) : 0;
+      const scaleBoost = (isSel || isHov) ? 1.12 : 1.0;
+      const L = (isOv ? carLen * 0.86 : carLen) * scaleBoost;
+      const W = (isOv ? carWid * 0.88 : carWid) * scaleBoost;
+      const off = isOv ? (W * 0.52) : 0;
       const cx = tr.x + rightX * off;
       const cy = tr.y + rightY * off;
 
       const g = el("g", { class: "train-g", "data-key": tr.key }, gT);
       const rotG = el("g", { transform: `translate(${cx.toFixed(2)} ${cy.toFixed(2)}) rotate(${(tr.heading - 90).toFixed(1)})` }, g);
 
-      // Outer status ring priority: selected/hovered > holding (dashed amber) > delayed (purple)
-      let ringCol = null, ringDash = "";
-      if (isSel || isHov) { ringCol = "#0f172a"; }
-      else if (tr.is_holding) { ringCol = NET.colors.holding; ringDash = `${3.2 * inv},${2.2 * inv}`; }
-      else if (tr.is_delayed) { ringCol = NET.colors.delayed; }
-      if (ringCol) {
-        const pad = 2.8 * inv;
-        el("rect", {
-          x: -(L / 2 + pad), y: -(W / 2 + pad), width: L + pad * 2, height: W + pad * 2,
-          rx: (W + pad * 2) / 2, fill: "none", stroke: ringCol,
-          "stroke-width": 2.3 * inv, "stroke-dasharray": ringDash,
+      // Outer Status Ring (Concept C spec: solid purple Delayed, dashed amber Holding, crisp dark Selected)
+      if (isSel || isHov) {
+        el("path", {
+          d: railcarPath(L, W, 3.0 * inv),
+          fill: "none", stroke: "#0f172a", "stroke-width": 2.2 * inv,
+        }, rotG);
+      } else if (tr.is_holding) {
+        el("path", {
+          d: railcarPath(L, W, 3.2 * inv),
+          fill: "none", stroke: "#d97706", "stroke-width": 2.2 * inv,
+          "stroke-dasharray": `${3.4 * inv},${2.2 * inv}`, "stroke-linecap": "round",
+        }, rotG);
+      } else if (tr.is_delayed) {
+        el("path", {
+          d: railcarPath(L, W, 3.0 * inv),
+          fill: "#ffffff", stroke: "#7e22ce", "stroke-width": 2.5 * inv,
         }, rotG);
       }
 
-      // Concept C: Mini Railcar Capsule (white halo + CTA brand body + subtle windows at low zoom + G/Y/R nose)
+      // Main Concept C Mini Railcar Capsule body (solid CTA line color + crisp white halo)
+      el("path", {
+        d: railcarPath(L, W, 0),
+        fill: tr.line_color, stroke: "#ffffff", "stroke-width": 1.35 * inv,
+        filter: "url(#capsule-shadow)",
+      }, rotG);
+
+      // Leading vertical white-bordered status-color windshield slot (NO triangle chevron!)
+      const winW = (showTimer ? 4.4 : 4.2) * inv * scaleBoost;
+      const winH = Math.max(2.6 * inv, W - 3.8 * inv);
+      const winPadRight = 1.9 * inv * scaleBoost;
+      const winX = (L / 2) - winW - winPadRight;
       el("rect", {
-        x: -L / 2, y: -W / 2, width: L, height: W, rx: W / 2,
-        fill: tr.line_color, stroke: "#ffffff", "stroke-width": 1.6 * inv, filter: "url(#capsule-shadow)",
+        x: winX, y: -winH / 2, width: winW, height: winH,
+        rx: Math.min(1.4 * inv, winW * 0.35),
+        fill: tr.age_color, stroke: "#ffffff", "stroke-width": 1.25 * inv,
       }, rotG);
 
-      if (!showTimer) {
-        const wr = Math.max(0.9, 1.35 * inv);
-        el("circle", { cx: -L * 0.22, cy: 0, r: wr, fill: tr.text_color === "#FFFFFF" ? "rgba(255,255,255,0.75)" : "rgba(15,23,42,0.45)" }, rotG);
-        el("circle", { cx: L * 0.04, cy: 0, r: wr, fill: tr.text_color === "#FFFFFF" ? "rgba(255,255,255,0.75)" : "rgba(15,23,42,0.45)" }, rotG);
-      }
-
-      // Leading G/Y/R nose chevron
-      const tipX = L / 2 + 5.2 * inv;
-      const baseX = L * 0.24;
-      el("polygon", {
-        points: `${tipX},0 ${baseX},${-W * 0.56} ${L / 2 + 0.6 * inv},0 ${baseX},${W * 0.56}`,
-        fill: tr.age_color, stroke: "#ffffff", "stroke-width": 0.9 * inv, "stroke-linejoin": "round",
-      }, rotG);
-
-      // Upright high-contrast timer pill badge when zoomed (never upside-down!)
+      // Upright inline age counter ("25s") rendered DIRECTLY on the line-color body (NO dark pill box!)
       if (showTimer && tr.age_sec >= 0) {
-        const label = tr.age_sec < 1000 ? String(tr.age_sec) : `${Math.floor(tr.age_sec / 60)}m`;
-        const fs = 9.4 * inv;
-        const bw = (label.length * 5.8 + 6.8) * inv;
-        const bh = 12.2 * inv;
-        const isDarkBody = tr.text_color === "#FFFFFF";
-        el("rect", {
-          x: cx - bw / 2, y: cy - bh / 2, width: bw, height: bh, rx: bh / 2,
-          fill: isDarkBody ? "#0f172a" : "#ffffff",
-          stroke: tr.line_color, "stroke-width": 0.9 * inv,
-        }, g);
+        const label = tr.age_sec < 1000 ? `${tr.age_sec}s` : `${Math.floor(tr.age_sec / 60)}m`;
+        const fs = 8.4 * inv * scaleBoost;
+        // Shift text slightly behind the front windshield so it centers cleanly in the solid body
+        const bodyShift = -(winW + winPadRight) * 0.48;
+        const tx = cx + cosR * bodyShift;
+        const ty = cy + sinR * bodyShift;
         const tt = el("text", {
-          x: cx, y: cy + fs * 0.35, "text-anchor": "middle",
+          x: tx.toFixed(2), y: (ty + fs * 0.34).toFixed(2),
+          "text-anchor": "middle",
           "font-size": fs.toFixed(2), "font-weight": 800,
           "font-family": "Inter,Segoe UI,sans-serif",
-          fill: isDarkBody ? "#ffffff" : "#0f172a",
+          fill: tr.text_color,
           "pointer-events": "none",
         }, g);
         tt.textContent = label;
@@ -501,11 +549,13 @@
     callout.classList.remove("hidden");
     const cw = callout.offsetWidth || 240;
     const ch = callout.offsetHeight || 130;
-    let left = pt.x + 18;
+    const drawerEl = $("drawer");
+    const maxRight = drawerEl.classList.contains("collapsed") ? stage.width - 16 : drawerEl.getBoundingClientRect().left - stage.left - 14;
+    let left = pt.x + 20;
     let top = pt.y - ch * 0.5;
-    if (left + cw > stage.width - 14) left = pt.x - cw - 18;
-    left = Math.max(98, Math.min(stage.width - cw - 14, left));
-    top = Math.max(82, Math.min(stage.height - ch - 58, top));
+    if (left + cw > maxRight) left = pt.x - cw - 20;
+    left = Math.max(132, Math.min(maxRight - cw, left));
+    top = Math.max(72, Math.min(stage.height - ch - 62, top));
     callout.style.left = `${left}px`;
     callout.style.top = `${top}px`;
   }
@@ -513,6 +563,7 @@
   function hideCallout() { callout.classList.add("hidden"); }
 
   function showTrainCallout(tr) {
+    const etaTime = tr.eta_label.split(" (")[0];
     const sm = tr.smooth
       ? `<div class="muted" style="margin-top:4px;font-size:9.5px">Smooth: ${tr.smooth.holding_name ? `Holding at ${tr.smooth.holding_name}` : `${tr.smooth.speed_mph} mph · ${tr.smooth.phase}`} (${tr.smooth.offset})</div>`
       : "";
@@ -521,12 +572,12 @@
       <div class="callout-head">
         <span class="line-pill" style="background:${tr.line_color};color:${tr.text_color}">${tr.line_short}</span>
         <span>Train #${tr.run}</span>
-        ${tr.is_delayed ? `<span class="eta-pill delayed">Delayed</span>` : ""}
+        ${tr.is_delayed ? `<span class="eta-chip delayed">Delayed</span>` : ""}
       </div>
       <div><b>Dir:</b> ${tr.dir_label}</div>
       <div><b>Nearest:</b> ${tr.nearest_name} (${tr.nearest_mi} mi)</div>
       <div><b>Next:</b> ${tr.next_name}</div>
-      <div><b>ETA:</b> <span class="mono">${compactEta(tr)}</span> <span class="muted">(${tr.eta_label.split(" (")[0]})</span></div>
+      <div><b>ETA:</b> <span class="mono">${compactEta(tr)}</span> <span class="muted">(${etaTime})</span></div>
       <div class="muted" style="font-size:9.5px;margin-top:3px">Moved: ${tr.moved_label} · prdt ${tr.prdt_label}</div>
       ${sm}
     `;
@@ -559,7 +610,7 @@
     const badges = data.lines.map((l) => `<span class="line-pill" style="background:${l.color};color:${l.text_color}">${l.short}</span>`).join(" ");
     const dirs = data.directions.map((d) => {
       const rows = d.trains.length
-        ? d.trains.map((t) => `<div class="callout-row"><span><b style="color:${t.line_color}">●</b> ${t.line_short} #${t.run} → ${t.dest}</span><span class="eta-pill ${t.is_delayed ? "delayed" : (t.is_due ? "due" : "")}">${t.eta}</span></div>`).join("")
+        ? d.trains.map((t) => `<div class="callout-row"><span><b style="color:${t.line_color}">●</b> ${t.line_short} #${t.run} → ${t.dest}</span><span class="eta-chip ${t.is_delayed ? "delayed" : (t.is_due ? "due" : "")}">${t.eta}</span></div>`).join("")
         : `<div class="muted" style="font-size:9.5px">No approaching trains</div>`;
       return `<div class="callout-dir">▸ ${d.dir}</div>${rows}`;
     }).join("");
@@ -570,34 +621,52 @@
   function renderDock() {
     if (!STATE) return;
     const mb = $("mode-badge");
-    const bm = $("btn-mode");
+    const dot = $("status-dot");
     mb.textContent = STATE.simulation_mode ? "SIM" : "LIVE";
-    mb.className = `badge ${STATE.simulation_mode ? "badge-sim" : "badge-live"}`;
-    bm.textContent = STATE.simulation_mode ? "Live" : "Sim";
-    $("btn-pause").textContent = STATE.polling_active ? "Pause" : "Resume";
+    mb.className = `mode-text ${STATE.simulation_mode ? "sim" : "live"}`;
+    $("btn-live").classList.toggle("active", !STATE.simulation_mode);
+    $("btn-sim").classList.toggle("active", STATE.simulation_mode);
+
+    dot.className = `status-dot${STATE.status_is_error ? " err" : (STATE.simulation_mode ? " sim" : "")}`;
+    dot.title = STATE.status_message;
+
+    const pauseIco = $("pause-ico");
+    if (STATE.polling_active) {
+      $("btn-pause").title = "Pause polling";
+      pauseIco.innerHTML = `<rect x="4.5" y="3.2" width="2.4" height="9.6" rx="0.8" fill="currentColor"/><rect x="9.1" y="3.2" width="2.4" height="9.6" rx="0.8" fill="currentColor"/>`;
+    } else {
+      $("btn-pause").title = "Resume polling";
+      pauseIco.innerHTML = `<polygon points="5,3 13,8 5,13" fill="currentColor"/>`;
+    }
+
     $("poll-slider").value = STATE.poll_interval;
     $("poll-value").textContent = `${STATE.poll_interval}s`;
 
     const rl = STATE.rate_limit;
-    const pct = Math.max(2, Math.min(100, (rl.tx_1m / Math.max(1, rl.max_1m)) * 100));
-    const gf = $("rate-gauge");
-    gf.style.width = `${pct}%`;
-    gf.style.background = pct >= 90 ? "#ef4444" : (pct >= 65 ? "#f59e0b" : "#22c55e");
-    $("telemetry-text").textContent = `1m: ${rl.tx_1m}/${rl.max_1m} · Day: ${rl.tx_day}/${rl.max_day.toLocaleString()} · ${STATE.polling_active ? `${rl.next_poll_s}s` : "PAUSED"}`;
+    const frac = Math.max(0.05, Math.min(1, rl.tx_1m / Math.max(1, rl.max_1m)));
+    const arcLen = 22;
+    const arc = $("rate-arc");
+    arc.setAttribute("stroke-dashoffset", (arcLen * (1 - frac)).toFixed(2));
+    arc.setAttribute("stroke", frac >= 0.9 ? "#ef4444" : (frac >= 0.65 ? "#f59e0b" : "#22c55e"));
+    $("telemetry-text").textContent = `${rl.tx_1m}/${rl.max_1m} · ${formatDayQuota(rl.tx_day)}/${formatDayQuota(rl.max_day)}`;
+    $("quota-wrap").title = `${STATE.status_message} · Next poll: ${STATE.polling_active ? `${rl.next_poll_s}s` : "PAUSED"}`;
 
-    $("status-dot").className = `status-dot${STATE.status_is_error ? " err" : ""}`;
-    $("status-text").textContent = STATE.status_message;
+    const toast = $("status-toast");
+    if (STATE.status_is_error) {
+      toast.textContent = STATE.status_message;
+      toast.classList.remove("hidden");
+    } else {
+      toast.classList.add("hidden");
+    }
 
     const bs = $("btn-smooth");
-    bs.textContent = STATE.smooth_mode ? "Smooth: On" : "Smooth: Off";
-    bs.className = `rail-toggle${STATE.smooth_mode ? " active-smooth" : ""}`;
+    bs.className = `rail-btn${STATE.smooth_mode ? " active-smooth" : ""}`;
 
     const bb = $("btn-bunching");
-    bb.textContent = STATE.show_bunching ? "Bunch: On" : "Bunch: Off";
-    bb.className = `rail-toggle${STATE.show_bunching ? " active-bunch" : ""}`;
+    bb.className = `rail-btn${STATE.show_bunching ? " active-bunch" : ""}`;
 
     const k = STATE.kpis;
-    $("log-count").textContent = (k.edge_events || k.pair_events) ? `(${k.edge_events}E·${k.pair_events}P)` : "(0)";
+    $("log-count").textContent = (k.edge_events || k.pair_events) ? `${k.edge_events}E·${k.pair_events}P` : "0";
     $("kpi-active").textContent = k.active;
     $("kpi-due").textContent = k.due;
     $("kpi-bunch").textContent = k.bunching;
@@ -628,17 +697,22 @@
     });
 
     const tb = $("trains-tbody");
-    tb.innerHTML = rows.map((t) => `
-      <tr data-key="${t.key}" class="${t.key === selectedTrainKey ? "selected" : ""}">
-        <td class="run-cell" style="--line-col:${t.line_color}">${t.run}</td>
-        <td><span class="line-pill" style="background:${t.line_color};color:${t.text_color}">${t.line_short}</span></td>
-        <td>${t.dir_label}</td>
-        <td>${t.nearest_name}</td>
-        <td>${t.next_name}</td>
-        <td><span class="eta-pill ${t.is_delayed ? "delayed" : (t.is_due ? "due" : "")}">${compactEta(t)}</span></td>
-        <td class="age-cell age-${t.tag}">${t.age_label}</td>
-      </tr>
-    `).join("");
+    tb.innerHTML = rows.map((t) => {
+      const ink = lineTextInk(t.route, t.line_color);
+      const etaTime = t.eta_label.split(" (")[0];
+      const chipCls = t.is_delayed ? "delayed" : (t.is_due ? "due" : "");
+      return `
+        <tr data-key="${t.key}" class="${t.key === selectedTrainKey ? "selected" : ""}">
+          <td class="run-cell" style="--line-col:${t.line_color};--line-ink:${ink}">${t.run}</td>
+          <td class="line-cell" style="--line-ink:${ink}">${t.line_short}</td>
+          <td>${t.dir_label}</td>
+          <td>${t.nearest_name}</td>
+          <td>${t.next_name}</td>
+          <td class="eta-cell"><span class="eta-time">${etaTime}</span><span class="eta-chip ${chipCls}">${compactEta(t)}</span></td>
+          <td class="age-cell age-${t.tag}">${formatCompactAge(t.age_label)}</td>
+        </tr>
+      `;
+    }).join("");
 
     for (const trEl of tb.querySelectorAll("tr")) {
       trEl.addEventListener("click", () => {
@@ -647,9 +721,9 @@
         if (!t) return;
         selectedTrainKey = key;
         selectedStationId = null;
-        cam.cx = t.x;
+        cam.cx = t.x + (320 / cam.zoom); // keep selected car centered in the open left half
         cam.cy = t.y;
-        if (cam.zoom < 2.6) cam.zoom = 2.8;
+        if (cam.zoom < 3.2) cam.zoom = 3.6;
         applyCamera();
         renderSelectedStationRings();
         renderTable();
@@ -662,7 +736,7 @@
   function updateDetailCard() {
     const body = $("detail-body");
     if (!selectedTrainKey || !STATE) {
-      body.textContent = "Click any railcar on the map or row above to inspect.";
+      body.textContent = "Click any train marker on the map or row above to inspect.";
       return;
     }
     const t = STATE.trains.find((x) => x.key === selectedTrainKey);
@@ -693,7 +767,12 @@
         renderTracksAndStations();
         const sA = NET.stations.find((s) => s.id === r.getAttribute("data-from"));
         const sB = NET.stations.find((s) => s.id === r.getAttribute("data-to"));
-        if (sA && sB) { cam.cx = (sA.x + sB.x) / 2; cam.cy = (sA.y + sB.y) / 2; cam.zoom = Math.max(cam.zoom, 4.8); applyCamera(); }
+        if (sA && sB) {
+          cam.zoom = Math.max(cam.zoom, 4.8);
+          cam.cx = (sA.x + sB.x) / 2 + (190 / cam.zoom);
+          cam.cy = (sA.y + sB.y) / 2;
+          applyCamera();
+        }
         $("bunch-modal").classList.add("hidden");
       });
     }
@@ -702,7 +781,8 @@
         const t = STATE.trains.find((x) => x.key === r.getAttribute("data-fwd"));
         if (t) {
           visibleLines.add(t.route); syncLineChips(); renderTracksAndStations();
-          selectedTrainKey = t.key; cam.cx = t.x; cam.cy = t.y; cam.zoom = Math.max(cam.zoom, 4.8);
+          selectedTrainKey = t.key; cam.zoom = Math.max(cam.zoom, 4.8);
+          cam.cx = t.x + (190 / cam.zoom); cam.cy = t.y;
           applyCamera(); renderSelectedStationRings(); updateDetailCard(); showTrainCallout(t);
         }
         $("bunch-modal").classList.add("hidden");
@@ -778,7 +858,9 @@
       if (res.ok) { STATE = await res.json(); renderAll(); }
     } catch (_) {
       $("status-dot").className = "status-dot err";
-      $("status-text").textContent = "Server disconnected";
+      const toast = $("status-toast");
+      toast.textContent = "Server disconnected";
+      toast.classList.remove("hidden");
     }
     schedulePoll();
   }
@@ -789,7 +871,8 @@
   }
 
   function bindEvents() {
-    $("btn-mode").addEventListener("click", () => postControl("toggle_mode"));
+    $("btn-live").addEventListener("click", () => { if (STATE && STATE.simulation_mode) postControl("toggle_mode"); });
+    $("btn-sim").addEventListener("click", () => { if (STATE && !STATE.simulation_mode) postControl("toggle_mode"); });
     $("btn-refresh").addEventListener("click", () => postControl("refresh"));
     $("btn-pause").addEventListener("click", () => postControl("toggle_polling"));
     $("poll-slider").addEventListener("input", (e) => { $("poll-value").textContent = `${e.target.value}s`; });
@@ -801,17 +884,36 @@
     $("btn-reset-bunch").addEventListener("click", () => postControl("reset_bunching_counts"));
     $("btn-lines-all").addEventListener("click", () => { NET.route_order.forEach((c) => visibleLines.add(c)); syncLineChips(); renderTracksAndStations(); renderBunching(); renderTrains(); renderTable(); });
     $("btn-lines-none").addEventListener("click", () => { visibleLines.clear(); syncLineChips(); renderTracksAndStations(); renderBunching(); renderTrains(); renderTable(); });
-    $("station-mode").addEventListener("change", (e) => { labelMode = e.target.value; updateLabelVisibility(); });
+    $("btn-labels").addEventListener("click", () => {
+      labelMode = LABEL_MODES[(LABEL_MODES.indexOf(labelMode) + 1) % LABEL_MODES.length];
+      $("btn-labels").textContent = `Labels: ${labelMode}`;
+      updateLabelVisibility();
+    });
     $("btn-clear-pins").addEventListener("click", () => { pinnedStations.clear(); $("btn-clear-pins").disabled = true; updateLabelVisibility(); });
     $("btn-zoom-in").addEventListener("click", () => { cam.zoom = Math.min(24, cam.zoom * 1.32); applyCamera(); });
     $("btn-zoom-out").addEventListener("click", () => { cam.zoom = Math.max(0.75, cam.zoom / 1.32); applyCamera(); });
-    $("btn-loop").addEventListener("click", () => { cam.cx = NET.world.loop_x; cam.cy = NET.world.loop_y; cam.zoom = Math.max(6.2, NET.world.loop_zoom * 0.85); applyCamera(); });
-    $("btn-fit").addEventListener("click", () => { cam = { cx: 500, cy: 500, zoom: 1.0 }; applyCamera(); });
+    $("btn-loop").addEventListener("click", () => {
+      cam.zoom = Math.max(5.8, NET.world.loop_zoom * 0.80);
+      cam.cx = NET.world.loop_x + (250 / cam.zoom);
+      cam.cy = NET.world.loop_y + (20 / cam.zoom);
+      applyCamera();
+    });
+    $("btn-fit").addEventListener("click", () => { cam = { ...DEFAULT_CAM }; applyCamera(); });
     $("search-input").addEventListener("input", renderTable);
+    $("btn-reset-cols").addEventListener("click", () => {
+      $("search-input").value = "";
+      sortCol = "line"; sortAsc = true;
+      for (const h of document.querySelectorAll("#trains-table thead th")) {
+        h.classList.remove("sorted-asc", "sorted-desc");
+        if (h.getAttribute("data-col") === "line") h.classList.add("sorted-asc");
+      }
+      renderTable();
+    });
     $("btn-toggle-drawer").addEventListener("click", () => {
       const dr = $("drawer");
       const collapsed = dr.classList.toggle("collapsed");
       $("btn-toggle-drawer").textContent = collapsed ? "‹" : "›";
+      $("btn-toggle-drawer").classList.toggle("show", collapsed);
     });
 
     for (const th of document.querySelectorAll("#trains-table thead th")) {
@@ -832,6 +934,7 @@
       const tg = e.target.closest(".train-g");
       if (tg) { e.stopPropagation(); selectTrainByKey(tg.getAttribute("data-key")); }
     });
+
     // Smooth SVG pan & wheel zoom
     svg.addEventListener("pointerdown", (e) => {
       if (e.target.closest(".train-g") || e.target.closest(".sta-node") || e.target.closest(".sta-label")) return;
