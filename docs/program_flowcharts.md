@@ -1,16 +1,16 @@
 # Chicago CTA 'L' Active Train Map — Subsystem Flowcharts
 
-*Source-verified Mermaid diagrams (`dev` `5d99cd4`).*
+*Source-verified Mermaid diagrams (`main` `95e1f7e` + local refactoring).*
 
 | # | Subsystem | Modules | Core Responsibility |
 |---|---|---|---|
-| 1 | Startup & Event Loop | `frontend/cta_map_app.py`, `backend/cta_time.py`, `backend/cta_logging.py` | CLI, `2–10s` Poll slider, Chicago tz, redacted logging, `_mode_generation` + single-flight locks, resilient `16 ms`/`1000 ms` loop |
+| 1 | Startup & Event Loop | `frontend/cta_map_app.py`, `backend/cta_time.py`, `backend/cta_logging.py` | CLI, `2–10s` Poll slider, Chicago tz, redacted logging, `_mode_generation` + single-flight locks, cached telemetry/status, resilient `16 ms`/`1000 ms` loop |
 | 2 | Hard Rate Limiter | `backend/cta_rate_limiter.py` | Monotonic `<= 30 tx/min`, atomic UTC `<= 50k tx/day` |
 | 3 | API Client & Simulator | `backend/cta_api.py`, `backend/cta_simulator.py` | Pre-quota checks, sanitized HTTP/sim transport, live-only/finite/dedup parser |
-| 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `infer_track_direction_sign()`, projection |
-| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `>=2` sta warp catch, `5.6 mph/s` accel/decel, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates |
-| 6 | Labels & Callouts | `engine/cta_labels.py` | Progressive zoom tiers, 64 px collision grids, 45° E/W labels, same-color callout avoidance |
-| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select train & click station (3+3) callouts, 7-col auto-fitting sidebar |
+| 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `_find_closest_real_edge()`, `infer_track_direction_sign()`, `RoundedPolyline._edge_arc_cache` projection |
+| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `_locate_edge_t()` lookup, `>=2` sta warp catch, `5.6 mph/s` accel/decel, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates |
+| 6 | Labels & Callouts | `engine/cta_labels.py` | Progressive zoom tiers, 64 px collision & callout spatial grids, single-pass/targeted station axes, 45° E/W labels, same-color avoidance |
+| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer `RenderState` canvas + `_counter_measure_cache`, real-GPS `BunchingTracker`, `MovementTracker`, `compute_station_next_trains()` O(1) pre-filter, `BunchingLogWindow` scrollbars, diffed 7-col sidebar |
 
 ---
 
@@ -32,7 +32,7 @@ flowchart TD
         I -- "Yes" --> J["advance_by(dt, now) -> persistent _smooth_results; redraw if smooth_mode & not dragging"]
         I -- "No" --> K{"1 Hz UI due or Realtime?"}
         J --> K
-        K -- "Yes" --> L["Update telemetry, visible sidebar/detail, & Realtime aging redraw"]
+        K -- "Yes" --> L["Update cached telemetry/status, visible sidebar/detail, & Realtime aging redraw"]
         K -- "No" --> M["finally (!closing): schedule 16ms (Smooth) or 1000ms (Realtime)"]
         L --> M
         M --> D
@@ -84,8 +84,8 @@ flowchart TD
     A["Import: build _REAL_TRACK_EDGES, _REAL_EDGE_BEARINGS/MILES, _REAL_TO_DISPLAY_SLICE, validate_map_data()"] --> B["Static redraw: compute_corridor_lanes()"]
     B --> C["Sort routes per edge (LOOP/GLOBAL order); fixed trunk offsets; forced East normal on (_SE_BEND,_ROOS_N)"]
     C --> D["Intersect offset lines, anti-foldback Y-merge clamps, round_polyline_corners() -> RoundedPolyline"]
-    D --> E["Train projection: match_train_to_real_segment() + infer_track_direction_sign() (Loop > trDr > next_sid > heading)"]
-    E --> F["Lookup _REAL_TO_DISPLAY_SLICE -> walk rounded arc sub-segments to t -> (sx, sy, lane_heading)"]
+    D --> E["Train projection: _find_closest_real_edge() -> match_train_to_real_segment() + infer_track_direction_sign() (Loop > GPS > trDr > next_sid > heading)"]
+    E --> F["Lookup _REAL_TO_DISPLAY_SLICE -> bisect_left on RoundedPolyline._edge_arc_cache -> (sx, sy, lane_heading)"]
 ```
 
 ---
@@ -119,10 +119,10 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["select_labeled_stations(): Off / Auto zoom tiers (<1.5, <2.6, <4.5, >=4.5) / All"] --> B["Build 64px track & node collision grids; single-pass station axes; cluster close disjoint stops"]
+    A["select_labeled_stations(): Off / Auto zoom tiers (<1.5, <2.6, <4.5, >=4.5) / All"] --> B["Build 64px track & node collision grids; _compute_all_station_axes() (single-pass); cluster close disjoint stops"]
     B --> C["Priority sort (Loop > terminal > transfer > regular); candidates <= 42px leader reach"]
     C --> D["Loop forced side | E/W alternating 45 deg | N/S alternating right/left -> grid clean check -> PlacedLabelItem or hidden_count"]
-    E["choose_callout_box(): search 9 rings (20..355px) x 16 dirs inside viewport"] --> F["Minimize overlap(nodes/labels/pins/same-color trains) + 450*same-color-track-hits + 0.05*dist"]
+    E["choose_callout_box(): index obstacles & track AABBs into 64px spatial grids (obs_grid, seg_grid)"] --> F["Search 9 rings (20..355px) x 16 dirs in viewport; stamp-deduped grid lookup minimizes overlap + 450*track_hits + 0.05*dist"]
 ```
 
 ---
@@ -131,18 +131,18 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph Canvas["MapCanvasRenderer.redraw()"]
+    subgraph Canvas["MapCanvasRenderer.redraw(RenderState)"]
         A1["Zero-Tcl make_projector(); rebuild static layer only when viewport/filters/sta_mode change"] --> A2["Static: water/grid, track halos+strokes, Loop chevrons (zoom>=2.8), transfer links, station nodes, labels"]
         A2 --> A3["Dynamic: selected station rings, bunching highlights (below station_node) + pointer arrows (above)"]
-        A3 --> A4["Project trains (smooth_results if smooth_mode else GPS); 1.25x dots or 1.5x half-circles + 1.5x G/Y/R moved arrows"]
-        A4 --> A5["Off-mode station pins; hovered/selected train -> _draw_train_callout() else clicked station -> _draw_station_callout() (3+3 trains)"]
+        A3 --> A4["Project trains (smooth_results if smooth_mode else GPS); 1.25x dots or 1.5x half-circles + 1.5x G/Y/R arrows + _counter_measure_cache"]
+        A4 --> A5["Off-mode station pins; hovered/selected train -> _draw_train_callout() else clicked station -> compute_station_next_trains() O(1) route filter -> _draw_station_callout() (3+3)"]
     end
 
     subgraph Bunching["BunchingTracker.update() (real GPS only)"]
-        K1["find_bunched_edge_details(): same line & authoritative dir, +/-0.02 mi adjacency, no reverse Loop/same-node double-count"] --> K2["Inactive->Active: increment edge_counts & fwd/rear train_pair_counts; refresh BunchingLogWindow"]
+        K1["find_bunched_edge_details(): same line & authoritative dir, +/-0.02 mi adjacency, no reverse Loop/same-node double-count"] --> K2["Inactive->Active: increment edge_counts & fwd/rear train_pair_counts; refresh BunchingLogWindow (vertical scrollbars)"]
     end
 
     subgraph Sidebar["ActiveTrainsSidebar (skipped when collapsed)"]
-        S1["Filter by line + search, dedup train_key, sort 7 cols (Next Sta, ETA, Age), auto-size cols & launch sash, tag delayed>stale>aging>fresh"]
+        S1["Filter by line + search, dedup train_key, sort 7 cols, diff via _row_cache & _last_detail_text, auto-size cols & launch sash, tag delayed>stale>aging>fresh"]
     end
 ```

@@ -30,9 +30,11 @@ from engine.cta_data import (
     snap_to_line_track,
     validate_map_data,
 )
+from engine.cta_geometry import _REAL_TO_DISPLAY_SLICE, _find_closest_real_edge
 from engine.cta_labels import (
     MAX_LEADER_REACH_PX,
     StationLabelInput,
+    _compute_all_station_axes,
     box_overlap_area,
     choose_callout_box,
     cluster_close_disjoint_stations,
@@ -447,3 +449,117 @@ class TestGeometryAndLabels(unittest.TestCase):
                         f"Sim train {tr.route_code} #{tr.run_number} moving backwards in Loop!",
                     )
             sim.advance(30.0)
+
+    def test_rounded_polyline_arc_cache_plain_list_fallback_and_real_edge_helper(self) -> None:
+        def proj(lat: float, lon: float) -> tuple[float, float]:
+            return (500.0 + (lon + 87.75) * 3000.0 * 0.745, 500.0 - (lat - 41.88) * 3000.0)
+
+        polys, _, _ = compute_corridor_lanes(ALL_ROUTE_CODES, proj, lane_gap_px=8.0, corner_radius_px=24.0)
+        brn_poly = polys["brn"][0]
+        self.assertIsInstance(brn_poly, RoundedPolyline)
+        e_idx = 26  # Loop bend edge with rounded corner sub-segments
+        ia, ib = _REAL_TO_DISPLAY_SLICE[("brn", 0, e_idx)]
+        p_start, p_stop = brn_poly.node_indices[ia], brn_poly.node_indices[ib] + 1
+        span_key = (p_start, p_stop)
+        self.assertGreater(p_stop - p_start, 2)
+        self.assertNotIn(span_key, brn_poly._edge_arc_cache)
+
+        sx0, sy0, h0 = project_train_to_screen_lane(
+            0.0, 0.0, "brn", 0.0, polys, proj, cached_match=(0, e_idx, 0.0, 0.0), dir_sign=1,
+        )
+        self.assertIn(span_key, brn_poly._edge_arc_cache)
+        cached_entry = brn_poly._edge_arc_cache[span_key]
+        self.assertAlmostEqual(sx0, brn_poly[p_start][0], places=6)
+        self.assertAlmostEqual(sy0, brn_poly[p_start][1], places=6)
+
+        sx1, sy1, h1 = project_train_to_screen_lane(
+            0.0, 0.0, "brn", 0.0, polys, proj, cached_match=(0, e_idx, 1.0, 0.0), dir_sign=1,
+        )
+        self.assertIs(brn_poly._edge_arc_cache[span_key], cached_entry)
+        self.assertAlmostEqual(sx1, brn_poly[p_stop - 1][0], places=6)
+        self.assertAlmostEqual(sy1, brn_poly[p_stop - 1][1], places=6)
+        self.assertTrue(0.0 <= h0 < 360.0 and 0.0 <= h1 < 360.0)
+
+        # Corner interior point matches sub-segment arc-length interpolation and reverses cleanly
+        _sx_m, _sy_m, hm_fwd = project_train_to_screen_lane(
+            0.0, 0.0, "brn", 0.0, polys, proj, cached_match=(0, e_idx, 0.5, 0.0), dir_sign=1,
+        )
+        _sx_r, _sy_r, hm_rev = project_train_to_screen_lane(
+            0.0, 0.0, "brn", 0.0, polys, proj, cached_match=(0, e_idx, 0.5, 0.0), dir_sign=-1,
+        )
+        self.assertAlmostEqual((hm_fwd + 180.0) % 360.0, hm_rev, places=6)
+
+        # Plain list fallback (without RoundedPolyline / node_indices / _edge_arc_cache) still projects cleanly
+        plain_polys = {code: [list(p) for p in segs] for code, segs in polys.items()}
+        cl = STATION_BY_ID["40380"]
+        px, py, ph = project_train_to_screen_lane(cl.lat, cl.lon, "brn", 90.0, plain_polys, proj)
+        self.assertTrue(0.0 <= ph < 360.0)
+        min_d = min(
+            ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
+            for ax, ay in plain_polys["brn"][0]
+        )
+        self.assertLess(min_d, 25.0)
+
+        # _find_closest_real_edge drives consistent match_train_to_real_segment & snap_to_line_track
+        for code, lat, lon, hdg in (
+            ("red", 41.9474, -87.6536, 180.0),
+            ("blue", 41.8857, -87.6310, 270.0),
+            ("pink", 41.8579, -87.6691, 90.0),
+        ):
+            hit = _find_closest_real_edge(lat, lon, code, hdg)
+            self.assertIsNotNone(hit)
+            seg_i, edge_i, t_val, a_lat, a_lon, b_lat, b_lon, aligned = hit
+            self.assertEqual(match_train_to_real_segment(lat, lon, code, hdg), (seg_i, edge_i, t_val, aligned))
+            s_lat, s_lon, s_hdg = snap_to_line_track(lat, lon, code, hdg)
+            self.assertAlmostEqual(s_lat, a_lat + t_val * (b_lat - a_lat), places=9)
+            self.assertAlmostEqual(s_lon, a_lon + t_val * (b_lon - a_lon), places=9)
+            self.assertAlmostEqual(s_hdg, aligned, places=9)
+        self.assertIsNone(_find_closest_real_edge(41.88, -87.63, "unknown", 45.0))
+        self.assertEqual(match_train_to_real_segment(41.88, -87.63, "unknown", 45.0), (0, 0, 0.0, 45.0))
+        self.assertEqual(snap_to_line_track(41.88, -87.63, "unknown", 45.0), (41.88, -87.63, 45.0))
+
+    def test_spatial_grid_callout_and_station_axes_parity(self) -> None:
+        def simple_proj(lat: float, lon: float) -> tuple[float, float]:
+            return (lon * 1000.0, -lat * 1000.0)
+
+        polys, _, _ = compute_corridor_lanes(ALL_ROUTE_CODES, simple_proj, lane_gap_px=6.0)
+        all_axes = _compute_all_station_axes(polys)
+        self.assertGreater(len(all_axes), 100)
+        for sid, axis in all_axes.items():
+            self.assertEqual(axis, determine_station_axis(sid, polys), f"Axis mismatch for {sid}")
+        self.assertEqual(determine_station_axis("_VIRTUAL", polys), "ns")
+
+        # Dense obstacle field leaving a single clear pocket in bottom-right
+        dense_obs = [
+            (0.0, 0.0, 620.0, 420.0),
+            (0.0, 420.0, 620.0, 600.0),
+            (620.0, 0.0, 900.0, 380.0),
+            # Wide obstacle spanning multiple 64px cells near anchor
+            (100.0, 200.0, 580.0, 280.0),
+        ]
+        tracks = [((0.0, 250.0), (900.0, 250.0))]
+        box, is_clear = choose_callout_box(
+            anchor_x=320.0, anchor_y=250.0, box_w=160.0, box_h=90.0,
+            viewport_w=900, viewport_h=600,
+            obstacle_boxes=dense_obs, track_segments=tracks, track_pad=4.0,
+        )
+        self.assertTrue(is_clear)
+        self.assertGreaterEqual(box[0], 620.0)
+        self.assertGreaterEqual(box[1], 380.0)
+        for ob in dense_obs:
+            self.assertEqual(box_overlap_area(box, ob), 0.0)
+        for p1, p2 in tracks:
+            self.assertFalse(segment_intersects_rect(p1, p2, box, pad=4.0))
+
+        # Narrow viewport where full occlusion forces fallback still stays in bounds and avoids multi-cell overlap bias
+        narrow_obs = [(6.0, 6.0, 254.0, 120.0), (6.0, 120.0, 254.0, 234.0)]
+        fb_box, fb_clear = choose_callout_box(
+            anchor_x=130.0, anchor_y=120.0, box_w=140.0, box_h=80.0,
+            viewport_w=260, viewport_h=240,
+            obstacle_boxes=narrow_obs, track_segments=[((0.0, 120.0), (260.0, 120.0))],
+        )
+        self.assertFalse(fb_clear)
+        self.assertGreaterEqual(fb_box[0], 6.0)
+        self.assertGreaterEqual(fb_box[1], 6.0)
+        self.assertLessEqual(fb_box[2], 254.0)
+        self.assertLessEqual(fb_box[3], 234.0)

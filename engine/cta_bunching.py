@@ -508,11 +508,15 @@ def compute_station_next_trains(
     Zero additional API calls are made.
     """
     buckets: Dict[str, List[StationArrivalEntry]] = {"1": [], "5": []}
-    if station_id not in STATION_BY_ID:
+    sta = STATION_BY_ID.get(station_id)
+    if sta is None:
         return buckets
+    sta_routes = set(sta.lines)
 
     for tr in trains:
         if visible_route_set is not None and tr.route_code not in visible_route_set:
+            continue
+        if tr.route_code not in sta_routes:
             continue
         segs = LINE_TRACKS.get(tr.route_code)
         if not segs or not any(station_id in s for s in segs):

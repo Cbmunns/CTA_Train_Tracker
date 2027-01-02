@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 import time
+from tkinter import ttk
 import unittest
+from unittest import mock
 from typing import List
 
 from config import cta_internals_config as icfg
 from backend.cta_api import FetchResult, parse_positions_response
-from engine.cta_data import LINE_TRACKS, LOOP_ONE_WAY_ARROWS, STATION_BY_ID, get_display_latlon
+from engine.cta_data import ALL_ROUTE_CODES, LINE_TRACKS, LOOP_ONE_WAY_ARROWS, STATION_BY_ID, get_display_latlon
 from engine.cta_labels import MAX_LEADER_REACH_PX, box_overlap_area, segment_intersects_rect
 from frontend.cta_map_app import (
     ARROW_SIZE_SCALE,
@@ -27,6 +29,7 @@ from frontend.cta_map_app import (
     TRAIN_COUNTER_MIN_ZOOM,
     compute_train_radius,
 )
+from frontend.cta_renderer import RenderState
 from frontend.cta_widgets import MAP_KEY_GROUPS, MAP_KEY_ITEMS, pack_key_items_into_rows
 from engine.cta_motion import SmoothMotionResult
 from backend.cta_simulator import CTATrainSimulator
@@ -35,12 +38,24 @@ from tests._helpers import make_red_train
 
 
 class TestCTAGuiInteractions(unittest.TestCase):
+    @staticmethod
+    def _freeze_background_polling(app: CTAMapApp) -> None:
+        """Stop automatic background polls and drain any in-flight sim result so synthetic trains stay deterministic."""
+        app.polling_active = False
+        deadline = time.monotonic() + 1.0
+        while app._sim_fetch_lock.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        while not app._result_queue.empty():
+            app._result_queue.get_nowait()
+        app._in_flight_generation = None
+
     def test_station_off_mode_hover_pin_persist_clear_and_sidebar_toggle(self) -> None:
         app = CTAMapApp(start_simulated=True)
         try:
             app.attributes("-alpha", 0.0)
             app.geometry("1440x880+0+0")
             app.update()
+            self._freeze_background_polling(app)
             app.trains = []
             app._fit_map_to_network()
             app.station_label_mode.set("Off")
@@ -105,6 +120,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.attributes("-alpha", 0.0)
             app.geometry("1440x880+0+0")
             app.update()
+            self._freeze_background_polling(app)
             sim = CTATrainSimulator(seed=21)
             app.trains = parse_positions_response(sim.build_ctatt_json()).trains
             self.assertGreater(len(app.trains), 10)
@@ -142,6 +158,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.attributes("-alpha", 0.0)
             app.geometry("1440x880+0+0")
             app.update()
+            self._freeze_background_polling(app)
             sim = CTATrainSimulator(seed=5)
             base_red = next(t for t in parse_positions_response(sim.build_ctatt_json()).trains if t.route_code == "red")
             nb = replace(base_red, run_number="801", lat=41.8807, lon=-87.6278, heading=0.0, track_heading=0.0, is_delayed=False)
@@ -193,6 +210,8 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.attributes("-alpha", 0.0)
             app.geometry("1440x880+0+0")
             app.update()
+            self._freeze_background_polling(app)
+            app.trains = []
 
             for view_name, setup_fn, sta_mode, min_labels in (
                 ("Default/Auto", app._fit_map_to_network, "Auto", 8),
@@ -380,6 +399,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.geometry("1440x880+0+0")
             app.station_label_mode.set("Off")
             app.update()
+            self._freeze_background_polling(app)
 
             s_sox = STATION_BY_ID["40190"]
             s_47th = STATION_BY_ID["41230"]
@@ -554,6 +574,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.geometry("1440x880+0+0")
             app.station_label_mode.set("Off")
             app.update()
+            self._freeze_background_polling(app)
 
             s_sox = STATION_BY_ID["40190"]
             s_47th = STATION_BY_ID["41230"]
@@ -645,6 +666,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.attributes("-alpha", 0.0)
             app.geometry("1440x880+0+0")
             app.update()
+            self._freeze_background_polling(app)
 
             sb = app.sidebar_panel
             self.assertTrue(sb.auto_size_columns)
@@ -702,6 +724,7 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.attributes("-alpha", 0.0)
             app.geometry("1440x880+0+0")
             app.update()
+            self._freeze_background_polling(app)
 
             # Launch auto-fit sizes sash so all 7 sidebar columns + full map fit cleanly
             sim = CTATrainSimulator(seed=17)
@@ -891,5 +914,165 @@ class TestCTAGuiInteractions(unittest.TestCase):
             packed = pack_key_items_into_rows([120, 180, 210, 110, 190], max_width=340, gap_px=10)
             self.assertEqual(len(packed), 3)
             self.assertEqual(sorted(i for r in packed for i in r), [0, 1, 2, 3, 4])
+        finally:
+            app.destroy()
+
+    def test_renderer_render_state_legacy_kwargs_and_counter_measure_cache(self) -> None:
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.update()
+            self._freeze_background_polling(app)
+
+            s_sox = STATION_BY_ID["40190"]
+            now = chicago_now()
+            tr = make_red_train(s_sox.lat, s_sox.lon, "41230", now, now + timedelta(seconds=45), run_number="801")
+            moved_at = now - timedelta(seconds=12)
+            app.viewport.center_lat = s_sox.lat
+            app.viewport.center_lon = s_sox.lon
+            app.viewport.zoom = 6.0
+
+            state = RenderState(
+                visible_routes=ALL_ROUTE_CODES,
+                visible_route_set=set(ALL_ROUTE_CODES),
+                sta_mode="Off",
+                trains=[tr],
+                selected_train=None,
+                selected_train_key=None,
+                hovered_train_key=None,
+                hovered_station_id=None,
+                pinned_station_ids=set(),
+                smooth_mode=False,
+                smooth_results={},
+                show_bunching=False,
+                active_bunched_refs=[],
+                seg_match_fn=app._get_cached_seg_match,
+                last_moved_fn=lambda _k: moved_at,
+                now=now,
+            )
+            app.renderer.redraw(state)
+            dyn_texts = [
+                app.canvas.itemcget(i, "text")
+                for i in app.canvas.find_withtag("dynamic")
+                if app.canvas.type(i) == "text"
+            ]
+            self.assertEqual(dyn_texts, ["12"])
+            self.assertTrue(any(k[0] == "12" for k in app.renderer._counter_measure_cache))
+
+            # Subsequent redraw with same counter & font size hits _counter_measure_cache without Tcl measuring
+            with mock.patch.object(app.renderer, "measure_label_text", wraps=app.renderer.measure_label_text) as spy_measure:
+                app.renderer.redraw(state)
+                spy_measure.assert_not_called()
+
+            # Legacy kwargs compatibility still renders cleanly, while mixing state + kwargs raises TypeError
+            app.renderer.redraw(
+                visible_routes=ALL_ROUTE_CODES,
+                visible_route_set=set(ALL_ROUTE_CODES),
+                sta_mode="Off",
+                trains=[tr],
+                selected_train=None,
+                selected_train_key=None,
+                hovered_train_key=None,
+                hovered_station_id=None,
+                pinned_station_ids=set(),
+                smooth_mode=False,
+                smooth_results={},
+                show_bunching=False,
+                active_bunched_refs=[],
+                seg_match_fn=app._get_cached_seg_match,
+                last_moved_fn=lambda _k: moved_at,
+                now=now,
+            )
+            dyn_texts_legacy = [
+                app.canvas.itemcget(i, "text")
+                for i in app.canvas.find_withtag("dynamic")
+                if app.canvas.type(i) == "text"
+            ]
+            self.assertEqual(dyn_texts_legacy, ["12"])
+            with self.assertRaises(TypeError):
+                app.renderer.redraw(state, sta_mode="Off")
+        finally:
+            app.destroy()
+
+    def test_bunching_log_scrollbars_and_sidebar_row_diffing_and_detail_cache(self) -> None:
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.update()
+            self._freeze_background_polling(app)
+
+            s_sox = STATION_BY_ID["40190"]
+            s_47th = STATION_BY_ID["41230"]
+            now = chicago_now()
+            t_a = make_red_train(
+                s_sox.lat + (s_47th.lat - s_sox.lat) * 0.25,
+                s_sox.lon + (s_47th.lon - s_sox.lon) * 0.25,
+                "41230", now, now + timedelta(seconds=90), heading=180.0, run_number="801",
+            )
+            t_b = make_red_train(
+                s_sox.lat + (s_47th.lat - s_sox.lat) * 0.65,
+                s_sox.lon + (s_47th.lon - s_sox.lon) * 0.65,
+                "41230", now, now + timedelta(seconds=40), heading=180.0, run_number="802",
+            )
+
+            # BunchingLogWindow exposes wired vertical ttk.Scrollbars on both edge_tree and train_tree
+            app.trains = [t_a, t_b]
+            app._update_bunching_state(app.trains)
+            app._open_bunching_log()
+            for tree in (app._bunching_edge_tree, app._bunching_train_tree):
+                self.assertIsNotNone(tree)
+                self.assertTrue(str(tree.cget("yscrollcommand")))
+                scrollbars = [
+                    w for w in tree.master.winfo_children()
+                    if isinstance(w, ttk.Scrollbar) and str(w.cget("orient")) == "vertical"
+                ]
+                self.assertEqual(len(scrollbars), 1)
+                self.assertTrue(str(scrollbars[0].cget("command")))
+                tree.yview_moveto(0.0)
+
+            # ActiveTrainsSidebar._row_cache skips unchanged .item() calls, reorders via .move(), and prunes deleted rows
+            app._sort_column = "eta"
+            app._sort_reverse = False
+            app.movement_tracker.update([t_a, t_b], now)
+            app._refresh_sidebar(now=now)
+            self.assertEqual(list(app.train_tree.get_children()), ["red:802", "red:801"])
+            self.assertEqual(set(app.sidebar_panel._row_cache.keys()), {"red:801", "red:802"})
+
+            with mock.patch.object(app.train_tree, "item", wraps=app.train_tree.item) as spy_item:
+                app._refresh_sidebar(now=now)
+                spy_item.assert_not_called()
+
+            # Swap arrival order so red:801 moves ahead of red:802; red:802 stays unchanged so only red:801 updates
+            t_a_sooner = replace(t_a, arrival_time=now + timedelta(seconds=15))
+            app.trains = [t_a_sooner, t_b]
+            with (
+                mock.patch.object(app.train_tree, "item", wraps=app.train_tree.item) as spy_item,
+                mock.patch.object(app.train_tree, "move", wraps=app.train_tree.move) as spy_move,
+            ):
+                app._refresh_sidebar(now=now)
+                self.assertEqual(list(app.train_tree.get_children()), ["red:801", "red:802"])
+                self.assertEqual([c.args[0] for c in spy_item.call_args_list], ["red:801"])
+                self.assertGreaterEqual(spy_move.call_count, 1)
+
+            # Dropping red:801 removes it from both train_tree and _row_cache
+            app.trains = [t_b]
+            app._refresh_sidebar(now=now)
+            self.assertEqual(list(app.train_tree.get_children()), ["red:802"])
+            self.assertEqual(set(app.sidebar_panel._row_cache.keys()), {"red:802"})
+
+            # update_detail_card() caches formatted text and skips redundant label .configure() calls
+            app.selected_train_key = "red:802"
+            app._update_detail_card(now=now)
+            cached_detail = app.sidebar_panel._last_detail_text
+            self.assertEqual(cached_detail, app.detail_text.cget("text"))
+            with mock.patch.object(app.detail_text, "configure", wraps=app.detail_text.configure) as spy_cfg:
+                app._update_detail_card(now=now)
+                spy_cfg.assert_not_called()
+            with mock.patch.object(app.detail_text, "configure", wraps=app.detail_text.configure) as spy_cfg:
+                app._update_detail_card(now=now + timedelta(seconds=5))
+                self.assertEqual(spy_cfg.call_count, 1)
+                self.assertNotEqual(app.sidebar_panel._last_detail_text, cached_detail)
         finally:
             app.destroy()

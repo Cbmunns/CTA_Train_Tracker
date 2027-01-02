@@ -579,3 +579,37 @@ class TestSmoothModeMotion(unittest.TestCase):
         self.assertAlmostEqual(ctrl.get_state("red:801").s_miles, geom.station_s[idx_add], places=3)
         self.assertAlmostEqual(res_warp.offset_from_true_miles, 0.0, places=3)
         _ = s_nc
+
+    def test_track_segment_geometry_edge_and_station_position_consistency(self) -> None:
+        for key in (("red", 0), ("brn", 0)):
+            geom = TRACK_GEOMETRIES[key]
+            n_edges = len(geom.station_ids) - 1
+
+            # Clamped start & end boundaries match _locate_edge_t
+            self.assertEqual(geom._locate_edge_t(-1.0), (0, 0.0))
+            self.assertEqual(geom._locate_edge_t(0.0), (0, 0.0))
+            self.assertEqual(geom.station_position(-1.0), 0.0)
+            self.assertEqual(geom._locate_edge_t(geom.total_miles + 5.0), (n_edges - 1, 1.0))
+            self.assertAlmostEqual(geom.station_position(geom.total_miles + 5.0), float(n_edges), places=9)
+
+            # Station positions & interior midpoints match _locate_edge_t and flip 180 deg with dir_sign
+            for i in range(n_edges):
+                s_sta = geom.station_s[i]
+                e_sta, t_sta = geom._locate_edge_t(s_sta)
+                self.assertEqual(e_sta, i)
+                self.assertAlmostEqual(t_sta, 0.0, places=9)
+                self.assertAlmostEqual(geom.station_position(s_sta), float(i), places=9)
+
+                s_mid = 0.5 * (geom.station_s[i] + geom.station_s[i + 1])
+                e_mid, t_mid = geom._locate_edge_t(s_mid)
+                self.assertEqual(e_mid, i)
+                self.assertAlmostEqual(t_mid, 0.5, places=9)
+                self.assertAlmostEqual(geom.station_position(s_mid), i + 0.5, places=9)
+
+                e_fwd, t_fwd, h_fwd = geom.edge_and_t(s_mid, +1)
+                e_rev, t_rev, h_rev = geom.edge_and_t(s_mid, -1)
+                self.assertEqual((e_fwd, e_rev), (i, i))
+                self.assertAlmostEqual(t_fwd, t_mid, places=9)
+                self.assertAlmostEqual(t_rev, t_mid, places=9)
+                self.assertAlmostEqual(h_fwd, geom.edge_bearings[i], places=6)
+                self.assertAlmostEqual(h_rev, (geom.edge_bearings[i] + 180.0) % 360.0, places=6)

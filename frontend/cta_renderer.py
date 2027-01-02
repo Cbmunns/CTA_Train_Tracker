@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import math
 import tkinter as tk
@@ -109,6 +110,33 @@ def format_center_age_counter(age_seconds: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Frame Render State
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class RenderState:
+    """Immutable snapshot of dynamic/static inputs required to render one map frame."""
+
+    visible_routes: Tuple[str, ...]
+    visible_route_set: Set[str]
+    sta_mode: str
+    trains: Sequence[TrainPosition]
+    selected_train: Optional[TrainPosition]
+    selected_train_key: Optional[str]
+    hovered_train_key: Optional[str]
+    hovered_station_id: Optional[str]
+    pinned_station_ids: Set[str]
+    smooth_mode: bool
+    smooth_results: Dict[str, SmoothMotionResult]
+    show_bunching: bool
+    active_bunched_refs: Sequence[Tuple[str, int, int]]
+    seg_match_fn: Callable[[TrainPosition], Tuple[int, int, float, float]]
+    last_moved_fn: Callable[[str], Optional[datetime]]
+    now: datetime
+    selected_station_id: Optional[str] = None
+    on_hint_change: Optional[Callable[[str], None]] = None
+
+
+# ---------------------------------------------------------------------------
 # Map Camera / Viewport Transform
 # ---------------------------------------------------------------------------
 class MapViewport:
@@ -211,6 +239,7 @@ class MapCanvasRenderer:
         self.static_layer_key: Optional[Tuple[object, ...]] = None
         self.last_line_width: int = icfg.LINE_WIDTH_MIN
         self._label_fonts: Dict[Tuple[int, bool], tkfont.Font] = {}
+        self._counter_measure_cache: Dict[Tuple[str, int], Tuple[float, float]] = {}
 
     def get_label_font(self, size: int, bold: bool) -> tkfont.Font:
         key = (size, bold)
@@ -286,27 +315,18 @@ class MapCanvasRenderer:
 
     def redraw(
         self,
+        state: Optional[RenderState] = None,
         *,
-        visible_routes: Tuple[str, ...],
-        visible_route_set: Set[str],
-        sta_mode: str,
-        trains: Sequence[TrainPosition],
-        selected_train: Optional[TrainPosition],
-        selected_train_key: Optional[str],
-        hovered_train_key: Optional[str],
-        hovered_station_id: Optional[str],
-        pinned_station_ids: Set[str],
-        smooth_mode: bool,
-        smooth_results: Dict[str, SmoothMotionResult],
-        show_bunching: bool,
-        active_bunched_refs: Sequence[Tuple[str, int, int]],
-        seg_match_fn: Callable[[TrainPosition], Tuple[int, int, float, float]],
-        last_moved_fn: Callable[[str], Optional[datetime]],
-        now: datetime,
-        selected_station_id: Optional[str] = None,
-        on_hint_change: Optional[Callable[[str], None]] = None,
         force_static: bool = False,
+        **legacy_kwargs: object,
     ) -> None:
+        if state is not None:
+            if legacy_kwargs:
+                unexpected = ", ".join(sorted(legacy_kwargs))
+                raise TypeError(f"Unexpected keyword arguments with RenderState: {unexpected}")
+        else:
+            state = RenderState(**legacy_kwargs)  # type: ignore[arg-type]
+
         c = self.canvas
         w = c.winfo_width()
         h = c.winfo_height()
@@ -316,37 +336,17 @@ class MapCanvasRenderer:
         proj = self.viewport.make_projector(w, h)
         static_key: Tuple[object, ...] = (
             w, h, round(self.viewport.center_lat, 6), round(self.viewport.center_lon, 6),
-            round(self.viewport.zoom, 4), visible_routes, sta_mode,
+            round(self.viewport.zoom, 4), state.visible_routes, state.sta_mode,
         )
 
         if force_static or static_key != self.static_layer_key:
             c.delete("all")
             self.static_layer_key = static_key
-            self._draw_static_map_layer(w, h, visible_routes, sta_mode, proj, on_hint_change)
+            self._draw_static_map_layer(w, h, state.visible_routes, state.sta_mode, proj, state.on_hint_change)
         else:
             c.delete("dynamic")
 
-        self._draw_dynamic_train_layer(
-            w=w,
-            h=h,
-            proj=proj,
-            visible_route_set=visible_route_set,
-            sta_mode=sta_mode,
-            trains=trains,
-            selected_train=selected_train,
-            selected_train_key=selected_train_key,
-            hovered_train_key=hovered_train_key,
-            selected_station_id=selected_station_id,
-            hovered_station_id=hovered_station_id,
-            pinned_station_ids=pinned_station_ids if pinned_station_ids is not None else set(),
-            smooth_mode=smooth_mode,
-            smooth_results=smooth_results if smooth_results is not None else {},
-            show_bunching=show_bunching,
-            active_bunched_refs=active_bunched_refs,
-            seg_match_fn=seg_match_fn,
-            last_moved_fn=last_moved_fn,
-            now=now,
-        )
+        self._draw_dynamic_train_layer(w=w, h=h, proj=proj, state=state)
 
     def _draw_background_and_water(
         self,
@@ -854,7 +854,14 @@ class MapCanvasRenderer:
         if self.viewport.zoom >= cfg.TRAIN_COUNTER_MIN_ZOOM:
             counter_txt = format_center_age_counter(age_sec)
             if counter_txt:
-                tw, th = self.measure_label_text(counter_txt, counter_size, True)
+                cache_key = (counter_txt, counter_size)
+                dims = self._counter_measure_cache.get(cache_key)
+                if dims is None:
+                    if len(self._counter_measure_cache) >= 512:
+                        self._counter_measure_cache.clear()
+                    dims = self.measure_label_text(counter_txt, counter_size, True)
+                    self._counter_measure_cache[cache_key] = dims
+                tw, th = dims
                 if tw <= counter_max_w and th <= (counter_max_w + 2.0):
                     c.create_text(
                         center_x, center_y, text=counter_txt, anchor=tk.CENTER,
@@ -1246,23 +1253,35 @@ class MapCanvasRenderer:
         w: int,
         h: int,
         proj: Callable[[float, float], Tuple[float, float]],
-        visible_route_set: Set[str],
-        sta_mode: str,
-        trains: Sequence[TrainPosition],
-        selected_train: Optional[TrainPosition],
-        selected_train_key: Optional[str],
-        hovered_train_key: Optional[str],
-        selected_station_id: Optional[str],
-        hovered_station_id: Optional[str],
-        pinned_station_ids: Set[str],
-        smooth_mode: bool,
-        smooth_results: Dict[str, SmoothMotionResult],
-        show_bunching: bool,
-        active_bunched_refs: Sequence[Tuple[str, int, int]],
-        seg_match_fn: Callable[[TrainPosition], Tuple[int, int, float, float]],
-        last_moved_fn: Callable[[str], Optional[datetime]],
-        now: datetime,
+        state: Optional[RenderState] = None,
+        **legacy_kwargs: object,
     ) -> None:
+        if state is not None:
+            if legacy_kwargs:
+                unexpected = ", ".join(sorted(legacy_kwargs))
+                raise TypeError(f"Unexpected keyword arguments with RenderState: {unexpected}")
+        else:
+            if "visible_routes" not in legacy_kwargs:
+                legacy_kwargs["visible_routes"] = tuple(sorted(legacy_kwargs.get("visible_route_set", ())))  # type: ignore[arg-type]
+            state = RenderState(**legacy_kwargs)  # type: ignore[arg-type]
+
+        visible_route_set = state.visible_route_set
+        sta_mode = state.sta_mode
+        trains = state.trains
+        selected_train = state.selected_train
+        selected_train_key = state.selected_train_key
+        hovered_train_key = state.hovered_train_key
+        selected_station_id = state.selected_station_id
+        hovered_station_id = state.hovered_station_id
+        pinned_station_ids = state.pinned_station_ids if state.pinned_station_ids is not None else set()
+        smooth_mode = state.smooth_mode
+        smooth_results = state.smooth_results if state.smooth_results is not None else {}
+        show_bunching = state.show_bunching
+        active_bunched_refs = state.active_bunched_refs
+        seg_match_fn = state.seg_match_fn
+        last_moved_fn = state.last_moved_fn
+        now = state.now
+
         c = self.canvas
         route_polys = self.last_screen_polylines
         station_line_pos = self.last_station_line_pos

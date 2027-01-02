@@ -254,3 +254,25 @@ class TestBunchingAndMovementPure(unittest.TestCase):
         )
         g_arr = compute_station_next_trains("41120", [g_nb], seg_match, now, per_direction=3)  # 35th-Bronzeville-IIT
         self.assertEqual([e.train.run_number for e in g_arr["1"]], ["601"])
+
+    def test_station_next_trains_route_prefilter_skips_non_serving_routes(self) -> None:
+        now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=CHICAGO_TZ)
+        s_sox = STATION_BY_ID["40190"]  # Sox-35th (Red only)
+        red_tr = make_red_train(
+            s_sox.lat + 0.01, s_sox.lon, "40190", now, now + timedelta(seconds=30),
+            heading=180.0, run_number="801", tr_dr="5", is_app=True,
+        )
+        non_serving = [
+            replace(red_tr, route_code=code, line_name=f"{code} Line", run_number=str(900 + idx))
+            for idx, code in enumerate(("blue", "brn", "g", "org", "p", "pink", "y"))
+        ]
+        matched_routes = []
+
+        def spy_match(tr):
+            matched_routes.append(tr.route_code)
+            return match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
+
+        arrivals = compute_station_next_trains("40190", [*non_serving, red_tr], spy_match, now, per_direction=3)
+        self.assertEqual(matched_routes, ["red"])
+        self.assertEqual([e.train.run_number for e in arrivals["5"]], ["801"])
+        self.assertEqual(arrivals["1"], [])

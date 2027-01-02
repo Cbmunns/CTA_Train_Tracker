@@ -48,6 +48,8 @@ class ActiveTrainsSidebar:
         self._dragging_separator: bool = False
         self._resize_drag_widths: Dict[str, int] = {}
         self._last_auto_widths: Dict[str, int] = {}
+        self._row_cache: Dict[str, Tuple[Tuple[str, ...], str]] = {}
+        self._last_detail_text: Optional[str] = None
 
         sb_header = tk.Frame(self.frame, bg=cfg.COLOR_UI_BG, padx=10, pady=8)
         sb_header.pack(fill=tk.X)
@@ -321,7 +323,6 @@ class ActiveTrainsSidebar:
         if not self.visible:
             return
         visible = self.filtered_trains(trains, visible_route_set, last_moved_fn, now)
-        self.train_count_lbl.configure(text=f"Active Trains ({len(visible)})")
 
         current_order = list(self.train_tree.get_children())
         existing = set(current_order)
@@ -346,8 +347,11 @@ class ActiveTrainsSidebar:
             )
             rendered_rows.append(values)
             tag = classify_train_tag(tr, now, age_sec)
+            row_state = (values, tag)
             if key in existing:
-                self.train_tree.item(key, values=values, tags=(tag,))
+                if self._row_cache.get(key) != row_state:
+                    self.train_tree.item(key, values=values, tags=(tag,))
+                    self._row_cache[key] = row_state
                 if row_idx >= len(current_order) or current_order[row_idx] != key:
                     self.train_tree.move(key, "", row_idx)
                     if key in current_order:
@@ -355,6 +359,7 @@ class ActiveTrainsSidebar:
                     current_order.insert(row_idx, key)
             else:
                 self.train_tree.insert("", row_idx, iid=key, values=values, tags=(tag,))
+                self._row_cache[key] = row_state
                 existing.add(key)
                 current_order.insert(row_idx, key)
             row_idx += 1
@@ -362,6 +367,7 @@ class ActiveTrainsSidebar:
         self.train_count_lbl.configure(text=f"Active Trains ({len(seen)})")
         for old_key in existing - seen:
             self.train_tree.delete(old_key)
+            self._row_cache.pop(old_key, None)
         if self.auto_size_columns:
             self.auto_fit_columns(rendered_rows)
 
@@ -378,34 +384,31 @@ class ActiveTrainsSidebar:
         if not self.visible:
             return
         if not selected_key:
-            self.detail_text.configure(text="Click any train circle on the map or row above to inspect.")
-            return
-        if match is None:
-            self.detail_text.configure(text="Selected train is no longer active.")
-            return
+            new_text = "Click any train circle on the map or row above to inspect."
+        elif match is None:
+            new_text = "Selected train is no longer active."
+        else:
+            arr_txt = format_arrival_countdown(match.arrival_time, now, match.is_approaching, match.is_delayed)
+            age_txt, _ = format_age_timer(match.prediction_time, now)
+            prdt_txt = match.prediction_time.strftime("%H:%M:%S") if match.prediction_time else "N/A"
+            api_ts_txt = last_response_ts.strftime("%H:%M:%S") if last_response_ts else "N/A"
+            flags_txt = [f for f, cond in (("APPROACHING", match.is_approaching), ("DELAYED", match.is_delayed)) if cond]
+            status_line = " · ".join(flags_txt) if flags_txt else "In service"
+            smooth_extra = ""
+            if smooth_mode and smooth_result is not None:
+                off_txt = format_smooth_offset(smooth_result.offset_from_true_miles)
+                if smooth_result.holding_station_name:
+                    smooth_extra = (
+                        f"\nSmooth Mode: Holding at {smooth_result.holding_station_name} "
+                        f"(awaiting live check)  |  Δ vs true: {off_txt}"
+                    )
+                else:
+                    smooth_extra = (
+                        f"\nSmooth Mode: {smooth_result.speed_mph:.1f} mph ({smooth_result.phase})  |  "
+                        f"Δ vs true: {off_txt}"
+                    )
 
-        arr_txt = format_arrival_countdown(match.arrival_time, now, match.is_approaching, match.is_delayed)
-        age_txt, _ = format_age_timer(match.prediction_time, now)
-        prdt_txt = match.prediction_time.strftime("%H:%M:%S") if match.prediction_time else "N/A"
-        api_ts_txt = last_response_ts.strftime("%H:%M:%S") if last_response_ts else "N/A"
-        flags_txt = [f for f, cond in (("APPROACHING", match.is_approaching), ("DELAYED", match.is_delayed)) if cond]
-        status_line = " · ".join(flags_txt) if flags_txt else "In service"
-        smooth_extra = ""
-        if smooth_mode and smooth_result is not None:
-            off_txt = format_smooth_offset(smooth_result.offset_from_true_miles)
-            if smooth_result.holding_station_name:
-                smooth_extra = (
-                    f"\nSmooth Mode: Holding at {smooth_result.holding_station_name} "
-                    f"(awaiting live check)  |  Δ vs true: {off_txt}"
-                )
-            else:
-                smooth_extra = (
-                    f"\nSmooth Mode: {smooth_result.speed_mph:.1f} mph ({smooth_result.phase})  |  "
-                    f"Δ vs true: {off_txt}"
-                )
-
-        self.detail_text.configure(
-            text=(
+            new_text = (
                 f"Run #{match.run_number}  |  {match.line_name} ({match.line_color})\n"
                 f"Direction: {match.direction_label}  (heading {int(round(match.heading))}°)\n"
                 f"Nearest Station: {match.nearest_station_name} ({match.nearest_station_miles:.2f} mi)\n"
@@ -416,7 +419,10 @@ class ActiveTrainsSidebar:
                 f"API Feed (tmst): {api_ts_txt}\n"
                 f"Status: {status_line}{smooth_extra}"
             )
-        )
+
+        if new_text != self._last_detail_text:
+            self.detail_text.configure(text=new_text)
+            self._last_detail_text = new_text
 
     def sync_selection(self, key: str) -> None:
         if self.train_tree.exists(key):
@@ -498,6 +504,8 @@ class BunchingLogWindow:
             padx=6,
             pady=6,
         )
+        edge_frame.grid_rowconfigure(0, weight=1)
+        edge_frame.grid_columnconfigure(0, weight=1)
         edge_tree = ttk.Treeview(edge_frame, columns=("edge", "status", "events"), show="headings")
         edge_tree.heading("edge", text="Directed Edge (Line: From → To)")
         edge_tree.heading("status", text="Flag")
@@ -505,7 +513,10 @@ class BunchingLogWindow:
         edge_tree.column("edge", width=380, anchor=tk.W)
         edge_tree.column("status", width=80, anchor=tk.CENTER)
         edge_tree.column("events", width=70, anchor=tk.CENTER)
-        edge_tree.pack(fill=tk.BOTH, expand=True)
+        edge_vsb = ttk.Scrollbar(edge_frame, orient=tk.VERTICAL, command=edge_tree.yview)
+        edge_tree.configure(yscrollcommand=edge_vsb.set)
+        edge_tree.grid(row=0, column=0, sticky=tk.NSEW)
+        edge_vsb.grid(row=0, column=1, sticky=tk.NS)
         panes.add(edge_frame, minsize=140, stretch="always")
 
         train_frame = tk.LabelFrame(
@@ -517,12 +528,17 @@ class BunchingLogWindow:
             padx=6,
             pady=6,
         )
+        train_frame.grid_rowconfigure(0, weight=1)
+        train_frame.grid_columnconfigure(0, weight=1)
         train_tree = ttk.Treeview(train_frame, columns=("pair", "events"), show="headings")
         train_tree.heading("pair", text="Forward / Rear Train Pair")
         train_tree.heading("events", text="Triggers")
         train_tree.column("pair", width=440, anchor=tk.W)
         train_tree.column("events", width=90, anchor=tk.CENTER)
-        train_tree.pack(fill=tk.BOTH, expand=True)
+        train_vsb = ttk.Scrollbar(train_frame, orient=tk.VERTICAL, command=train_tree.yview)
+        train_tree.configure(yscrollcommand=train_vsb.set)
+        train_tree.grid(row=0, column=0, sticky=tk.NSEW)
+        train_vsb.grid(row=0, column=1, sticky=tk.NS)
         panes.add(train_frame, minsize=140, stretch="always")
 
         def _handle_edge_click(event: tk.Event) -> None:

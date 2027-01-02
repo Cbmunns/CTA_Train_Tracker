@@ -174,7 +174,32 @@ def determine_station_axis(
     route_polys: Dict[str, List[List[Tuple[float, float]]]],
 ) -> str:
     """Return ``'ew'`` if tracks through ``station_id`` run east/west, else ``'ns'``."""
-    return _compute_all_station_axes(route_polys).get(station_id, "ns")
+    if station_id.startswith("_"):
+        return "ns"
+    dx_total = 0.0
+    dy_total = 0.0
+    for code, seqs in DISPLAY_TRACK_SEQUENCES.items():
+        polys = route_polys.get(code)
+        if not polys:
+            continue
+        for s_idx, seq in enumerate(seqs):
+            if s_idx >= len(polys) or station_id not in seq:
+                continue
+            pts = getattr(polys[s_idx], "raw_points", polys[s_idx])
+            n_pts = len(pts)
+            n_seq = len(seq)
+            for i, nid in enumerate(seq):
+                if i >= n_pts or nid != station_id:
+                    continue
+                if i > 0:
+                    dx_total += abs(pts[i][0] - pts[i - 1][0])
+                    dy_total += abs(pts[i][1] - pts[i - 1][1])
+                if i < n_seq - 1 and (i + 1) < n_pts:
+                    dx_total += abs(pts[i + 1][0] - pts[i][0])
+                    dy_total += abs(pts[i + 1][1] - pts[i][1])
+    if dx_total == 0.0 and dy_total == 0.0:
+        return "ns"
+    return "ew" if dx_total >= dy_total else "ns"
 
 
 def select_labeled_stations(
@@ -653,25 +678,91 @@ def choose_callout_box(
     max_x0 = max(margin, viewport_w - margin - box_w)
     max_y0 = max(margin, viewport_h - margin - box_h)
 
-    # Precompute track segment AABBs once for fast rejection.
+    # Index obstacle_boxes and track segment AABBs into 64px spatial grids bounded by
+    # the candidate search region [margin, max_x0 + box_w] x [margin, max_y0 + box_h].
+    shift = icfg.SPATIAL_GRID_CELL_SHIFT
+    reg_x0 = margin
+    reg_y0 = margin
+    reg_x1 = max_x0 + box_w
+    reg_y1 = max_y0 + box_h
+    min_gx = math.floor(reg_x0) >> shift
+    max_gx = math.floor(reg_x1) >> shift
+    min_gy = math.floor(reg_y0) >> shift
+    max_gy = math.floor(reg_y1) >> shift
+
+    obs_grid: Dict[Tuple[int, int], List[int]] = {}
+    for idx, (ox0, oy0, ox1, oy1) in enumerate(obstacle_boxes):
+        if ox1 <= reg_x0 or ox0 >= reg_x1 or oy1 <= reg_y0 or oy0 >= reg_y1:
+            continue
+        gx0 = max(min_gx, math.floor(ox0) >> shift)
+        gx1 = min(max_gx, math.floor(ox1) >> shift)
+        gy0 = max(min_gy, math.floor(oy0) >> shift)
+        gy1 = min(max_gy, math.floor(oy1) >> shift)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                obs_grid.setdefault((gx, gy), []).append(idx)
+
     seg_aabbs: List[Tuple[Tuple[float, float], Tuple[float, float], float, float, float, float]] = []
+    seg_grid: Dict[Tuple[int, int], List[int]] = {}
     for p1, p2 in track_segments:
         minx, maxx = (p1[0], p2[0]) if p1[0] <= p2[0] else (p2[0], p1[0])
         miny, maxy = (p1[1], p2[1]) if p1[1] <= p2[1] else (p2[1], p1[1])
-        seg_aabbs.append((p1, p2, minx - track_pad, miny - track_pad, maxx + track_pad, maxy + track_pad))
+        sminx = minx - track_pad
+        sminy = miny - track_pad
+        smaxx = maxx + track_pad
+        smaxy = maxy + track_pad
+        if smaxx < reg_x0 or sminx > reg_x1 or smaxy < reg_y0 or sminy > reg_y1:
+            continue
+        s_idx = len(seg_aabbs)
+        seg_aabbs.append((p1, p2, sminx, sminy, smaxx, smaxy))
+        gx0 = max(min_gx, math.floor(sminx) >> shift)
+        gx1 = min(max_gx, math.floor(smaxx) >> shift)
+        gy0 = max(min_gy, math.floor(sminy) >> shift)
+        gy1 = min(max_gy, math.floor(smaxy) >> shift)
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                seg_grid.setdefault((gx, gy), []).append(s_idx)
+
+    obs_stamp = [0] * len(obstacle_boxes)
+    seg_stamp = [0] * len(seg_aabbs)
+    stamp = 0
 
     def _score_box(box: BBox) -> Tuple[float, bool]:
+        nonlocal stamp
+        stamp += 1
+        cur_stamp = stamp
         bx0, by0, bx1, by1 = box
+        gx0 = math.floor(bx0) >> shift
+        gx1 = math.floor(bx1) >> shift
+        gy0 = math.floor(by0) >> shift
+        gy1 = math.floor(by1) >> shift
+
         overlap_area = 0.0
-        for ob in obstacle_boxes:
-            if bx0 < ob[2] and bx1 > ob[0] and by0 < ob[3] and by1 > ob[1]:
-                overlap_area += (min(bx1, ob[2]) - max(bx0, ob[0])) * (min(by1, ob[3]) - max(by0, ob[1]))
         track_hits = 0
-        for p1, p2, sminx, sminy, smaxx, smaxy in seg_aabbs:
-            if bx1 < sminx or bx0 > smaxx or by1 < sminy or by0 > smaxy:
-                continue
-            if segment_intersects_rect(p1, p2, box, pad=track_pad):
-                track_hits += 1
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                cell = (gx, gy)
+                o_list = obs_grid.get(cell)
+                if o_list:
+                    for idx in o_list:
+                        if obs_stamp[idx] == cur_stamp:
+                            continue
+                        obs_stamp[idx] = cur_stamp
+                        ob = obstacle_boxes[idx]
+                        if bx0 < ob[2] and bx1 > ob[0] and by0 < ob[3] and by1 > ob[1]:
+                            overlap_area += (min(bx1, ob[2]) - max(bx0, ob[0])) * (min(by1, ob[3]) - max(by0, ob[1]))
+                s_list = seg_grid.get(cell)
+                if s_list:
+                    for idx in s_list:
+                        if seg_stamp[idx] == cur_stamp:
+                            continue
+                        seg_stamp[idx] = cur_stamp
+                        p1, p2, sminx, sminy, smaxx, smaxy = seg_aabbs[idx]
+                        if bx1 < sminx or bx0 > smaxx or by1 < sminy or by0 > smaxy:
+                            continue
+                        if segment_intersects_rect(p1, p2, box, pad=track_pad):
+                            track_hits += 1
+
         is_clear = (overlap_area == 0.0 and track_hits == 0)
         penalty = overlap_area + track_hits * icfg.CALLOUT_TRACK_HIT_PENALTY
         return penalty, is_clear

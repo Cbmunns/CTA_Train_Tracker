@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from config import cta_config as cfg
 from config import cta_internals_config as icfg
@@ -108,11 +109,34 @@ class RoundedPolyline(list):
         self.node_indices = node_indices
         self.draw_slice = draw_slice
         self.raw_points = raw_points
+        self._edge_arc_cache: Dict[
+            Tuple[int, int],
+            Tuple[Tuple[float, ...], float, Tuple[float, ...]],
+        ] = {}
 
     def drawable_points(self) -> List[Tuple[float, float]]:
         """Return the Y-merge trimmed slice suitable for single-width canvas rendering."""
         start, stop = self.draw_slice
         return list(self[start:stop])
+
+
+def _compute_span_arc_table(
+    poly: Sequence[Tuple[float, float]],
+    p_start: int,
+    p_stop: int,
+) -> Tuple[Tuple[float, ...], float, Tuple[float, ...]]:
+    """Build ``(cum_end_lengths, total_len, sub_bearings)`` for ``poly[p_start:p_stop]``."""
+    cum_end_lengths: List[float] = []
+    sub_bearings: List[float] = []
+    acc = 0.0
+    for k in range(p_start, p_stop - 1):
+        p0, p1 = poly[k], poly[k + 1]
+        sdx = p1[0] - p0[0]
+        sdy = p1[1] - p0[1]
+        acc += math.hypot(sdx, sdy)
+        cum_end_lengths.append(acc)
+        sub_bearings.append((math.degrees(math.atan2(sdx, -sdy)) + 360.0) % 360.0)
+    return tuple(cum_end_lengths), acc, tuple(sub_bearings)
 
 
 def _canonical_screen_normal(
@@ -596,6 +620,56 @@ def _align_heading(segment_bearing: float, target_heading: float) -> float:
     return (segment_bearing + 180.0) % 360.0 if diff > 90.0 else segment_bearing
 
 
+def _find_closest_real_edge(
+    lat: float,
+    lon: float,
+    route_code: str,
+    heading_deg: float,
+) -> Optional[Tuple[int, int, float, float, float, float, float, float]]:
+    """Return ``(seg_idx, edge_idx, t, a_lat, a_lon, b_lat, b_lon, aligned_bearing)``."""
+    edges = _REAL_TRACK_EDGES.get(route_code)
+    if not edges:
+        return None
+
+    best_dist_sq = float("inf")
+    best_seg = 0
+    best_edge = 0
+    best_t = 0.0
+    best_a_lat = lat
+    best_a_lon = lon
+    best_b_lat = lat
+    best_b_lon = lon
+    best_bearing = heading_deg
+    px, py = lon * _CHICAGO_COS_LAT, lat
+
+    for seg_idx, edge_idx, a_lat, a_lon, b_lat, b_lon, ax, dx, dy, len_sq, seg_brng in edges:
+        t = 0.0 if len_sq <= 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - a_lat) * dy) / len_sq))
+        qx = ax + t * dx
+        qy = a_lat + t * dy
+        dist_sq = (px - qx) ** 2 + (py - qy) ** 2
+        if dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
+            best_seg = seg_idx
+            best_edge = edge_idx
+            best_t = t
+            best_a_lat = a_lat
+            best_a_lon = a_lon
+            best_b_lat = b_lat
+            best_b_lon = b_lon
+            best_bearing = seg_brng
+
+    return (
+        best_seg,
+        best_edge,
+        best_t,
+        best_a_lat,
+        best_a_lon,
+        best_b_lat,
+        best_b_lon,
+        _align_heading(best_bearing, heading_deg),
+    )
+
+
 def match_train_to_real_segment(
     raw_lat: float,
     raw_lon: float,
@@ -607,30 +681,11 @@ def match_train_to_real_segment(
     Cacheable across 1-second UI ticks & hover redraws because GPS telemetry
     only changes when a fresh API poll arrives.
     """
-    edges = _REAL_TRACK_EDGES.get(route_code)
-    if not edges:
+    hit = _find_closest_real_edge(raw_lat, raw_lon, route_code, heading_deg)
+    if hit is None:
         return 0, 0, 0.0, heading_deg
-
-    best_dist_sq = float("inf")
-    best_seg = 0
-    best_edge = 0
-    best_t = 0.0
-    best_bearing = heading_deg
-    px, py = raw_lon * _CHICAGO_COS_LAT, raw_lat
-
-    for seg_idx, edge_idx, a_lat, _a_lon, _b_lat, _b_lon, ax, dx, dy, len_sq, seg_brng in edges:
-        t = 0.0 if len_sq <= 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - a_lat) * dy) / len_sq))
-        qx = ax + t * dx
-        qy = a_lat + t * dy
-        dist_sq = (px - qx) ** 2 + (py - qy) ** 2
-        if dist_sq < best_dist_sq:
-            best_dist_sq = dist_sq
-            best_seg = seg_idx
-            best_edge = edge_idx
-            best_t = t
-            best_bearing = seg_brng
-
-    return best_seg, best_edge, best_t, _align_heading(best_bearing, heading_deg)
+    seg_idx, edge_idx, t, _a_lat, _a_lon, _b_lat, _b_lon, aligned_bearing = hit
+    return seg_idx, edge_idx, t, aligned_bearing
 
 
 def project_train_to_screen_lane(
@@ -679,27 +734,30 @@ def project_train_to_screen_lane(
             p_start, p_stop = ia, ib + 1
         n_sub = p_stop - p_start - 1
         if n_sub > 0:
-            sub_lens: List[float] = []
-            total_len = 0.0
-            for k in range(p_start, p_stop - 1):
-                p0, p1 = disp_poly[k], disp_poly[k + 1]
-                slen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-                sub_lens.append(slen)
-                total_len += slen
+            arc_cache = getattr(disp_poly, "_edge_arc_cache", None)
+            if arc_cache is not None:
+                span_key = (p_start, p_stop)
+                arc_data = arc_cache.get(span_key)
+                if arc_data is None:
+                    arc_data = _compute_span_arc_table(disp_poly, p_start, p_stop)
+                    arc_cache[span_key] = arc_data
+            else:
+                arc_data = _compute_span_arc_table(disp_poly, p_start, p_stop)
+
+            cum_end_lengths, total_len, sub_bearings = arc_data
             target_d = best_t * total_len
-            acc = 0.0
-            for k, slen in enumerate(sub_lens):
-                if acc + slen >= target_d or k == n_sub - 1:
-                    local_t = 0.0 if slen < 1e-6 else max(0.0, min(1.0, (target_d - acc) / slen))
-                    p0, p1 = disp_poly[p_start + k], disp_poly[p_start + k + 1]
-                    sdx = p1[0] - p0[0]
-                    sdy = p1[1] - p0[1]
-                    sx = p0[0] + local_t * sdx
-                    sy = p0[1] + local_t * sdy
-                    scr_brng = (math.degrees(math.atan2(sdx, -sdy)) + 360.0) % 360.0
-                    oriented = scr_brng if edge_dir >= 0 else (scr_brng + 180.0) % 360.0
-                    return sx, sy, oriented
-                acc += slen
+            k = bisect_left(cum_end_lengths, target_d)
+            if k >= n_sub:
+                k = n_sub - 1
+            prev_acc = 0.0 if k == 0 else cum_end_lengths[k - 1]
+            slen = cum_end_lengths[k] - prev_acc
+            local_t = 0.0 if slen < 1e-6 else max(0.0, min(1.0, (target_d - prev_acc) / slen))
+            p0, p1 = disp_poly[p_start + k], disp_poly[p_start + k + 1]
+            sx = p0[0] + local_t * (p1[0] - p0[0])
+            sy = p0[1] + local_t * (p1[1] - p0[1])
+            scr_brng = sub_bearings[k]
+            oriented = scr_brng if edge_dir >= 0 else (scr_brng + 180.0) % 360.0
+            return sx, sy, oriented
 
     # Fallback: nearest point on the rendered offset screen polyline
     raw_sx, raw_sy = geo_to_screen(raw_lat, raw_lon)
@@ -776,28 +834,11 @@ def snap_to_line_track(
     heading_deg: float = 0.0,
 ) -> Tuple[float, float, float]:
     """Project a train's raw lat/lon onto the nearest segment of its real GPS track."""
-    edges = _REAL_TRACK_EDGES.get(route_code)
-    if not edges:
+    hit = _find_closest_real_edge(lat, lon, route_code, heading_deg)
+    if hit is None:
         return lat, lon, heading_deg
-
-    best_dist_sq = float("inf")
-    best_lat = lat
-    best_lon = lon
-    best_bearing = heading_deg
-    px, py = lon * _CHICAGO_COS_LAT, lat
-
-    for _seg_idx, _edge_idx, a_lat, a_lon, b_lat, b_lon, ax, dx, dy, len_sq, seg_brng in edges:
-        t = 0.0 if len_sq <= 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (py - a_lat) * dy) / len_sq))
-        qx = ax + t * dx
-        qy = a_lat + t * dy
-        dist_sq = (px - qx) ** 2 + (py - qy) ** 2
-        if dist_sq < best_dist_sq:
-            best_dist_sq = dist_sq
-            best_lat = a_lat + t * (b_lat - a_lat)
-            best_lon = a_lon + t * (b_lon - a_lon)
-            best_bearing = seg_brng
-
-    return best_lat, best_lon, _align_heading(best_bearing, heading_deg)
+    _seg_idx, _edge_idx, t, a_lat, a_lon, b_lat, b_lon, aligned_bearing = hit
+    return a_lat + t * (b_lat - a_lat), a_lon + t * (b_lon - a_lon), aligned_bearing
 
 
 def format_direction_label(

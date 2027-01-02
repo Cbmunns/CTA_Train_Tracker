@@ -45,15 +45,6 @@ from engine.cta_bunching import (
     BunchingTracker,
     DirectedEdge,
     MovementTracker,
-    age_color,
-    classify_train_tag,
-    find_bunched_edge_details,
-    find_bunched_edges,
-    format_edge_label,
-    format_train_label,
-    format_train_pair_label,
-    is_train_due,
-    order_edge_trains_fwd_to_rear,
 )
 from engine.cta_data import (
     ALL_ROUTE_CODES,
@@ -72,11 +63,8 @@ from backend.cta_rate_limiter import MAX_TX_PER_DAY, MAX_TX_PER_MINUTE, RateLimi
 from frontend.cta_renderer import (
     MapCanvasRenderer,
     MapViewport,
+    RenderState,
     compute_train_radius,
-    find_overlapping_same_line_indices,
-    format_center_age_counter,
-    right_half_circle_arc_start,
-    right_side_unit_vector,
 )
 from frontend.cta_sidebar import ActiveTrainsSidebar, BunchingLogWindow
 from backend.cta_simulator import CTATrainSimulator
@@ -98,7 +86,6 @@ TRAIN_COUNTER_MIN_ZOOM = cfg.TRAIN_COUNTER_MIN_ZOOM
 TRAIN_SIZE_SCALE = cfg.TRAIN_SIZE_SCALE
 HALF_CIRCLE_SIZE_SCALE = cfg.HALF_CIRCLE_SIZE_SCALE
 ARROW_SIZE_SCALE = cfg.ARROW_SIZE_SCALE
-_TRACK_DRAW_ORDER = icfg.TRACK_DRAW_ORDER
 _CHICAGO_COS_LAT = icfg.CHICAGO_COS_LAT
 
 # Safe UI poll-interval slider bounds derived directly from cta_api hard minimums (2..10s, 1s step).
@@ -193,6 +180,9 @@ class CTAMapApp(tk.Tk):
 
         self._fit_after_id: Optional[str] = None
         self._tick_after_id: Optional[str] = None
+        self._last_telemetry_text: Optional[str] = None
+        self._last_status_render: Optional[Tuple[str, str, str]] = None
+        self._last_hint_text: Optional[str] = None
 
         self._credentials_missing = not DEFAULT_CREDENTIALS_PATH.exists()
         if not self.simulation_mode and self._credentials_missing:
@@ -288,18 +278,6 @@ class CTAMapApp(tk.Tk):
         return self.bunching_tracker.active_edges
 
     @property
-    def _edge_bunching_counts(self):
-        return self.bunching_tracker.edge_counts
-
-    @property
-    def _train_pair_bunching_counts(self):
-        return self.bunching_tracker.train_pair_counts
-
-    @property
-    def _pair_last_edge(self):
-        return self.bunching_tracker.pair_last_edge
-
-    @property
     def sidebar_visible(self) -> bool:
         return self.sidebar_panel.visible
 
@@ -338,15 +316,6 @@ class CTAMapApp(tk.Tk):
     @property
     def _bunching_train_tree(self) -> Optional[ttk.Treeview]:
         return self.bunching_log_window.train_tree
-
-    # Static helper pass-throughs for backwards compatibility
-    _is_train_due = staticmethod(is_train_due)
-    _age_color = staticmethod(age_color)
-    _classify_train_tag = staticmethod(classify_train_tag)
-    _format_edge_label = staticmethod(format_edge_label)
-    _format_train_label = staticmethod(format_train_label)
-    _format_train_pair_label = staticmethod(format_train_pair_label)
-    _order_edge_trains_fwd_to_rear = staticmethod(order_edge_trains_fwd_to_rear)
 
     def destroy(self) -> None:
         self._closing = True
@@ -1273,33 +1242,27 @@ class CTAMapApp(tk.Tk):
         return did_redraw
 
     # ------------------------------------------------------------------
-    # Thin Delegation Helpers (movement, telemetry, sidebar, rendering)
+    # Thin Delegation Helpers (telemetry, sidebar, rendering)
     # ------------------------------------------------------------------
-    def _update_train_movement(self, trains: List[TrainPosition], obs_ts: datetime) -> None:
-        self.movement_tracker.update(trains, obs_ts)
-
-    def _last_moved_ts(self, key: str) -> Optional[datetime]:
-        return self.movement_tracker.last_moved_ts(key)
-
-    def _format_last_moved(self, key: str, now: datetime) -> str:
-        return self.movement_tracker.format_last_moved(key, now)
-
     def _update_telemetry_bar(self) -> None:
         limiter = self.sim_rate_limiter if self.simulation_mode else self.rate_limiter
         snap = limiter.snapshot()
         next_s = max(0, int(round(self.next_poll_at - time.monotonic())))
         state_word = f"Next poll: {next_s}s" if self.polling_active else "PAUSED"
-        self.telemetry_lbl.configure(
-            text=(
-                f"Rate Limit  1m: {snap.tx_last_minute}/{snap.max_per_minute}  |  "
-                f"Day: {snap.tx_today}/{snap.max_per_day:,}  |  {state_word}"
-            )
+        telemetry_text = (
+            f"Rate Limit  1m: {snap.tx_last_minute}/{snap.max_per_minute}  |  "
+            f"Day: {snap.tx_today}/{snap.max_per_day:,}  |  {state_word}"
         )
-        self.status_lbl.configure(
-            text=self.status_message,
-            fg=cfg.COLOR_STATUS_ERROR_FG if self.status_is_error else cfg.COLOR_TEXT_LABEL,
-            bg=cfg.COLOR_STATUS_ERROR_BG if self.status_is_error else cfg.COLOR_BORDER,
-        )
+        if telemetry_text != self._last_telemetry_text:
+            self.telemetry_lbl.configure(text=telemetry_text)
+            self._last_telemetry_text = telemetry_text
+
+        status_fg = cfg.COLOR_STATUS_ERROR_FG if self.status_is_error else cfg.COLOR_TEXT_LABEL
+        status_bg = cfg.COLOR_STATUS_ERROR_BG if self.status_is_error else cfg.COLOR_BORDER
+        status_state = (self.status_message, status_fg, status_bg)
+        if status_state != self._last_status_render:
+            self.status_lbl.configure(text=self.status_message, fg=status_fg, bg=status_bg)
+            self._last_status_render = status_state
 
     def _sort_by_column(self, col: str) -> None:
         self.sidebar_panel.sort_by_column(col)
@@ -1331,9 +1294,14 @@ class CTAMapApp(tk.Tk):
             now=cur_now,
         )
 
+    def _update_hint_label(self, txt: str) -> None:
+        if txt != self._last_hint_text:
+            self.hint_lbl.configure(text=txt)
+            self._last_hint_text = txt
+
     def _redraw_map(self, force_static: bool = False, now: Optional[datetime] = None) -> None:
         visible_routes = self._visible_routes_tuple()
-        self.renderer.redraw(
+        state = RenderState(
             visible_routes=visible_routes,
             visible_route_set=set(visible_routes),
             sta_mode=self.station_label_mode.get(),
@@ -1341,7 +1309,6 @@ class CTAMapApp(tk.Tk):
             selected_train=self._find_train_by_key(self.selected_train_key),
             selected_train_key=self.selected_train_key,
             hovered_train_key=self.hovered_train_key,
-            selected_station_id=self.selected_station_id,
             hovered_station_id=self.hovered_station_id,
             pinned_station_ids=self.pinned_station_ids,
             smooth_mode=self.smooth_mode,
@@ -1351,9 +1318,10 @@ class CTAMapApp(tk.Tk):
             seg_match_fn=self._get_cached_seg_match,
             last_moved_fn=self.movement_tracker.last_moved_ts,
             now=now or chicago_now(),
-            on_hint_change=lambda txt: self.hint_lbl.configure(text=txt),
-            force_static=force_static,
+            selected_station_id=self.selected_station_id,
+            on_hint_change=self._update_hint_label,
         )
+        self.renderer.redraw(state, force_static=force_static)
 
 
 def enable_high_dpi() -> None:

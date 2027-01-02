@@ -76,72 +76,38 @@ class TrackSegmentGeometry:
     edge_bearings: Tuple[float, ...]  # Forward bearing (deg) of each edge
     total_miles: float
 
-    def edge_and_t(self, s_miles: float, dir_sign: int) -> Tuple[int, float, float]:
-        """Convert arc-length ``s_miles`` to ``(edge_idx, t, heading_deg)``."""
+    def _locate_edge_t(self, s_miles: float) -> Tuple[int, float]:
+        """Locate ``(edge_idx, t)`` for arc-length ``s_miles`` along this segment."""
         n_edges = len(self.station_ids) - 1
         if n_edges <= 0:
-            return 0, 0.0, 0.0
+            return 0, 0.0
         clamped = max(0.0, min(self.total_miles, s_miles))
-
-        # Locate edge containing clamped arc length via binary search.
         edge_idx = min(n_edges - 1, max(0, bisect_right(self.station_s, clamped) - 1))
-
         s0 = self.station_s[edge_idx]
         s1 = self.station_s[edge_idx + 1]
         span = s1 - s0
         t = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (clamped - s0) / span))
+        return edge_idx, t
+
+    def edge_and_t(self, s_miles: float, dir_sign: int) -> Tuple[int, float, float]:
+        """Convert arc-length ``s_miles`` to ``(edge_idx, t, heading_deg)``."""
+        if len(self.station_ids) <= 1:
+            return 0, 0.0, 0.0
+        edge_idx, t = self._locate_edge_t(s_miles)
         brng = self.edge_bearings[edge_idx]
         heading = brng if dir_sign >= 0 else (brng + 180.0) % 360.0
         return edge_idx, t, heading
 
     def station_position(self, s_miles: float) -> float:
         """Return continuous station-index coordinate (``edge_idx + t``) along this segment."""
-        n_edges = len(self.station_ids) - 1
-        if n_edges <= 0:
+        if len(self.station_ids) <= 1:
             return 0.0
-        clamped = max(0.0, min(self.total_miles, s_miles))
-        edge_idx = min(n_edges - 1, max(0, bisect_right(self.station_s, clamped) - 1))
-        s0 = self.station_s[edge_idx]
-        s1 = self.station_s[edge_idx + 1]
-        span = s1 - s0
-        t = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (clamped - s0) / span))
+        edge_idx, t = self._locate_edge_t(s_miles)
         return edge_idx + t
 
     def stations_apart(self, s_a: float, s_b: float) -> float:
         """Return station-span distance between two arc-length positions on this segment."""
         return abs(self.station_position(s_a) - self.station_position(s_b))
-
-    def find_forward_station_index(
-        self,
-        station_id: str,
-        ref_edge_idx: int,
-        dir_sign: int,
-    ) -> Optional[int]:
-        """Return the closest index of ``station_id`` at or ahead of ``ref_edge_idx``.
-
-        Handles Loop routes (Brown/Orange/Purple/Pink) where a hub station ID
-        appears twice in ``station_ids``.
-        """
-        if not station_id:
-            return None
-        matches = [idx for idx, sid in enumerate(self.station_ids) if sid == station_id]
-        if not matches:
-            return None
-
-        if dir_sign >= 0:
-            ahead = [idx for idx in matches if idx >= ref_edge_idx]
-            if ahead:
-                # Prefer the first strictly ahead of ref_edge_idx when on the edge.
-                strict = [idx for idx in ahead if idx > ref_edge_idx]
-                return strict[0] if strict else ahead[0]
-            return None
-
-        # dir_sign < 0: moving toward lower indices from edge (ref_edge_idx -> ref_edge_idx+1)
-        ahead = [idx for idx in matches if idx <= ref_edge_idx + 1]
-        if ahead:
-            strict = [idx for idx in ahead if idx <= ref_edge_idx]
-            return strict[-1] if strict else ahead[-1]
-        return None
 
 
 def _build_track_geometries() -> Dict[Tuple[str, int], TrackSegmentGeometry]:
