@@ -114,8 +114,12 @@
         </div>
       </div>
 
-      <!-- Collapse/Expand tab for floating right card -->
-      <button id="btn-toggle-drawer" class="glass drawer-tab" title="Collapse/expand Active Trains card">›</button>
+      <!-- Floating pill button shown in top-right when Active Trains card is hidden -->
+      <button id="btn-toggle-drawer" class="glass drawer-restore hidden" title="Show Active Trains panel" aria-label="Show Active Trains panel">
+        <span class="restore-dot"></span>
+        <span>Active Trains (<span id="restore-count">0</span>)</span>
+        <span class="restore-chev">‹</span>
+      </button>
     </main>
 
     <!-- Floating Right Pro Analytics Card (Concept 5 over full-bleed map) -->
@@ -131,6 +135,9 @@
           <button id="btn-reset-cols" class="btn-reset-cols" title="Reset filter and sort order">
             <svg viewBox="0 0 16 16" class="ico-sm"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 2.8v2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             Reset Cols
+          </button>
+          <button id="btn-hide-drawer" class="btn-reset-cols btn-hide-drawer" title="Hide Active Trains panel" aria-label="Hide Active Trains panel">
+            Hide ›
           </button>
         </div>
       </div>

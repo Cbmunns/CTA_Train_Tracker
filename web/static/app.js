@@ -748,6 +748,7 @@
     $("kpi-bunch").textContent = k.bunching;
     $("kpi-delay").textContent = k.delayed;
     $("active-count-pill").textContent = k.active;
+    $("restore-count").textContent = k.active;
     $("kpi-bunch-card").classList.toggle("alert-bunch", k.bunching > 0);
     $("kpi-delay-card").classList.toggle("alert-delay", k.delayed > 0);
   }
@@ -1024,12 +1025,19 @@
       }
       renderTable();
     });
-    $("btn-toggle-drawer").addEventListener("click", () => {
+    const setDrawerHidden = (hide) => {
       const dr = $("drawer");
-      const collapsed = dr.classList.toggle("collapsed");
-      $("btn-toggle-drawer").textContent = collapsed ? "‹" : "›";
-      $("btn-toggle-drawer").classList.toggle("show", collapsed);
-    });
+      dr.classList.toggle("collapsed", hide);
+      $("btn-toggle-drawer").classList.toggle("hidden", !hide);
+      if (NET) {
+        // Re-center current geographic view cleanly inside the newly resized open canvas
+        if (cam.zoom <= 1.05) setDefaultCam();
+        else clampCamera();
+        refreshScene(true);
+      }
+    };
+    $("btn-hide-drawer").addEventListener("click", () => setDrawerHidden(true));
+    $("btn-toggle-drawer").addEventListener("click", () => setDrawerHidden(false));
 
     for (const th of document.querySelectorAll("#trains-table thead th")) {
       th.addEventListener("click", () => {
