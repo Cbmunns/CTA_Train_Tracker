@@ -425,14 +425,28 @@
       }
     }
 
-    // Pinned labels when labelMode === "Off"
+    // Pinned labels when labelMode === "Off" — avoid tracks, nodes, and trains via obstacle solver
     if (labelMode === "Off" && pinnedStations.size > 0) {
       for (const s of SCENE.stations) {
         if (!pinnedStations.has(s.id)) continue;
         const txt = s.name.split(" (")[0];
+        const estW = txt.length * 6.4 + 8;
+        const estH = 16;
+        const placed = chooseClearBox(s.x, s.y, estW, estH, s.lines, 18);
+        const bx = placed.x, by = placed.y;
+        const dist = Math.hypot((bx + estW * 0.5) - s.x, (by + estH * 0.5) - s.y);
+        if (dist > 18) {
+          el("line", {
+            x1: s.x, y1: s.y,
+            x2: Math.max(bx, Math.min(bx + estW, s.x)),
+            y2: Math.max(by, Math.min(by + estH, s.y)),
+            stroke: "#94a3b8", "stroke-width": 1, "stroke-dasharray": "2,2",
+          }, gLbl);
+        }
+        el("rect", { x: bx, y: by, width: estW, height: estH, rx: 3, fill: "rgba(248,250,252,0.92)", stroke: "#cbd5e1", "stroke-width": 0.8 }, gLbl);
         const t = el("text", {
-          x: s.x + 9, y: s.y + 3, "font-size": 10.5, "font-weight": 700,
-          fill: "#0f172a", class: "sta-text-rot",
+          x: bx + 4, y: by + estH * 0.5 + 0.5, "dominant-baseline": "central",
+          "font-size": 10.5, "font-weight": 700, fill: "#0f172a", class: "sta-text",
         }, gLbl);
         t.textContent = txt;
       }
@@ -630,23 +644,224 @@
     showTrainCallout(tr);
   }
 
-  function positionCallout(sx, sy) {
+  const _CALLOUT_DIRS = (() => {
+    const degs = [0, 180, -90, 90, -35, 35, -145, 145, -60, 60, -120, 120, -20, 20, -160, 160];
+    return degs.map((d) => [Math.cos((d * Math.PI) / 180), Math.sin((d * Math.PI) / 180)]);
+  })();
+  const _CALLOUT_GAPS = [24, 44, 70, 102, 138, 180, 228, 282, 344];
+  let _calloutState = null; // { sx, sy, routes, accent, box }
+
+  function segmentIntersectsRect(x1, y1, x2, y2, rx0, ry0, rx1, ry1, pad) {
+    const ax0 = rx0 - pad, ay0 = ry0 - pad, ax1 = rx1 + pad, ay1 = ry1 + pad;
+    if (Math.max(x1, x2) < ax0 || Math.min(x1, x2) > ax1 || Math.max(y1, y2) < ay0 || Math.min(y1, y2) > ay1) return false;
+    const dx = x2 - x1, dy = y2 - y1;
+    let t0 = 0, t1 = 1;
+    const tests = [[-dx, x1 - ax0], [dx, ax1 - x1], [-dy, y1 - ay0], [dy, ay1 - y1]];
+    for (let i = 0; i < 4; i++) {
+      const p = tests[i][0], q = tests[i][1];
+      if (Math.abs(p) < 1e-9) { if (q < 0) return false; }
+      else {
+        const r = q / p;
+        if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else { if (r < t0) return false; if (r < t1) t1 = r; }
+      }
+    }
+    return t0 <= t1;
+  }
+
+  /**
+   * Place a floating box (train info, station info, or pinned label) in the closest
+   * open pocket that does NOT cover trains, station nodes, labels, or tracks
+   * (especially tracks & trains matching `targetRoutes`).
+   */
+  function chooseClearBox(anchorX, anchorY, boxW, boxH, targetRoutes = [], startGap = 24) {
     const stage = $("map-stage").getBoundingClientRect();
+    const drawerEl = $("drawer");
+    const minX = 128;
+    const maxRight = drawerEl.classList.contains("collapsed") ? stage.width - 14 : (drawerEl.getBoundingClientRect().left - stage.left - 12);
+    const minY = 68;
+    const maxBottom = stage.height - 60;
+    const maxX0 = Math.max(minX, maxRight - boxW);
+    const maxY0 = Math.max(minY, maxBottom - boxH);
+
+    const routeSet = new Set(targetRoutes || []);
+    const trainBoxes = [];
+    const nodeBoxes = [];
+    const labelBoxes = [];
+
+    if (STATE && SCENE) {
+      const lw = SCENE.line_width || 4;
+      const trPadX = (SCENE.zoom >= NET.thresholds.counter_min_zoom ? Math.max(29, lw * 5.2) : Math.max(17, lw * 4.4)) * 0.55 + 7;
+      const trPadY = trPadX * 0.85;
+      for (const t of STATE.trains) {
+        if (!visibleLines.has(t.route)) continue;
+        trainBoxes.push({ x0: t.x - trPadX, y0: t.y - trPadY, x1: t.x + trPadX, y1: t.y + trPadY, same: routeSet.has(t.route) });
+      }
+    }
+    if (SCENE) {
+      for (const s of SCENE.stations) {
+        const pad = s.is_pill ? s.pill_outer * 0.5 + 5 : s.r + 5;
+        nodeBoxes.push([Math.min(s.pa[0], s.pb[0]) - pad, Math.min(s.pa[1], s.pb[1]) - pad, Math.max(s.pa[0], s.pb[0]) + pad, Math.max(s.pa[1], s.pb[1]) + pad]);
+      }
+      for (const lb of SCENE.labels) {
+        if (lb.box) labelBoxes.push([lb.box[0] - 3, lb.box[1] - 3, lb.box[2] + 3, lb.box[3] + 3]);
+      }
+    }
+
+    const trackSegs = [];
+    if (SCENE && SCENE.tracks) {
+      for (const [code, polys] of Object.entries(SCENE.tracks)) {
+        const same = routeSet.has(code);
+        for (const pts of polys) {
+          for (let i = 0; i < pts.length - 1; i++) {
+            const p0 = pts[i], p1 = pts[i + 1];
+            const minSx = Math.min(p0[0], p1[0]), maxSx = Math.max(p0[0], p1[0]);
+            const minSy = Math.min(p0[1], p1[1]), maxSy = Math.max(p0[1], p1[1]);
+            if (maxSx < minX - 20 || minSx > maxRight + 20 || maxSy < minY - 20 || minSy > maxBottom + 20) continue;
+            trackSegs.push([p0[0], p0[1], p1[0], p1[1], minSx, minSy, maxSx, maxSy, same]);
+          }
+        }
+      }
+    }
+
+    const trackPad = SCENE ? Math.max(6, SCENE.line_width * 0.85 + 4) : 7;
+
+    const scoreBox = (bx0, by0) => {
+      const bx1 = bx0 + boxW, by1 = by0 + boxH;
+      let pen = 0;
+      let clear = true;
+
+      for (let i = 0; i < trainBoxes.length; i++) {
+        const tb = trainBoxes[i];
+        if (bx0 < tb.x1 && bx1 > tb.x0 && by0 < tb.y1 && by1 > tb.y0) {
+          const area = (Math.min(bx1, tb.x1) - Math.max(bx0, tb.x0)) * (Math.min(by1, tb.y1) - Math.max(by0, tb.y0));
+          pen += area * 2.5 + (tb.same ? 4200 : 1800);
+          clear = false;
+        }
+      }
+      for (let i = 0; i < trackSegs.length; i++) {
+        const sg = trackSegs[i];
+        if (bx1 < sg[4] - trackPad || bx0 > sg[6] + trackPad || by1 < sg[5] - trackPad || by0 > sg[7] + trackPad) continue;
+        if (segmentIntersectsRect(sg[0], sg[1], sg[2], sg[3], bx0, by0, bx1, by1, trackPad)) {
+          pen += sg[8] ? 1800 : 520;
+          clear = false;
+        }
+      }
+      for (let i = 0; i < nodeBoxes.length; i++) {
+        const nb = nodeBoxes[i];
+        if (bx0 < nb[2] && bx1 > nb[0] && by0 < nb[3] && by1 > nb[1]) {
+          pen += (Math.min(bx1, nb[2]) - Math.max(bx0, nb[0])) * (Math.min(by1, nb[3]) - Math.max(by0, nb[1])) + 280;
+          clear = false;
+        }
+      }
+      for (let i = 0; i < labelBoxes.length; i++) {
+        const lb = labelBoxes[i];
+        if (bx0 < lb[2] && bx1 > lb[0] && by0 < lb[3] && by1 > lb[1]) {
+          pen += (Math.min(bx1, lb[2]) - Math.max(bx0, lb[0])) * (Math.min(by1, lb[3]) - Math.max(by0, lb[1])) * 0.7;
+          clear = false;
+        }
+      }
+      return { pen, clear };
+    };
+
+    const seen = new Set();
+    let best = { x: Math.max(minX, Math.min(maxX0, anchorX + startGap)), y: Math.max(minY, Math.min(maxY0, anchorY - boxH * 0.5)), score: Infinity, clear: false };
+
+    for (const gap of _CALLOUT_GAPS) {
+      if (gap < startGap) continue;
+      for (let d = 0; d < _CALLOUT_DIRS.length; d++) {
+        const [ux, uy] = _CALLOUT_DIRS[d];
+        let bx0 = ux > 0.25 ? anchorX + gap * ux : (ux < -0.25 ? anchorX + gap * ux - boxW : anchorX - boxW * 0.5);
+        let by0 = uy > 0.25 ? anchorY + gap * uy : (uy < -0.25 ? anchorY + gap * uy - boxH : anchorY - boxH * 0.5);
+        bx0 = Math.max(minX, Math.min(maxX0, bx0));
+        by0 = Math.max(minY, Math.min(maxY0, by0));
+        const key = `${Math.round(bx0 * 0.5)}_${Math.round(by0 * 0.5)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const { pen, clear } = scoreBox(bx0, by0);
+        if (clear) return { x: bx0, y: by0, score: 0, clear: true };
+        const dist = Math.hypot((bx0 + boxW * 0.5) - anchorX, (by0 + boxH * 0.5) - anchorY);
+        const total = pen + dist * 0.12;
+        if (total < best.score) best = { x: bx0, y: by0, score: total, clear: false };
+      }
+    }
+
+    // Coarse pocket scan sorted nearest-first for tight Loop viewports
+    const stepX = Math.max(20, Math.min(34, (maxX0 - minX) / 14 || 26));
+    const stepY = Math.max(20, Math.min(34, (maxY0 - minY) / 16 || 26));
+    const cands = [];
+    for (let x = minX; x <= maxX0; x += stepX) {
+      for (let y = minY; y <= maxY0; y += stepY) {
+        const key = `${Math.round(x * 0.5)}_${Math.round(y * 0.5)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        cands.push([Math.hypot((x + boxW * 0.5) - anchorX, (y + boxH * 0.5) - anchorY), x, y]);
+      }
+    }
+    cands.sort((a, b) => a[0] - b[0]);
+    for (let i = 0; i < cands.length; i++) {
+      const [dist, x, y] = cands[i];
+      const { pen, clear } = scoreBox(x, y);
+      if (clear) return { x, y, score: 0, clear: true };
+      const total = pen + dist * 0.12;
+      if (total < best.score) best = { x, y, score: total, clear: false };
+    }
+    return best;
+  }
+
+  function drawCalloutLeader(sx, sy, bx, by, bw, bh, accent) {
+    const gL = $("layer-callout-leader");
+    gL.innerHTML = "";
+    const tx = Math.max(bx, Math.min(bx + bw, sx));
+    const ty = Math.max(by, Math.min(by + bh, sy));
+    const d = Math.hypot(tx - sx, ty - sy);
+    if (d < 12) return;
+    el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#ffffff", "stroke-width": 3.0, "stroke-linecap": "round", opacity: 0.9 }, gL);
+    el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: accent || "#64748b", "stroke-width": 1.4, "stroke-dasharray": "3,2.5", "stroke-linecap": "round" }, gL);
+  }
+
+  function positionCallout(sx, sy, targetRoutes = [], accent = "#64748b") {
     callout.classList.remove("hidden");
     const cw = callout.offsetWidth || 240;
     const ch = callout.offsetHeight || 130;
-    const drawerEl = $("drawer");
-    const maxRight = drawerEl.classList.contains("collapsed") ? stage.width - 16 : drawerEl.getBoundingClientRect().left - stage.left - 14;
-    let left = sx + 22;
-    let top = sy - ch * 0.5;
-    if (left + cw > maxRight) left = sx - cw - 22;
-    left = Math.max(132, Math.min(maxRight - cw, left));
-    top = Math.max(72, Math.min(stage.height - ch - 62, top));
-    callout.style.left = `${left}px`;
-    callout.style.top = `${top}px`;
+    const placed = chooseClearBox(sx, sy, cw, ch, targetRoutes, 26);
+    callout.style.left = `${placed.x.toFixed(1)}px`;
+    callout.style.top = `${placed.y.toFixed(1)}px`;
+    drawCalloutLeader(sx, sy, placed.x, placed.y, cw, ch, accent);
+    _calloutState = { sx, sy, routes: targetRoutes, accent, box: [placed.x, placed.y, placed.x + cw, placed.y + ch] };
   }
 
-  function hideCallout() { callout.classList.add("hidden"); }
+  function hideCallout() {
+    callout.classList.add("hidden");
+    const gL = $("layer-callout-leader");
+    if (gL) gL.innerHTML = "";
+    _calloutState = null;
+  }
+
+  function checkCalloutAgainstMovingTrains() {
+    if (!_calloutState || callout.classList.contains("hidden") || !STATE) return;
+    let sx = _calloutState.sx, sy = _calloutState.sy;
+    if (selectedStationId && SCENE) {
+      const st = SCENE.stations.find((x) => x.id === selectedStationId);
+      if (st) {
+        const moved = Math.hypot(st.x - sx, st.y - sy) > 2;
+        sx = st.x; sy = st.y;
+        if (moved) {
+          positionCallout(sx, sy, _calloutState.routes, _calloutState.accent);
+          return;
+        }
+      }
+    }
+    const [bx0, by0, bx1, by1] = _calloutState.box;
+    for (const t of STATE.trains) {
+      if (!visibleLines.has(t.route)) continue;
+      if (t.x + 22 > bx0 && t.x - 22 < bx1 && t.y + 18 > by0 && t.y - 18 < by1) {
+        positionCallout(sx, sy, _calloutState.routes, _calloutState.accent);
+        return;
+      }
+    }
+  }
 
   function showTrainCallout(tr) {
     const etaTime = tr.eta_label.split(" (")[0];
@@ -667,7 +882,7 @@
       <div class="muted" style="font-size:9.5px;margin-top:3px">Moved: ${tr.moved_label} · prdt ${tr.prdt_label}</div>
       ${sm}
     `;
-    positionCallout(tr.x, tr.y);
+    positionCallout(tr.x, tr.y, [tr.route], tr.line_color);
   }
 
   async function onStationClick(sid) {
@@ -691,7 +906,8 @@
     const res = await fetch(`/api/station/${encodeURIComponent(sid)}`);
     if (!res.ok) return;
     const data = await res.json();
-    callout.style.borderColor = data.lines[0] ? data.lines[0].color : "#0f172a";
+    const primaryCol = data.lines[0] ? data.lines[0].color : "#0f172a";
+    callout.style.borderColor = primaryCol;
     const badges = data.lines.map((l) => `<span class="line-pill" style="background:${l.color};color:${l.text_color}">${l.short}</span>`).join(" ");
     const dirs = data.directions.map((d) => {
       const rows = d.trains.length
@@ -700,7 +916,7 @@
       return `<div class="callout-dir">▸ ${d.dir}</div>${rows}`;
     }).join("");
     callout.innerHTML = `<div class="callout-head">${data.name} ${badges}</div>${dirs}`;
-    positionCallout(s.x, s.y);
+    positionCallout(s.x, s.y, data.lines.map((l) => l.code), primaryCol);
   }
 
   function renderDock() {
@@ -934,6 +1150,8 @@
     } else if (selectedTrainKey && STATE) {
       const s = STATE.trains.find((t) => t.key === selectedTrainKey);
       if (s) showTrainCallout(s);
+    } else if (selectedStationId) {
+      checkCalloutAgainstMovingTrains();
     }
   }
 
