@@ -14,6 +14,7 @@ from engine.cta_motion import (
     MAX_TOP_SPEED_MPH,
     MIN_CRUISE_MPH,
     NORMAL_CRUISE_MPH,
+    SMOOTH_WARP_STATIONS_GAP,
     STATION_STOP_EPS_MILES,
     SmoothMotionController,
     TRACK_GEOMETRIES,
@@ -511,3 +512,70 @@ class TestSmoothModeMotion(unittest.TestCase):
             return {k: round(c.get_state(k).s_miles, 6) for k in ("red:801", "red:802", "red:803")}
 
         self.assertEqual(run_chain(False), run_chain(True))
+
+    def test_doubled_accel_decel_and_two_station_warp_catch(self) -> None:
+        self.assertAlmostEqual(MAX_ACCEL_MPH_PER_SEC, 5.6, places=4)
+        self.assertAlmostEqual(SMOOTH_WARP_STATIONS_GAP, 2.0, places=4)
+
+        geom = TRACK_GEOMETRIES[("red", 0)]
+        # Red Line North Main stations (~0.3-0.5 mi apart):
+        # Addison (idx 10) -> Belmont (11) -> Fullerton (12) -> North/Clybourn (13) -> Clark/Division (14)
+        idx_add = geom.station_ids.index("41420")  # Addison
+        s_add = STATION_BY_ID[geom.station_ids[idx_add]]
+        s_bel = STATION_BY_ID[geom.station_ids[idx_add + 1]]
+        s_ful = STATION_BY_ID[geom.station_ids[idx_add + 2]]
+        s_nc = STATION_BY_ID[geom.station_ids[idx_add + 3]]
+
+        now = datetime(2026, 12, 29, 13, 0, 0)
+        ctrl = SmoothMotionController()
+        tr_start = make_red_train(
+            s_add.lat + (s_bel.lat - s_add.lat) * 0.20,
+            s_add.lon + (s_bel.lon - s_add.lon) * 0.20,
+            geom.station_ids[idx_add + 1],
+            now, now + timedelta(seconds=60), heading=180.0, run_number="801",
+        )
+        ctrl.sync_trains([tr_start], now)
+        st = ctrl.get_state("red:801")
+        st.speed_mps = 0.0
+
+        # Doubled linear acceleration (~5.6 mph/s): 0.25s from rest reaches ~1.4 mph
+        r_acc = ctrl.step_all(0.25, now + timedelta(seconds=0.25))["red:801"]
+        self.assertAlmostEqual(r_acc.speed_mph, 5.6 * 0.25, places=2)
+
+        # Doubled linear deceleration (~5.6 mph/s): stopping from > +0.25 mi ahead brakes at 5.6 mph/s
+        st.s_miles = st.verified_s_miles + 0.30
+        st.gate_s_miles = st.s_miles + 0.50
+        st.speed_mps = 22.4 / 3600.0
+        r_dec = ctrl.step_all(0.25, now + timedelta(seconds=0.50))["red:801"]
+        self.assertAlmostEqual(r_dec.speed_mph, 22.4 - 5.6 * 0.25, places=2)
+
+        # Moving < 2 stations away (1 station: Addison -> Belmont) does NOT warp
+        st.s_miles = geom.station_s[idx_add]
+        st.verified_s_miles = geom.station_s[idx_add]
+        t1 = now + timedelta(seconds=10)
+        tr_1_sta = make_red_train(
+            s_bel.lat, s_bel.lon, geom.station_ids[idx_add + 2],
+            t1, t1 + timedelta(seconds=60), heading=180.0, run_number="801",
+        )
+        ctrl.sync_trains([tr_1_sta], t1)
+        self.assertAlmostEqual(ctrl.get_state("red:801").s_miles, geom.station_s[idx_add], places=3)
+
+        # Moving >= 2 stations away (Addison -> Fullerton = 2 stations) WARPS immediately to last location
+        t2 = now + timedelta(seconds=20)
+        tr_2_sta = make_red_train(
+            s_ful.lat, s_ful.lon, geom.station_ids[idx_add + 3],
+            t2, t2 + timedelta(seconds=60), heading=180.0, run_number="801",
+        )
+        ctrl.sync_trains([tr_2_sta], t2)
+        self.assertAlmostEqual(ctrl.get_state("red:801").s_miles, geom.station_s[idx_add + 2], places=3)
+        self.assertAlmostEqual(ctrl.get_result("red:801").offset_from_true_miles, 0.0, places=3)
+        self.assertEqual(ctrl.get_state("red:801").gate_station_id, geom.station_ids[idx_add + 2])
+
+        # Moving >= 2 stations away in step_all (e.g. smooth drifted 2+ stations away from verified_s) also warps back
+        st2 = ctrl.get_state("red:801")
+        st2.verified_s_miles = geom.station_s[idx_add]
+        st2.s_miles = geom.station_s[idx_add + 3]  # North/Clybourn (3 stations ahead of Addison)
+        res_warp = ctrl.step_all(0.2, t2 + timedelta(seconds=0.2))["red:801"]
+        self.assertAlmostEqual(ctrl.get_state("red:801").s_miles, geom.station_s[idx_add], places=3)
+        self.assertAlmostEqual(res_warp.offset_from_true_miles, 0.0, places=3)
+        _ = s_nc

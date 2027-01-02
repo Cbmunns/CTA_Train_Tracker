@@ -23,6 +23,7 @@ from engine.cta_data import (
     STATION_BY_ID,
     bearing_degrees,
     haversine_miles,
+    is_one_way_loop_edge,
 )
 from backend.cta_time import chicago_now, ensure_chicago_tz, seconds_between
 
@@ -114,8 +115,12 @@ class CTATrainSimulator:
                 max_edge = max(1, len(seq) - 1)
                 station_idx = int((i * max_edge) / max(1, n_trains)) % max_edge
                 direction = 1 if (i % 2 == 0) else -1
-                if direction == -1 and station_idx == 0:
+                if is_one_way_loop_edge(code, seq[station_idx], seq[station_idx + 1]):
+                    direction = 1
+                elif direction == -1 and station_idx == 0:
                     station_idx = max_edge - 1
+                    if is_one_way_loop_edge(code, seq[station_idx], seq[station_idx + 1]):
+                        direction = 1
 
                 stale_offset = self._rng.randint(icfg.SIM_INIT_STALE_MIN_SEC, icfg.SIM_INIT_STALE_MAX_SEC)
                 rn = str(_RUN_START_BY_LINE[code] + i * 2)
@@ -160,9 +165,19 @@ class CTATrainSimulator:
                     if miles_to_travel >= rem_miles:
                         miles_to_travel -= rem_miles
                         if tr.station_idx + 1 >= n_edges:
-                            # Turn around at terminus
-                            tr.direction = -1
-                            tr.progress = 1.0
+                            # On one-way Loop routes, exit the Loop cleanly onto the outbound
+                            # two-way trunk at the hub rather than reversing into the Loop.
+                            seq = LINE_TRACKS[tr.route_code][tr.segment_index]
+                            hub_id = seq[-1]
+                            hub_idx = seq.index(hub_id)
+                            if hub_idx < len(seq) - 1 and hub_idx > 0:
+                                tr.station_idx = hub_idx - 1
+                                tr.direction = -1
+                                tr.progress = 1.0
+                            else:
+                                # Turn around at outer terminus
+                                tr.direction = -1
+                                tr.progress = 1.0
                         else:
                             tr.station_idx += 1
                             tr.progress = 0.0

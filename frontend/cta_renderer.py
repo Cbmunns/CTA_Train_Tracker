@@ -11,7 +11,11 @@ from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 from config import cta_config as cfg
 from config import cta_internals_config as icfg
 from backend.cta_api import TrainPosition, format_age_timer, format_arrival_countdown, train_key
-from engine.cta_bunching import age_color
+from engine.cta_bunching import (
+    age_color,
+    compute_station_next_trains,
+    format_station_arrivals_card,
+)
 from engine.cta_data import (
     CHICAGO_RIVER_LINES,
     CTA_LINES,
@@ -194,6 +198,8 @@ class MapCanvasRenderer:
         self.viewport = viewport
         self.train_hit_targets: List[Tuple[str, float, float, float, TrainPosition]] = []
         self.station_hit_targets: List[Tuple[str, float, float, float, float, str]] = []
+        self.station_label_hit_targets: List[Tuple[str, float, float, float, float, str]] = []
+        self.dynamic_station_label_hit_targets: List[Tuple[str, float, float, float, float, str]] = []
         self.last_screen_polylines: Dict[str, List[List[Tuple[float, float]]]] = {}
         self.last_station_line_pos: Dict[str, Dict[str, Tuple[float, float]]] = {}
         self.static_visual_boxes: List[Tuple[float, float, float, float]] = []
@@ -232,7 +238,13 @@ class MapCanvasRenderer:
                 best_key = key
         return best_key
 
-    def find_station_at(self, x: float, y: float, pad: float = icfg.STATION_HIT_PAD_PX) -> Optional[str]:
+    def find_station_at(
+        self,
+        x: float,
+        y: float,
+        pad: float = icfg.STATION_HIT_PAD_PX,
+        include_labels: bool = True,
+    ) -> Optional[str]:
         best_sid: Optional[str] = None
         best_d = float("inf")
         for sid, x0, y0, x1, y1, _name in self.station_hit_targets:
@@ -241,7 +253,20 @@ class MapCanvasRenderer:
                 if d < best_d:
                     best_d = d
                     best_sid = sid
-        return best_sid
+        if best_sid is not None or not include_labels:
+            return best_sid
+
+        label_pad = 2.0
+        for targets in (self.dynamic_station_label_hit_targets, self.station_label_hit_targets):
+            for sid, x0, y0, x1, y1, _name in targets:
+                if (x0 - label_pad) <= x <= (x1 + label_pad) and (y0 - label_pad) <= y <= (y1 + label_pad):
+                    d = math.hypot(x - (x0 + x1) * 0.5, y - (y0 + y1) * 0.5)
+                    if d < best_d:
+                        best_d = d
+                        best_sid = sid
+            if best_sid is not None:
+                return best_sid
+        return None
 
     @staticmethod
     def _station_capsule_endpoints(
@@ -278,6 +303,7 @@ class MapCanvasRenderer:
         seg_match_fn: Callable[[TrainPosition], Tuple[int, int, float, float]],
         last_moved_fn: Callable[[str], Optional[datetime]],
         now: datetime,
+        selected_station_id: Optional[str] = None,
         on_hint_change: Optional[Callable[[str], None]] = None,
         force_static: bool = False,
     ) -> None:
@@ -310,10 +336,11 @@ class MapCanvasRenderer:
             selected_train=selected_train,
             selected_train_key=selected_train_key,
             hovered_train_key=hovered_train_key,
+            selected_station_id=selected_station_id,
             hovered_station_id=hovered_station_id,
-            pinned_station_ids=pinned_station_ids,
+            pinned_station_ids=pinned_station_ids if pinned_station_ids is not None else set(),
             smooth_mode=smooth_mode,
-            smooth_results=smooth_results,
+            smooth_results=smooth_results if smooth_results is not None else {},
             show_bunching=show_bunching,
             active_bunched_refs=active_bunched_refs,
             seg_match_fn=seg_match_fn,
@@ -474,8 +501,8 @@ class MapCanvasRenderer:
             )
         return station_inputs, node_boxes
 
-    @staticmethod
-    def _draw_station_labels(c: tk.Canvas, layout: LabelLayoutResult) -> None:
+    def _draw_station_labels(self, c: tk.Canvas, layout: LabelLayoutResult) -> None:
+        self.station_label_hit_targets = []
         for item in layout.items:
             if item.displacement <= cfg.LEADER_MIN_DISP_PX:
                 continue
@@ -489,13 +516,23 @@ class MapCanvasRenderer:
         for item in layout.items:
             if item.angle != 0.0:
                 row = item.rows[0]
-                c.create_text(
+                tid = c.create_text(
                     item.anchor_x, item.anchor_y,
                     text=row.text, anchor=item.tk_anchor, angle=item.angle,
                     fill=row.text_color,
                     font=(cfg.UI_FONT_FAMILY, item.font_size, "bold" if row.bold else "normal"),
                     tags="static",
                 )
+                if row.station_id:
+                    bb = c.bbox(tid)
+                    hit_box = (
+                        (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+                        if bb
+                        else item.box
+                    )
+                    self.station_label_hit_targets.append(
+                        (row.station_id, hit_box[0], hit_box[1], hit_box[2], hit_box[3], row.text)
+                    )
             else:
                 bx0, by0, bx1, by1 = item.box
                 c.create_rectangle(
@@ -505,8 +542,10 @@ class MapCanvasRenderer:
                     width=1 if item.is_multi else 0,
                     tags="static",
                 )
+                single_row = len(item.rows) == 1
                 for row_idx, row in enumerate(item.rows):
-                    row_cy = by0 + 2.0 + row_idx * item.line_h + item.line_h * 0.5
+                    row_y0 = by0 + 2.0 + row_idx * item.line_h
+                    row_cy = row_y0 + item.line_h * 0.5
                     text_x = bx0 + 3.0
                     if item.is_multi:
                         dx = bx0 + 6.0
@@ -524,6 +563,15 @@ class MapCanvasRenderer:
                         font=(cfg.UI_FONT_FAMILY, item.font_size, "bold" if row.bold else "normal"),
                         tags="static",
                     )
+                    if row.station_id:
+                        if single_row:
+                            self.station_label_hit_targets.append(
+                                (row.station_id, bx0, by0, bx1, by1, row.text)
+                            )
+                        else:
+                            self.station_label_hit_targets.append(
+                                (row.station_id, bx0, row_y0, bx1, row_y0 + item.line_h, row.text)
+                            )
 
     def _cache_static_obstacles(
         self,
@@ -611,7 +659,7 @@ class MapCanvasRenderer:
                 shown = layout.total_candidates - layout.hidden_count
                 on_hint_change(f"Showing {shown}/{layout.total_candidates} stops — zoom in for more")
             else:
-                on_hint_change("Hover/click train for details")
+                on_hint_change("Hover/click train or click station")
 
         self._draw_station_labels(c, layout)
         self._cache_static_obstacles(w, h, node_boxes, geo_label_boxes, layout, route_polys)
@@ -853,6 +901,7 @@ class MapCanvasRenderer:
         line_width: int,
     ) -> List[Tuple[float, float, float, float]]:
         dynamic_label_boxes: List[Tuple[float, float, float, float]] = []
+        self.dynamic_station_label_hit_targets = []
         if sta_mode != "Off":
             return dynamic_label_boxes
 
@@ -890,6 +939,10 @@ class MapCanvasRenderer:
                 )
                 c.tag_lower(rect, t_id)
                 dynamic_label_boxes.append((float(rbox[0]), float(rbox[1]), float(rbox[2]), float(rbox[3])))
+                if is_pinned:
+                    self.dynamic_station_label_hit_targets.append(
+                        (sid, float(rbox[0]), float(rbox[1]), float(rbox[2]), float(rbox[3]), sta.name)
+                    )
         return dynamic_label_boxes
 
     def _draw_train_callout(
@@ -978,6 +1031,128 @@ class MapCanvasRenderer:
             bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
             fill=cfg.COLOR_TEXT_PRIMARY, font=(cfg.UI_FONT_FAMILY, 8, "bold"),
             tags=("dynamic", "train_callout_text"),
+        )
+
+    def _draw_station_callout(
+        self,
+        c: tk.Canvas,
+        w: int,
+        h: int,
+        station_id: str,
+        visible_route_set: Set[str],
+        station_line_pos: Dict[str, Dict[str, Tuple[float, float]]],
+        trains: Sequence[TrainPosition],
+        positioned: List[Tuple[TrainPosition, str, float, float, float, float, bool, bool, bool]],
+        overlapping_idxs: Set[int],
+        dynamic_label_boxes: List[Tuple[float, float, float, float]],
+        line_width: int,
+        seg_match_fn: Callable[[TrainPosition], Tuple[int, int, float, float]],
+        now: datetime,
+    ) -> None:
+        sta = STATION_BY_ID.get(station_id)
+        per_line = station_line_pos.get(station_id)
+        if sta is None or not per_line:
+            return
+
+        p_a, p_b, (scx, scy) = self._station_capsule_endpoints(list(per_line.values()))
+        visible_sta_routes = [r for r in sta.lines if r in visible_route_set]
+        accent_color = (
+            CTA_LINES[visible_sta_routes[0]].color
+            if len(visible_sta_routes) == 1 and visible_sta_routes[0] in CTA_LINES
+            else cfg.COLOR_TEXT_PRIMARY
+        )
+        border_color = (
+            cfg.COLOR_YELLOW_TRACK_OUTLINE
+            if len(visible_sta_routes) == 1 and visible_sta_routes[0] == "y"
+            else accent_color
+        )
+
+        # Highlight the clicked station node/capsule clearly on top of static tracks
+        c.create_line(
+            p_a[0], p_a[1], p_b[0], p_b[1],
+            fill=border_color, width=max(16.0, line_width + 10.0),
+            capstyle=tk.ROUND, tags=("dynamic", "station_callout_highlight"),
+        )
+        c.create_line(
+            p_a[0], p_a[1], p_b[0], p_b[1],
+            fill=cfg.COLOR_MAP_BG, width=max(11.0, line_width + 5.0),
+            capstyle=tk.ROUND, tags=("dynamic", "station_callout_highlight"),
+        )
+        c.create_line(
+            p_a[0], p_a[1], p_b[0], p_b[1],
+            fill=cfg.COLOR_TEXT_PRIMARY, width=max(6.0, line_width + 1.0),
+            capstyle=tk.ROUND, tags=("dynamic", "station_callout_highlight"),
+        )
+
+        arrivals = compute_station_next_trains(
+            station_id=station_id,
+            trains=trains,
+            seg_match_fn=seg_match_fn,
+            now=now,
+            visible_route_set=visible_route_set,
+            per_direction=3,
+        )
+        card_txt = format_station_arrivals_card(
+            station_id=station_id,
+            arrivals=arrivals,
+            visible_route_set=visible_route_set,
+        )
+        if not card_txt:
+            return
+
+        card_fnt = self.get_label_font(8, True)
+        lines = card_txt.split("\n")
+        text_w = max(float(card_fnt.measure(ln)) for ln in lines)
+        text_h = float(card_fnt.metrics("linespace")) * len(lines)
+        box_w = text_w + 18.0
+        box_h = text_h + 14.0
+
+        # Avoid covering labels, nodes, ALL visible trains, and same-color track lines
+        # (other-colored lines are intentionally excluded so the popup may cover them).
+        all_train_boxes: List[Tuple[float, float, float, float]] = []
+        for idx_t, (_tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
+            pad_r = (
+                pr_t * cfg.HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t
+            ) + icfg.CALLOUT_TRAIN_OBSTACLE_PAD_PX
+            all_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
+
+        same_color_tracks: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        for r_code in visible_sta_routes:
+            same_color_tracks.extend(self.static_track_segs_by_route.get(r_code, ()))
+
+        obstacles = self.static_visual_boxes + dynamic_label_boxes + all_train_boxes
+        bx0, by0, bx1, by1 = choose_callout_box(
+            anchor_x=scx,
+            anchor_y=scy,
+            box_w=box_w,
+            box_h=box_h,
+            viewport_w=w,
+            viewport_h=h,
+            obstacle_boxes=obstacles,
+            track_segments=same_color_tracks,
+            track_pad=max(
+                icfg.TRACK_CLEARANCE_MIN_PX,
+                line_width * icfg.TRACK_CLEARANCE_LW_MULT + icfg.TRACK_CLEARANCE_OFFSET_PX,
+            ),
+        )[0]
+
+        lx = max(bx0, min(bx1, scx))
+        ly = max(by0, min(by1, scy))
+        if math.hypot(lx - scx, ly - scy) > icfg.CALLOUT_LEADER_MIN_DIST_PX:
+            c.create_line(
+                scx, scy, lx, ly,
+                fill=border_color, width=1.4, dash=(3, 2), tags="dynamic",
+            )
+
+        c.create_rectangle(
+            bx0, by0, bx1, by1,
+            fill=cfg.COLOR_MAP_BG, outline=border_color, width=2.5,
+            tags=("dynamic", "station_callout"),
+        )
+        c.create_text(
+            bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
+            fill=cfg.COLOR_TEXT_PRIMARY, font=(cfg.UI_FONT_FAMILY, 8, "bold"),
+            tags=("dynamic", "station_callout_text"),
         )
 
     @staticmethod
@@ -1077,6 +1252,7 @@ class MapCanvasRenderer:
         selected_train: Optional[TrainPosition],
         selected_train_key: Optional[str],
         hovered_train_key: Optional[str],
+        selected_station_id: Optional[str],
         hovered_station_id: Optional[str],
         pinned_station_ids: Set[str],
         smooth_mode: bool,
@@ -1158,4 +1334,10 @@ class MapCanvasRenderer:
                 c, w, h, callout_target, positioned, overlapping_idxs,
                 dynamic_label_boxes, line_width, smooth_mode, smooth_results,
                 last_moved_fn(train_key(callout_target[0])), now,
+            )
+        elif selected_station_id is not None:
+            self._draw_station_callout(
+                c, w, h, selected_station_id, visible_route_set, station_line_pos,
+                trains, positioned, overlapping_idxs, dynamic_label_boxes,
+                line_width, seg_match_fn, now,
             )

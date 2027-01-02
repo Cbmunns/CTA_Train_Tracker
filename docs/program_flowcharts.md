@@ -8,9 +8,9 @@
 | 2 | Hard Rate Limiter | `backend/cta_rate_limiter.py` | Monotonic `<= 30 tx/min`, atomic UTC `<= 50k tx/day` |
 | 3 | API Client & Simulator | `backend/cta_api.py`, `backend/cta_simulator.py` | Pre-quota checks, sanitized HTTP/sim transport, live-only/finite/dedup parser |
 | 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `infer_track_direction_sign()`, projection |
-| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates, `+0.05 mi` anti-pass |
+| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `>=2` sta warp catch, `5.6 mph/s` accel/decel, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates |
 | 6 | Labels & Callouts | `engine/cta_labels.py` | Progressive zoom tiers, 64 px collision grids, 45° E/W labels, same-color callout avoidance |
-| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select callouts, 8-col auto-sizing sidebar |
+| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer canvas, real-GPS `BunchingTracker`, `MovementTracker`, hover>select train & click station (3+3) callouts, 7-col auto-fitting sidebar |
 
 ---
 
@@ -97,7 +97,7 @@ flowchart TD
     subgraph Sync["sync_trains() (every poll, both Realtime & Smooth)"]
         A1["Match GPS -> verified_s; infer_track_direction_sign(); symmetric +/-0.02 mi _resolve_gate_station()"] --> A2{"Same route/seg/dir within 3.5 mi?"}
         A2 -- "No" --> A3["Init SmoothTrainState (seeded from movement_now / movement_timestamps)"]
-        A2 -- "Yes" --> A4["Update ETA; if moved (>1e-5 deg) & strictly > gate+0.02 mi: clear pushers & advance gate"]
+        A2 -- "Yes" --> A4["Update ETA; if >=2 stations from verified_s: warp to verified_s; else if moved (>1e-5 deg) & strictly > gate+0.02 mi: advance gate"]
     end
 
     subgraph Step["advance_by(dt, now) -> sub-steps <= 0.25s -> step_all()"]
@@ -107,7 +107,7 @@ flowchart TD
         B4 -- "delta > +0.25 mi" --> B5["0.0 mph ('Stopped')"]
         B4 -- "delta < -0.25 mi" --> B6["3x cruise speed (96 mph, 'Catching up')"]
         B4 -- "Within +/-0.25 mi" --> B7["ETA baseline + bidirectional delta trim (12..55 mph; 0.75x past +0.12 mi)"]
-        B5 --> B8["Cap by braking envelope (0.88 safety); ramp <= 2.8 mph/s; trapezoidal ds; return snapshot_results()"]
+        B5 --> B8["Cap by braking envelope (0.88 safety); ramp <= 5.6 mph/s; trapezoidal ds; return snapshot_results()"]
         B6 --> B8
         B7 --> B8
     end
@@ -135,7 +135,7 @@ flowchart TD
         A1["Zero-Tcl make_projector(); rebuild static layer only when viewport/filters/sta_mode change"] --> A2["Static: water/grid, track halos+strokes, Loop chevrons (zoom>=2.8), transfer links, station nodes, labels"]
         A2 --> A3["Dynamic: selected station rings, bunching highlights (below station_node) + pointer arrows (above)"]
         A3 --> A4["Project trains (smooth_results if smooth_mode else GPS); 1.25x dots or 1.5x half-circles + 1.5x G/Y/R moved arrows"]
-        A4 --> A5["Off-mode station pins; hovered_callout or selected_callout -> _draw_train_callout()"]
+        A4 --> A5["Off-mode station pins; hovered/selected train -> _draw_train_callout() else clicked station -> _draw_station_callout() (3+3 trains)"]
     end
 
     subgraph Bunching["BunchingTracker.update() (real GPS only)"]
@@ -143,6 +143,6 @@ flowchart TD
     end
 
     subgraph Sidebar["ActiveTrainsSidebar (skipped when collapsed)"]
-        S1["Filter by line + search, dedup train_key, sort 8 cols (Next Sta, ETA, Due, Age), auto-size cols, tag delayed>stale>aging>fresh"]
+        S1["Filter by line + search, dedup train_key, sort 7 cols (Next Sta, ETA, Age), auto-size cols & launch sash, tag delayed>stale>aging>fresh"]
     end
 ```

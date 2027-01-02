@@ -178,9 +178,9 @@ LABEL_ROTATION_ANGLE_DEG: float = 45.0
 # 4. SMOOTH MODE KINEMATICS (USER-FACING SPEEDS & RULES)
 # =============================================================================
 
-# What:  Linear acceleration / deceleration ramp (mph per second; ~0 -> 28 mph in 10s).
+# What:  Linear acceleration / deceleration ramp (mph per second; ~0 -> 28 mph in 5s).
 # Where: cta_motion.py (SmoothMotionController.step_all, sync_trains).
-MAX_ACCEL_MPH_PER_SEC: float = 2.8
+MAX_ACCEL_MPH_PER_SEC: float = 5.6
 
 # What:  Nominal, maximum catch-up, and minimum ETA-padding cruising speeds (mph).
 # Where: cta_motion.py (SmoothMotionController._compute_target_cruise_mps, step_all, sync_trains).
@@ -189,10 +189,12 @@ MAX_TOP_SPEED_MPH: float = 55.0
 MIN_CRUISE_MPH: float = 12.0
 
 # What:  Hard +/- delta threshold (miles) from current true last location at which Smooth Mode
-#        trains come to a complete stop (> +0.25 mi ahead) or accelerate to 3x speed (< -0.25 mi behind).
-# Where: cta_motion.py (SmoothMotionController._compute_target_cruise_mps, step_all).
+#        trains come to a complete stop (> +0.25 mi ahead) or accelerate to 3x speed (< -0.25 mi behind),
+#        plus station-distance catch (>= 2 stations away) that warps directly to last true location.
+# Where: cta_motion.py (SmoothMotionController._compute_target_cruise_mps, sync_trains, step_all).
 FAR_DELTA_THRESHOLD_MILES: float = 0.25
 FAR_BEHIND_SPEED_MULTIPLIER: float = 3.0
+SMOOTH_WARP_STATIONS_GAP: float = 2.0
 
 # What:  Rule 2 anti-pass lead cap (miles) ahead of a faster-updating chasing train, rolling update
 #        comparison window (seconds), and teleport hard-reset threshold (miles).
@@ -212,18 +214,17 @@ APP_TITLE: str = "Chicago CTA 'L' Active Train Map"
 UI_FONT_FAMILY: str = "Segoe UI"
 TELEMETRY_FONT_FAMILY: str = "Consolas"
 WINDOW_DEFAULT_GEOMETRY: str = "1440x880"
-SIDEBAR_DEFAULT_WIDTH: int = 520
+SIDEBAR_DEFAULT_WIDTH: int = 660
 
 # What:  Active Trains Treeview column headers and default pixel widths.
-# Where: cta_sidebar.py (ActiveTrainsSidebar).
+# Where: frontend/cta_sidebar.py (ActiveTrainsSidebar).
 SIDEBAR_TREE_COLUMNS: Dict[str, Tuple[str, int]] = {
     "run": ("Run", 46),
     "line": ("Line", 50),
-    "dir": ("Direction / Dest", 100),
-    "nearest": ("Nearest Sta", 90),
-    "next_sta": ("Next Sta", 90),
-    "eta": ("ETA", 100),
-    "due": ("Due", 42),
+    "dir": ("Direction / Dest", 110),
+    "nearest": ("Nearest Sta", 100),
+    "next_sta": ("Next Sta", 100),
+    "eta": ("ETA", 120),
     "age": ("Age", 60),
 }
 

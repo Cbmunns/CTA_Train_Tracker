@@ -116,7 +116,7 @@ class CTAMapApp(tk.Tk):
     ) -> None:
         super().__init__()
         self.title(cfg.APP_TITLE)
-        self.geometry(cfg.WINDOW_DEFAULT_GEOMETRY)
+        self._apply_initial_geometry()
         self.minsize(icfg.WINDOW_MIN_WIDTH, icfg.WINDOW_MIN_HEIGHT)
         self.configure(bg=cfg.COLOR_UI_BG)
 
@@ -177,8 +177,11 @@ class CTAMapApp(tk.Tk):
         self.search_var = tk.StringVar(value="")
         self.selected_train_key: Optional[str] = None
         self.hovered_train_key: Optional[str] = None
+        self.selected_station_id: Optional[str] = None
         self.hovered_station_id: Optional[str] = None
         self.pinned_station_ids: Set[str] = set()
+        self._user_adjusted_sash: bool = False
+        self._sash_drag_start_x: Optional[int] = None
 
         # Smooth Mode ETA-guided motion state (zero impact on API rate limiting)
         self.smooth_mode: bool = False
@@ -381,7 +384,9 @@ class CTAMapApp(tk.Tk):
         return tuple(code for code in ALL_ROUTE_CODES if self.visible_lines[code].get())
 
     def _get_cached_seg_match(self, tr: TrainPosition) -> Tuple[int, int, float, float]:
-        cache_k = (tr.route_code, tr.lat, tr.lon, tr.heading, tr.tr_dr, tr.next_station_id)
+        obs_hdg = self.movement_tracker.observed_heading(train_key(tr))
+        obs_key = None if obs_hdg is None else round(obs_hdg, 1)
+        cache_k = (tr.route_code, tr.lat, tr.lon, tr.heading, tr.tr_dr, tr.next_station_id, obs_key)
         seg_match = self._train_seg_cache.get(cache_k)
         if seg_match is None:
             seg_idx, edge_idx, t, aligned_hdg = match_train_to_real_segment(
@@ -390,6 +395,7 @@ class CTAMapApp(tk.Tk):
             dir_sign = infer_track_direction_sign(
                 tr.route_code, seg_idx, edge_idx, aligned_hdg,
                 tr_dr=tr.tr_dr, next_station_id=tr.next_station_id,
+                observed_heading_deg=obs_hdg,
             )
             fwd_brng = get_real_edge_bearing(tr.route_code, seg_idx, edge_idx)
             if fwd_brng is not None:
@@ -504,7 +510,7 @@ class CTAMapApp(tk.Tk):
         self.clear_pins_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.hint_lbl = tk.Label(
-            toolbar, text="Hover/click train for details",
+            toolbar, text="Hover/click train or click station",
             bg=cfg.COLOR_MAP_BG, fg=cfg.COLOR_TEXT_MUTED, font=(cfg.UI_FONT_FAMILY, 8, "italic"),
         )
         self.hint_lbl.pack(side=tk.LEFT, padx=(2, 8))
@@ -573,7 +579,7 @@ class CTAMapApp(tk.Tk):
             highlightthickness=0, cursor="fleur",
         )
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-        build_map_key_bar(self.map_container)
+        self.map_key_bar = build_map_key_bar(self.map_container)
         self.paned.add(self.map_container, minsize=icfg.CANVAS_MIN_WIDTH, stretch="always")
 
         self.sidebar_tab_btn = tk.Button(
@@ -590,9 +596,12 @@ class CTAMapApp(tk.Tk):
             on_search_changed=self._refresh_sidebar,
             on_sort_changed=self._refresh_sidebar,
             on_select_train=self._on_sidebar_train_selected,
+            on_columns_resized=self._auto_fit_sidebar_pane,
         )
         self.sidebar = self.sidebar_panel.frame
         self.paned.add(self.sidebar, minsize=icfg.SIDEBAR_MIN_WIDTH, width=cfg.SIDEBAR_DEFAULT_WIDTH)
+        self.paned.bind("<ButtonPress-1>", self._on_paned_press, add="+")
+        self.paned.bind("<ButtonRelease-1>", self._on_paned_release, add="+")
 
         status_bar = tk.Frame(self, bg=cfg.COLOR_BORDER, height=26)
         status_bar.pack(side=tk.BOTTOM, fill=tk.X)
@@ -613,6 +622,82 @@ class CTAMapApp(tk.Tk):
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<Button-4>", lambda e: self._on_mouse_wheel_linux(e, icfg.ZOOM_WHEEL_LINUX_FACTOR))
         self.canvas.bind("<Button-5>", lambda e: self._on_mouse_wheel_linux(e, 1.0 / icfg.ZOOM_WHEEL_LINUX_FACTOR))
+        self.bind("<Escape>", self._on_escape_key)
+        self.bind("<ButtonPress-1>", self._on_window_click, add="+")
+
+    def _apply_initial_geometry(self) -> None:
+        """Size window cleanly to fit both full map and full sidebar within screen bounds."""
+        try:
+            w_str, h_str = cfg.WINDOW_DEFAULT_GEOMETRY.lower().split("x", 1)
+            req_w, req_h = int(w_str), int(h_str)
+        except (ValueError, AttributeError):
+            req_w, req_h = 1440, 880
+        scr_w = max(icfg.WINDOW_MIN_WIDTH, int(self.winfo_screenwidth()))
+        scr_h = max(icfg.WINDOW_MIN_HEIGHT, int(self.winfo_screenheight()))
+        init_w = max(icfg.WINDOW_MIN_WIDTH, min(req_w, scr_w - 40))
+        init_h = max(icfg.WINDOW_MIN_HEIGHT, min(req_h, scr_h - 80))
+        self.geometry(f"{init_w}x{init_h}")
+
+    def _on_paned_press(self, event: tk.Event) -> None:
+        if len(self.paned.panes()) < 2:
+            self._sash_drag_start_x = None
+            return
+        try:
+            ident = self.paned.identify(event.x, event.y)
+            if ident and "sash" in str(ident):
+                self._sash_drag_start_x = int(self.paned.sash_coord(0)[0])
+            else:
+                self._sash_drag_start_x = None
+        except tk.TclError:
+            self._sash_drag_start_x = None
+
+    def _on_paned_release(self, _event: tk.Event) -> None:
+        if self._sash_drag_start_x is None or len(self.paned.panes()) < 2:
+            return
+        try:
+            cur_x = int(self.paned.sash_coord(0)[0])
+            if abs(cur_x - self._sash_drag_start_x) > 1:
+                self._user_adjusted_sash = True
+        except tk.TclError:
+            pass
+        self._sash_drag_start_x = None
+
+    def _auto_fit_sidebar_pane(self) -> None:
+        """Size the PanedWindow sash so all sidebar columns and full map fit side-by-side."""
+        if (
+            self._closing
+            or self._user_adjusted_sash
+            or not hasattr(self, "sidebar_panel")
+            or not self.sidebar_panel.visible
+            or not self.sidebar_panel.auto_size_columns
+            or len(self.paned.panes()) < 2
+        ):
+            return
+        paned_w = int(self.paned.winfo_width())
+        if paned_w < icfg.CANVAS_MIN_WIDTH + icfg.SIDEBAR_MIN_WIDTH:
+            return
+        needed_sb_w = self.sidebar_panel.required_width()
+        max_sb_w = max(icfg.SIDEBAR_MIN_WIDTH, paned_w - icfg.CANVAS_MIN_WIDTH)
+        target_sb_w = max(icfg.SIDEBAR_MIN_WIDTH, min(needed_sb_w, max_sb_w))
+        target_sash_x = max(icfg.CANVAS_MIN_WIDTH, paned_w - target_sb_w)
+        try:
+            cur_sash_x = int(self.paned.sash_coord(0)[0])
+            if abs(cur_sash_x - target_sash_x) > 2:
+                self.paned.sash_place(0, target_sash_x, 0)
+        except tk.TclError:
+            pass
+
+    def _on_escape_key(self, _event: Optional[tk.Event] = None) -> None:
+        if self.selected_station_id is not None or self.selected_train_key is not None:
+            self.selected_station_id = None
+            self.selected_train_key = None
+            self._redraw_map()
+            self._update_detail_card()
+
+    def _on_window_click(self, event: tk.Event) -> None:
+        if self.selected_station_id is not None and event.widget is not self.canvas:
+            self.selected_station_id = None
+            self._redraw_map()
 
     # ------------------------------------------------------------------
     # Controls, Mode Switching & Bunching Navigation
@@ -629,6 +714,7 @@ class CTAMapApp(tk.Tk):
             now = chicago_now()
             self._refresh_sidebar(now=now)
             self._update_detail_card(now=now)
+            self._auto_fit_sidebar_pane()
         self._redraw_map()
 
     def _update_mode_badge(self) -> None:
@@ -646,6 +732,7 @@ class CTAMapApp(tk.Tk):
         self._in_flight_generation = None
         self.selected_train_key = None
         self.hovered_train_key = None
+        self.selected_station_id = None
         self.trains = []
         self.last_response_ts = None
         self._train_seg_cache.clear()
@@ -883,6 +970,13 @@ class CTAMapApp(tk.Tk):
     # Pan, Zoom & Mouse Interactions
     # ------------------------------------------------------------------
     def _fit_map_to_network(self) -> None:
+        if self._fit_after_id is not None:
+            try:
+                self.after_cancel(self._fit_after_id)
+            except tk.TclError:
+                pass
+            self._fit_after_id = None
+        self._auto_fit_sidebar_pane()
         self.viewport.fit_to_network()
         self._redraw_map()
 
@@ -924,17 +1018,23 @@ class CTAMapApp(tk.Tk):
             hit_train = self.renderer.find_train_at(event.x, event.y)
             if hit_train is not None:
                 self.selected_train_key = hit_train
+                self.selected_station_id = None
                 self.sidebar_panel.sync_selection(hit_train)
             else:
                 self.selected_train_key = None
-                if self.station_label_mode.get() == "Off":
-                    hit_sta = self.renderer.find_station_at(event.x, event.y)
-                    if hit_sta is not None:
+                hit_sta = self.renderer.find_station_at(event.x, event.y)
+                if hit_sta is not None:
+                    self.selected_station_id = (
+                        None if self.selected_station_id == hit_sta else hit_sta
+                    )
+                    if self.station_label_mode.get() == "Off":
                         if hit_sta in self.pinned_station_ids:
                             self.pinned_station_ids.discard(hit_sta)
                         else:
                             self.pinned_station_ids.add(hit_sta)
                         self._update_clear_pins_button()
+                else:
+                    self.selected_station_id = None
             self._redraw_map()
             self._update_detail_card()
         else:
@@ -944,15 +1044,21 @@ class CTAMapApp(tk.Tk):
         if self._drag_state is not None:
             return
         hit_train = self.renderer.find_train_at(event.x, event.y)
-        hit_sta: Optional[str] = None
-        if hit_train is None and self.station_label_mode.get() == "Off":
-            hit_sta = self.renderer.find_station_at(event.x, event.y)
+        any_sta = self.renderer.find_station_at(event.x, event.y) if hit_train is None else None
+        hit_sta: Optional[str] = (
+            self.renderer.find_station_at(event.x, event.y, include_labels=False)
+            if (hit_train is None and self.station_label_mode.get() == "Off")
+            else None
+        )
+
+        interactive = (hit_train is not None) or (any_sta is not None)
+        desired_cursor = "hand2" if interactive else "fleur"
+        if str(self.canvas.cget("cursor")) != desired_cursor:
+            self.canvas.configure(cursor=desired_cursor)
 
         if hit_train != self.hovered_train_key or hit_sta != self.hovered_station_id:
             self.hovered_train_key = hit_train
             self.hovered_station_id = hit_sta
-            interactive = (hit_train is not None) or (hit_sta is not None)
-            self.canvas.configure(cursor="hand2" if interactive else "fleur")
             self._redraw_map()
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
@@ -964,6 +1070,7 @@ class CTAMapApp(tk.Tk):
 
     def _on_sidebar_train_selected(self, key: str) -> None:
         self.selected_train_key = key
+        self.selected_station_id = None
         tr = self._find_train_by_key(key)
         if tr is not None:
             d_lat, d_lon = (
@@ -1115,6 +1222,7 @@ class CTAMapApp(tk.Tk):
                     cur_now,
                     initialize_at_eta=False,
                     movement_now=obs_ts,
+                    observed_headings=self.movement_tracker.observed_headings(),
                 )
                 self._smooth_results = self._motion_ctrl.snapshot_results()
                 mode_word = "Simulated" if self.simulation_mode else "Live"
@@ -1233,6 +1341,7 @@ class CTAMapApp(tk.Tk):
             selected_train=self._find_train_by_key(self.selected_train_key),
             selected_train_key=self.selected_train_key,
             hovered_train_key=self.hovered_train_key,
+            selected_station_id=self.selected_station_id,
             hovered_station_id=self.hovered_station_id,
             pinned_station_ids=self.pinned_station_ids,
             smooth_mode=self.smooth_mode,

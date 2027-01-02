@@ -13,7 +13,7 @@ Zero-dependency Python desktop app (stdlib + `tkinter`) plotting real-time Chica
    python cta_map_app.py
    ```
    Optional flags: `--poll-seconds <N>` (min `2.0s`), `--verbose`, `--log-file <path>` (API keys are always redacted). A UI `Poll` slider also adjusts polling in `1s` steps across `2–10s`.
-3. **Run Tests (54 tests, zero live network calls):**
+3. **Run Tests (59 tests, zero live network calls):**
    ```powershell
    python -W default -m unittest -v test_cta_app.py
    ```
@@ -26,7 +26,7 @@ Zero-dependency Python desktop app (stdlib + `tkinter`) plotting real-time Chica
 | `config/` | **Variables & settings:** `cta_config.py` (user-tweakable), `cta_internals_config.py` (engine/solver constants). Strictly excludes API keys & hard quota mechanics. |
 | `backend/` | **API, quotas, simulator & infra:** `cta_api.py`, `cta_rate_limiter.py` (`<= 30 tx/min`, `<= 50k tx/day`), `cta_simulator.py`, `cta_time.py` (`America/Chicago` PEP 495 DST fallback), `cta_logging.py` (`RedactingFilter` + `RedactingFormatter`). |
 | `engine/` | **Pure Tk-free core engines:** `cta_network.py`, `cta_geometry.py`, `cta_data.py` (facade), `cta_motion.py` (persistent Smooth Mode kinematics + `±0.25 mi` stop/`3×` speed), `cta_bunching.py` (real-GPS bunching + `MovementTracker`), `cta_labels.py` (45° anti-bunching labels & callouts). |
-| `frontend/` | **Tkinter desktop UI:** `cta_map_app.py` (coordinator & `2–10s` Poll slider), `cta_renderer.py` (two-layer canvas), `cta_sidebar.py` (8-col auto-sizing table + `BunchingLogWindow`), `cta_widgets.py` (Map/Sidebar keys). |
+| `frontend/` | **Tkinter desktop UI:** `cta_map_app.py` (coordinator, `2–10s` Poll slider & launch auto-fit sash), `cta_renderer.py` (two-layer canvas + station click 3+3 arrival popup), `cta_sidebar.py` (7-col auto-sizing table + `BunchingLogWindow`), `cta_widgets.py` (Map/Sidebar keys). |
 | `docs/` | `rules_and_definitions.md` (operational rules & invariants) and `program_flowcharts.md` (Mermaid subsystem diagrams). |
 | `tests/` | Synchronized modular `unittest` suite (`tests/test_*.py`). |
 

@@ -7,6 +7,7 @@ creating a Tkinter window.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -17,7 +18,9 @@ from engine.cta_data import (
     CTA_LINES,
     LINE_TRACKS,
     STATION_BY_ID,
+    bearing_degrees,
     get_real_edge_miles,
+    haversine_miles,
     infer_track_direction_sign,
     is_one_way_loop_edge,
 )
@@ -104,35 +107,64 @@ def train_sort_key(
 # Client-Side Lat/Lon Movement Tracker
 # ---------------------------------------------------------------------------
 class MovementTracker:
-    """Tracks the last observation timestamp when each train's GPS coordinates changed."""
+    """Tracks last-moved timestamps and observed GPS motion bearings per train."""
+
+    _MIN_BEARING_DISPLACEMENT_MILES: float = 0.03
 
     def __init__(self) -> None:
         self.records: Dict[str, Tuple[float, float, datetime]] = {}
+        self._bearing_anchors: Dict[str, Tuple[float, float]] = {}
+        self._observed_headings: Dict[str, float] = {}
 
     def clear(self) -> None:
         self.records.clear()
+        self._bearing_anchors.clear()
+        self._observed_headings.clear()
 
     def update(self, trains: Sequence[TrainPosition], obs_ts: datetime) -> None:
-        """Update movement timestamps from fresh poll coordinates and prune dropped trains."""
+        """Update movement timestamps and observed motion bearings from fresh polls."""
         obs_aware = ensure_chicago_tz(obs_ts)
         updated: Dict[str, Tuple[float, float, datetime]] = {}
+        updated_anchors: Dict[str, Tuple[float, float]] = {}
+        updated_headings: Dict[str, float] = {}
         eps = cfg.MOVEMENT_EPS_DEG
+        min_disp = self._MIN_BEARING_DISPLACEMENT_MILES
         for tr in trains:
             key = train_key(tr)
             prev = self.records.get(key)
             if prev is None:
                 updated[key] = (tr.lat, tr.lon, obs_aware)
+                updated_anchors[key] = (tr.lat, tr.lon)
             else:
                 plat, plon, _moved_ts = prev
                 if abs(tr.lat - plat) > eps or abs(tr.lon - plon) > eps:
                     updated[key] = (tr.lat, tr.lon, obs_aware)
                 else:
                     updated[key] = prev
+
+                anc = self._bearing_anchors.get(key, (plat, plon))
+                dist_mi = haversine_miles(anc[0], anc[1], tr.lat, tr.lon)
+                if dist_mi >= min_disp:
+                    updated_headings[key] = bearing_degrees(anc[0], anc[1], tr.lat, tr.lon)
+                    updated_anchors[key] = (tr.lat, tr.lon)
+                else:
+                    updated_anchors[key] = anc
+                    if key in self._observed_headings:
+                        updated_headings[key] = self._observed_headings[key]
         self.records = updated
+        self._bearing_anchors = updated_anchors
+        self._observed_headings = updated_headings
 
     def last_moved_ts(self, key: str) -> Optional[datetime]:
         entry = self.records.get(key)
         return entry[2] if entry is not None else None
+
+    def observed_heading(self, key: str) -> Optional[float]:
+        """Return observed GPS movement bearing (deg) once displacement >= 0.03 mi."""
+        return self._observed_headings.get(key)
+
+    def observed_headings(self) -> Dict[str, float]:
+        return dict(self._observed_headings)
 
     def movement_timestamps(self) -> Dict[str, datetime]:
         return {k: v[2] for k, v in self.records.items()}
@@ -355,3 +387,271 @@ class BunchingTracker:
 
         self.active_edges = new_active
         return newly_triggered
+
+
+# ---------------------------------------------------------------------------
+# Pure Station Click Next-Arrivals Predictor (Up to 3 Trains x 2 Directions)
+# ---------------------------------------------------------------------------
+_STATION_EST_DWELL_SECONDS: float = 25.0
+_STATION_EST_CRUISE_FACTOR: float = 0.78
+
+
+@dataclass(frozen=True)
+class StationArrivalEntry:
+    """One approaching live train projected to arrive at a clicked station."""
+
+    train: TrainPosition
+    direction_bucket: str  # "1" or "5" (CTA Appendix C operational direction)
+    eta_seconds: float
+    is_exact_eta: bool
+    stops_away: int
+    distance_miles: float
+
+
+def _infer_direction_bucket(route_code: str, tr_dr: str, dir_sign: int) -> str:
+    if tr_dr in {"1", "5"}:
+        return tr_dr
+    if route_code in {"org", "pink"}:
+        return "1" if dir_sign >= 0 else "5"
+    return "5" if dir_sign >= 0 else "1"
+
+
+def _distance_along_segment_to_station(
+    route_code: str,
+    seg_idx: int,
+    edge_idx: int,
+    t: float,
+    dir_sign: int,
+    target_station_id: str,
+    dest_station_id: str = "",
+    dest_name: str = "",
+) -> Optional[Tuple[float, int]]:
+    """Return ``(distance_miles, stops_away)`` from a matched train to ``target_station_id`` ahead."""
+    segs = LINE_TRACKS.get(route_code)
+    if not segs or seg_idx < 0 or seg_idx >= len(segs):
+        return None
+    seq = segs[seg_idx]
+    n_edges = len(seq) - 1
+    if edge_idx < 0 or edge_idx >= n_edges:
+        return None
+
+    edge_mi = get_real_edge_miles(route_code, seg_idx, edge_idx) or 0.0
+    at_sta = cfg.AT_STATION_MILES
+
+    if dir_sign >= 0:
+        if seq[edge_idx] == target_station_id and (t * edge_mi) <= at_sta:
+            return (0.0, 0)
+        acc = (1.0 - t) * edge_mi
+        stops = 1
+        for idx in range(edge_idx + 1, len(seq)):
+            if seq[idx] == target_station_id:
+                return (acc, stops)
+            if idx < n_edges:
+                acc += get_real_edge_miles(route_code, seg_idx, idx) or 0.0
+                stops += 1
+        # Green Line southbound branch from seg 0 into Cottage Grove branch (seg 1 at Garfield 40510)
+        if (
+            route_code == "g"
+            and seg_idx == 0
+            and len(segs) > 1
+            and target_station_id in segs[1]
+            and target_station_id != "40510"
+            and (dest_station_id == "40720" or "cottage" in dest_name.lower())
+        ):
+            to_garfield = _distance_along_segment_to_station(
+                route_code, 0, edge_idx, t, +1, "40510"
+            )
+            if to_garfield is not None:
+                from_garfield = _distance_along_segment_to_station(
+                    route_code, 1, 0, 0.0, +1, target_station_id
+                )
+                if from_garfield is not None:
+                    return (to_garfield[0] + from_garfield[0], to_garfield[1] + from_garfield[1])
+        return None
+
+    # dir_sign < 0: moving toward lower station indices
+    if seq[edge_idx + 1] == target_station_id and ((1.0 - t) * edge_mi) <= at_sta:
+        return (0.0, 0)
+    acc = t * edge_mi
+    stops = 1
+    for idx in range(edge_idx, -1, -1):
+        if seq[idx] == target_station_id:
+            return (acc, stops)
+        if idx > 0:
+            acc += get_real_edge_miles(route_code, seg_idx, idx - 1) or 0.0
+            stops += 1
+    # Green Line northbound merge from Cottage Grove branch (seg 1) onto seg 0 at Garfield (40510)
+    if route_code == "g" and seg_idx == 1 and target_station_id in segs[0]:
+        to_garfield = _distance_along_segment_to_station(route_code, 1, edge_idx, t, -1, "40510")
+        garfield_idx = segs[0].index("40510")
+        if to_garfield is not None and garfield_idx > 0:
+            from_garfield = _distance_along_segment_to_station(
+                route_code, 0, garfield_idx - 1, 1.0, -1, target_station_id
+            )
+            if from_garfield is not None:
+                return (to_garfield[0] + from_garfield[0], to_garfield[1] + from_garfield[1])
+    return None
+
+
+def compute_station_next_trains(
+    station_id: str,
+    trains: Sequence[TrainPosition],
+    seg_match_fn: Callable[[TrainPosition], SegMatch],
+    now: datetime,
+    visible_route_set: Optional[Set[str]] = None,
+    per_direction: int = 3,
+) -> Dict[str, List[StationArrivalEntry]]:
+    """Return the next ``per_direction`` (default 3) approaching trains per direction (6 total).
+
+    Uses real-time train positions and official CTA ``arrT`` for immediate next-stop
+    predictions, estimating travel + stop dwell time for trains further upstream.
+    Zero additional API calls are made.
+    """
+    buckets: Dict[str, List[StationArrivalEntry]] = {"1": [], "5": []}
+    if station_id not in STATION_BY_ID:
+        return buckets
+
+    for tr in trains:
+        if visible_route_set is not None and tr.route_code not in visible_route_set:
+            continue
+        segs = LINE_TRACKS.get(tr.route_code)
+        if not segs or not any(station_id in s for s in segs):
+            continue
+
+        seg_idx, edge_idx, t, aligned_hdg = seg_match_fn(tr)
+        dir_sign = infer_track_direction_sign(
+            tr.route_code,
+            seg_idx,
+            edge_idx,
+            aligned_hdg,
+            tr_dr=tr.tr_dr,
+            next_station_id=tr.next_station_id,
+        )
+        dist_info = _distance_along_segment_to_station(
+            tr.route_code,
+            seg_idx,
+            edge_idx,
+            t,
+            dir_sign,
+            station_id,
+            dest_station_id=tr.dest_station_id,
+            dest_name=tr.dest_name,
+        )
+        if dist_info is None:
+            continue
+        dist_miles, stops_away = dist_info
+        dir_bucket = _infer_direction_bucket(tr.route_code, tr.tr_dr, dir_sign)
+
+        if tr.next_station_id == station_id:
+            is_exact = True
+            eta_sec = (
+                max(0.0, seconds_between(tr.arrival_time, now))
+                if tr.arrival_time is not None
+                else 0.0
+            )
+        else:
+            is_exact = False
+            est_mph = cfg.NORMAL_CRUISE_MPH * (
+                icfg.DELAYED_CRUISE_FACTOR if tr.is_delayed else _STATION_EST_CRUISE_FACTOR
+            )
+            dwell = max(0, stops_away - 1) * _STATION_EST_DWELL_SECONDS
+            if tr.arrival_time is not None and tr.next_station_id:
+                next_info = _distance_along_segment_to_station(
+                    tr.route_code,
+                    seg_idx,
+                    edge_idx,
+                    t,
+                    dir_sign,
+                    tr.next_station_id,
+                    dest_station_id=tr.dest_station_id,
+                    dest_name=tr.dest_name,
+                )
+                if next_info is not None and next_info[0] <= dist_miles + 0.02:
+                    base_eta = max(0.0, seconds_between(tr.arrival_time, now))
+                    rem_miles = max(0.0, dist_miles - next_info[0])
+                    eta_sec = base_eta + (rem_miles / est_mph) * 3600.0 + dwell
+                else:
+                    eta_sec = (dist_miles / est_mph) * 3600.0 + dwell
+            else:
+                eta_sec = (dist_miles / est_mph) * 3600.0 + dwell
+
+        buckets[dir_bucket].append(
+            StationArrivalEntry(
+                train=tr,
+                direction_bucket=dir_bucket,
+                eta_seconds=eta_sec,
+                is_exact_eta=is_exact,
+                stops_away=stops_away,
+                distance_miles=dist_miles,
+            )
+        )
+
+    for bucket_key in ("1", "5"):
+        buckets[bucket_key].sort(
+            key=lambda e: (e.eta_seconds, e.distance_miles, e.train.run_number.zfill(4))
+        )
+        buckets[bucket_key] = buckets[bucket_key][:per_direction]
+    return buckets
+
+
+def _format_compact_eta(entry: StationArrivalEntry) -> str:
+    sec = max(0, int(round(entry.eta_seconds)))
+    tr = entry.train
+    if entry.is_exact_eta:
+        if tr.is_approaching or sec <= cfg.DUE_THRESHOLD_SECONDS:
+            base = "Due" if sec <= 0 else f"Due ({sec}s)"
+        elif sec < 60:
+            base = f"{sec}s"
+        else:
+            mins, rem = divmod(sec, 60)
+            base = f"{mins}m {rem:02d}s"
+    else:
+        if sec < 60:
+            base = f"~{sec}s"
+        else:
+            mins = max(1, int(round(sec / 60.0)))
+            base = f"~{mins}m"
+    return f"{base}, Dly" if tr.is_delayed else base
+
+
+def format_station_arrivals_card(
+    station_id: str,
+    arrivals: Dict[str, List[StationArrivalEntry]],
+    visible_route_set: Optional[Set[str]] = None,
+) -> str:
+    """Format compact multi-line station popup text (next 3 trains per direction, 6 total)."""
+    sta = STATION_BY_ID.get(station_id)
+    if sta is None:
+        return ""
+    routes = [
+        r for r in sta.lines
+        if visible_route_set is None or r in visible_route_set
+    ] or list(sta.lines)
+    route_names = " · ".join(CTA_LINES[r].short_name for r in routes if r in CTA_LINES)
+    lines_out: List[str] = [f"{sta.name}  ({route_names})"]
+
+    for bucket_key in ("1", "5"):
+        entries = arrivals.get(bucket_key, [])
+        cardinals: List[str] = []
+        for r in routes:
+            if r in CTA_LINES:
+                lbl = CTA_LINES[r].dir1_label if bucket_key == "1" else CTA_LINES[r].dir5_label
+                if lbl not in cardinals:
+                    cardinals.append(lbl)
+        cardinal_txt = "/".join(cardinals) if cardinals else f"Dir {bucket_key}"
+        dests: List[str] = []
+        for e in entries:
+            if e.train.dest_name and e.train.dest_name not in dests:
+                dests.append(e.train.dest_name)
+        dest_hint = f" (→ {' / '.join(dests[:2])})" if dests else ""
+        lines_out.append(f"▸ {cardinal_txt}{dest_hint}:")
+        if not entries:
+            lines_out.append("  No approaching trains")
+        else:
+            for e in entries:
+                tr = e.train
+                short = CTA_LINES[tr.route_code].short_name if tr.route_code in CTA_LINES else tr.route_code
+                lines_out.append(
+                    f"  {short} #{tr.run_number} → {tr.dest_name}  ·  {_format_compact_eta(e)}"
+                )
+    return "\n".join(lines_out)

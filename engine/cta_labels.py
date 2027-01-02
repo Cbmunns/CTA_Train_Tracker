@@ -59,6 +59,7 @@ class PlacedLabelRow:
     primary_line: str
     text_color: str
     bold: bool
+    station_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -456,6 +457,7 @@ def compute_station_label_layout(
                     primary_line=primary,
                     text_color=readable_label_color(primary) if is_multi else cfg.COLOR_TEXT_LABEL,
                     bold=bold,
+                    station_id=e.station_id,
                 )
             )
 
@@ -714,5 +716,45 @@ def choose_callout_box(
             if total < best_score:
                 best_score = total
                 best_box = cand
+
+    # Fallback: scan a coarse viewport grid sorted nearest-first to catch clear pockets
+    # between radial rays (especially on narrower viewports or with larger station cards).
+    step_x = max(16.0, min(28.0, (max_x0 - margin) / 14.0)) if max_x0 > margin else 24.0
+    step_y = max(16.0, min(28.0, (max_y0 - margin) / 18.0)) if max_y0 > margin else 24.0
+    xs: List[float] = []
+    cx = margin
+    while cx < max_x0 - 1.0:
+        xs.append(cx)
+        cx += step_x
+    xs.append(max_x0)
+    ys: List[float] = []
+    cy = margin
+    while cy < max_y0 - 1.0:
+        ys.append(cy)
+        cy += step_y
+    ys.append(max_y0)
+
+    grid_cands: List[Tuple[float, float, float]] = []
+    half_w = box_w * 0.5
+    half_h = box_h * 0.5
+    for bx0 in xs:
+        for by0 in ys:
+            ckey = (int(round(bx0 * 0.5)), int(round(by0 * 0.5)))
+            if ckey in seen_candidates:
+                continue
+            seen_candidates.add(ckey)
+            d = math.hypot((bx0 + half_w) - anchor_x, (by0 + half_h) - anchor_y)
+            grid_cands.append((d, bx0, by0))
+    grid_cands.sort(key=lambda item: item[0])
+
+    for dist, bx0, by0 in grid_cands:
+        cand = (bx0, by0, bx0 + box_w, by0 + box_h)
+        penalty, is_clear = _score_box(cand)
+        if is_clear:
+            return cand, True
+        total = penalty + dist * icfg.CALLOUT_DIST_WEIGHT
+        if total < best_score:
+            best_score = total
+            best_box = cand
 
     return best_box, False

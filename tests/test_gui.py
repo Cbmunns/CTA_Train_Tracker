@@ -8,8 +8,9 @@ import time
 import unittest
 from typing import List
 
+from config import cta_internals_config as icfg
 from backend.cta_api import FetchResult, parse_positions_response
-from engine.cta_data import LOOP_ONE_WAY_ARROWS, STATION_BY_ID, get_display_latlon
+from engine.cta_data import LINE_TRACKS, LOOP_ONE_WAY_ARROWS, STATION_BY_ID, get_display_latlon
 from engine.cta_labels import MAX_LEADER_REACH_PX, box_overlap_area, segment_intersects_rect
 from frontend.cta_map_app import (
     ARROW_SIZE_SCALE,
@@ -26,6 +27,7 @@ from frontend.cta_map_app import (
     TRAIN_COUNTER_MIN_ZOOM,
     compute_train_radius,
 )
+from frontend.cta_widgets import MAP_KEY_GROUPS, MAP_KEY_ITEMS, pack_key_items_into_rows
 from engine.cta_motion import SmoothMotionResult
 from backend.cta_simulator import CTATrainSimulator
 from backend.cta_time import chicago_now
@@ -107,7 +109,10 @@ class TestCTAGuiInteractions(unittest.TestCase):
             app.trains = parse_positions_response(sim.build_ctatt_json()).trains
             self.assertGreater(len(app.trains), 10)
 
-            for col in ("run", "line", "dir", "nearest", "next_sta", "eta", "due", "age"):
+            self.assertEqual(tuple(app.train_tree["columns"]), ("run", "line", "dir", "nearest", "next_sta", "eta", "age"))
+            self.assertNotIn("due", app.train_tree["columns"])
+
+            for col in ("run", "line", "dir", "nearest", "next_sta", "eta", "age"):
                 app._sort_by_column(col)
                 self.assertEqual(app._sort_column, col)
                 self.assertFalse(app._sort_reverse)
@@ -404,14 +409,14 @@ class TestCTAGuiInteractions(unittest.TestCase):
             self.assertIn("Last Moved (lat/lon):", detail)
             self.assertIn("API Feed (tmst):", detail)
 
-            app._sort_column = "due"
+            app._sort_column = "eta"
             app._sort_reverse = False
             app._refresh_sidebar()
             self.assertEqual(list(app.train_tree.get_children()), ["red:801", "red:805"])
             row_vals = app.train_tree.item("red:801", "values")
+            self.assertEqual(len(row_vals), 7)
             self.assertEqual(row_vals[4], "47th (Red)")
             self.assertIn("Due", row_vals[5])
-            self.assertEqual(row_vals[6], "Due")
             self.assertEqual(app.train_tree.item("red:801", "tags"), ("stale",))
             self.assertEqual(app.train_tree.item("red:805", "tags"), ("fresh",))
 
@@ -688,5 +693,203 @@ class TestCTAGuiInteractions(unittest.TestCase):
             self.assertTrue(sb.auto_size_columns)
             self.assertEqual(str(sb.reset_cols_btn["state"]), "disabled")
             self.assertEqual(int(app.train_tree.column("dir", "width")), w_dir_long)
+        finally:
+            app.destroy()
+
+    def test_station_click_callout_avoidance_dismiss_and_launch_sidebar_autofit(self) -> None:
+        app = CTAMapApp(start_simulated=True)
+        try:
+            app.attributes("-alpha", 0.0)
+            app.geometry("1440x880+0+0")
+            app.update()
+
+            # Launch auto-fit sizes sash so all 7 sidebar columns + full map fit cleanly
+            sim = CTATrainSimulator(seed=17)
+            now = chicago_now()
+            app.trains = parse_positions_response(sim.build_ctatt_json()).trains
+            app._refresh_sidebar(now=now)
+            app._fit_map_to_network()
+            app.update()
+
+            col_total = sum(int(app.train_tree.column(c, "width")) for c in app.train_tree["columns"])
+            self.assertGreaterEqual(app.sidebar.winfo_width(), col_total)
+            self.assertGreaterEqual(app.canvas.winfo_width(), icfg.CANVAS_MIN_WIDTH)
+
+            # Manual sash adjustment is preserved across later refreshes
+            manual_sash_x = 820
+            app._user_adjusted_sash = True
+            app.paned.sash_place(0, manual_sash_x, 0)
+            app.update()
+            app._auto_fit_sidebar_pane()
+            app.update()
+            self.assertAlmostEqual(int(app.paned.sash_coord(0)[0]), manual_sash_x, delta=4)
+
+            # Station click popup shows next 3 trains per direction (6 total), avoids labels, all trains & same-color line
+            red_seq = LINE_TRACKS["red"][0]
+            sox_idx = red_seq.index("40190")
+            trains = []
+            for offset, run in ((1, "801"), (2, "802"), (3, "803"), (4, "804")):
+                st = STATION_BY_ID[red_seq[sox_idx - offset]]
+                trains.append(
+                    make_red_train(
+                        st.lat, st.lon, red_seq[sox_idx - offset + 1],
+                        now, now + timedelta(seconds=25 * offset),
+                        heading=180.0, run_number=run, tr_dr="5", is_app=(offset == 1),
+                    )
+                )
+            for offset, run in ((1, "811"), (2, "812"), (3, "813"), (4, "814")):
+                st = STATION_BY_ID[red_seq[sox_idx + offset]]
+                trains.append(
+                    replace(
+                        make_red_train(
+                            st.lat, st.lon, red_seq[sox_idx + offset - 1],
+                            now, now + timedelta(seconds=20 * offset),
+                            heading=0.0, run_number=run, tr_dr="1", is_app=(offset == 1),
+                        ),
+                        dest_name="Howard",
+                        direction_label="Northbound (Howard)",
+                    )
+                )
+            # Also include a Green Line train nearby to verify ALL trains are avoided
+            g_sta = STATION_BY_ID["41120"]
+            trains.append(
+                replace(
+                    make_red_train(g_sta.lat, g_sta.lon, "40510", now, now + timedelta(seconds=60), heading=180.0, run_number="601", tr_dr="5"),
+                    route_code="g",
+                    line_name="Green Line",
+                    dest_name="Ashland/63rd",
+                )
+            )
+            app.trains = trains
+            app.station_label_mode.set("All")
+            app._fit_map_to_network()
+            app.update()
+
+            sox_hit = next(t for t in app.renderer.station_hit_targets if t[0] == "40190")
+            sx = int(round((sox_hit[1] + sox_hit[3]) * 0.5))
+            sy = int(round((sox_hit[2] + sox_hit[4]) * 0.5))
+
+            class _Ev:
+                def __init__(self, x: int, y: int, widget=None) -> None:
+                    self.x, self.y, self.widget = x, y, widget
+
+            app._on_mouse_down(_Ev(sx, sy))
+            app._on_mouse_up(_Ev(sx, sy))
+            self.assertEqual(app.selected_station_id, "40190")
+
+            c = app.canvas
+            callouts = list(c.find_withtag("station_callout"))
+            self.assertEqual(len(callouts), 1)
+            cb = tuple(float(v) for v in c.coords(callouts[0]))
+            self.assertGreaterEqual(cb[0], 0.0)
+            self.assertGreaterEqual(cb[1], 0.0)
+            self.assertLessEqual(cb[2], c.winfo_width())
+            self.assertLessEqual(cb[3], c.winfo_height())
+
+            for vb in app._static_visual_boxes:
+                self.assertEqual(box_overlap_area(cb, vb), 0.0)
+            for _k, tx, ty, tr_r, _tr in app.renderer.train_hit_targets:
+                tbox = (tx - tr_r, ty - tr_r, tx + tr_r, ty + tr_r)
+                self.assertEqual(box_overlap_area(cb, tbox), 0.0)
+            for p1, p2 in app._static_track_segs_by_route.get("red", ()):
+                self.assertFalse(segment_intersects_rect(p1, p2, cb, pad=3.5))
+
+            txt = c.itemcget(c.find_withtag("station_callout_text")[0], "text")
+            self.assertIn("Sox-35th", txt)
+            self.assertIn("#801", txt)
+            self.assertIn("#803", txt)
+            self.assertNotIn("#804", txt)
+            self.assertIn("#811", txt)
+            self.assertIn("#813", txt)
+            self.assertNotIn("#814", txt)
+
+            # Clicking empty map dismisses popup
+            app._on_mouse_down(_Ev(10, 10))
+            app._on_mouse_up(_Ev(10, 10))
+            self.assertIsNone(app.selected_station_id)
+            self.assertEqual(len(c.find_withtag("station_callout")), 0)
+
+            # Re-open, then dismiss via Escape
+            app._on_mouse_down(_Ev(sx, sy))
+            app._on_mouse_up(_Ev(sx, sy))
+            self.assertEqual(len(c.find_withtag("station_callout")), 1)
+            app._on_escape_key()
+            self.assertIsNone(app.selected_station_id)
+            self.assertEqual(len(c.find_withtag("station_callout")), 0)
+
+            # Re-open, then dismiss by clicking away outside the canvas
+            app._on_mouse_down(_Ev(sx, sy))
+            app._on_mouse_up(_Ev(sx, sy))
+            self.assertEqual(len(c.find_withtag("station_callout")), 1)
+            app._on_window_click(_Ev(5, 5, widget=app.sidebar))
+            self.assertIsNone(app.selected_station_id)
+            self.assertEqual(len(c.find_withtag("station_callout")), 0)
+
+            # Clicking a station's text label (not just its node dot) opens its arrival popup
+            self.assertGreater(len(app.renderer.station_label_hit_targets), 10)
+            lbl_target = next(
+                (t for t in app.renderer.station_label_hit_targets if t[0] == "40190"),
+                app.renderer.station_label_hit_targets[0],
+            )
+            lbl_sid = lbl_target[0]
+            lx = int(round((lbl_target[1] + lbl_target[3]) * 0.5))
+            ly = int(round((lbl_target[2] + lbl_target[4]) * 0.5))
+            # Confirm we are clicking the label itself and it resolves to lbl_sid
+            self.assertEqual(app.renderer.find_station_at(lx, ly), lbl_sid)
+            app._on_mouse_down(_Ev(lx, ly))
+            app._on_mouse_up(_Ev(lx, ly))
+            self.assertEqual(app.selected_station_id, lbl_sid)
+            self.assertEqual(len(c.find_withtag("station_callout")), 1)
+            self.assertIn(STATION_BY_ID[lbl_sid].name, c.itemcget(c.find_withtag("station_callout_text")[0], "text"))
+            app._on_escape_key()
+
+            # Responsive Map Key dynamically adapts order & row shape across narrow, medium, and wide widths
+            key_bar = app.map_key_bar
+            widths = key_bar.item_widths
+            self.assertEqual(len(widths), len(MAP_KEY_ITEMS))
+            self.assertGreater(min(widths), 80)
+
+            layouts = {}
+            for test_w in (420, 680, 1280):
+                key_bar.reflow_for_width(test_w)
+                rows = key_bar.current_rows
+                grouped_rows = key_bar.current_grouped_rows
+                layouts[test_w] = rows
+                flat = [idx for row in rows for idx in row]
+                self.assertEqual(sorted(flat), list(range(len(MAP_KEY_ITEMS))))
+                inner_budget = test_w - 22 - (0 if key_bar.header_on_top else key_bar._title_width)
+                # Every like-kind pair (stations, trains, train rings, station rings) stays paired together
+                # whenever the viewport is wide enough to hold that pair.
+                all_emitted_groups = [grp for row in grouped_rows for grp in row]
+                for expected_grp in MAP_KEY_GROUPS:
+                    grp_w = sum(widths[i] for i in expected_grp) + key_bar._ITEM_GAP_PX * max(0, len(expected_grp) - 1)
+                    if grp_w <= inner_budget:
+                        self.assertIn(expected_grp, all_emitted_groups)
+                for row in grouped_rows:
+                    row_w = sum(
+                        sum(widths[i] for i in grp) + key_bar._ITEM_GAP_PX * max(0, len(grp) - 1)
+                        for grp in row
+                    ) + key_bar._GROUP_GAP_PX * max(0, len(row) - 1)
+                    if len(row) > 1:
+                        self.assertLessEqual(row_w, inner_budget)
+
+            self.assertFalse(key_bar.header_on_top)
+            self.assertGreater(len(layouts[420]), len(layouts[680]))
+            self.assertGreater(len(layouts[680]), len(layouts[1280]))
+
+            # Real pane resize (collapsing sidebar) triggers <Configure> reflow automatically
+            app.update()
+            rows_with_sidebar = len(key_bar.current_rows)
+            app._toggle_sidebar()
+            app.update()
+            rows_full_width = len(key_bar.current_rows)
+            self.assertLess(rows_full_width, rows_with_sidebar)
+            app._toggle_sidebar()
+            app.update()
+
+            # Pure bin-packer reorders shorter items beside wider items to minimize rows
+            packed = pack_key_items_into_rows([120, 180, 210, 110, 190], max_width=340, gap_px=10)
+            self.assertEqual(len(packed), 3)
+            self.assertEqual(sorted(i for r in packed for i in r), [0, 1, 2, 3, 4])
         finally:
             app.destroy()

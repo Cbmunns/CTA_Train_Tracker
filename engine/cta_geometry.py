@@ -641,6 +641,7 @@ def project_train_to_screen_lane(
     route_screen_polylines: Dict[str, List[List[Tuple[float, float]]]],
     geo_to_screen,
     cached_match: Optional[Tuple[int, int, float, float]] = None,
+    dir_sign: Optional[int] = None,
 ) -> Tuple[float, float, float]:
     """Project a train onto its own normalized, offset screen-space track lane."""
     screen_polys = route_screen_polylines.get(route_code, ())
@@ -658,6 +659,18 @@ def project_train_to_screen_lane(
     disp_span = _REAL_TO_DISPLAY_SLICE.get((route_code, best_seg, best_edge))
 
     if disp_span is not None:
+        # Determine travel sign along the display polyline from dir_sign (or best_heading vs real edge).
+        # Using polyline orientation directly avoids 180-deg arrow flips on sharp schematic corners.
+        if dir_sign is not None:
+            edge_dir = 1 if dir_sign >= 0 else -1
+        else:
+            real_fwd = get_real_edge_bearing(route_code, best_seg, best_edge)
+            if real_fwd is not None:
+                diff = abs(((real_fwd - best_heading + 180.0) % 360.0) - 180.0)
+                edge_dir = 1 if diff <= 90.0 else -1
+            else:
+                edge_dir = 1
+
         ia, ib = disp_span
         node_idxs = getattr(disp_poly, "node_indices", None)
         if node_idxs is not None and ib < len(node_idxs):
@@ -684,7 +697,8 @@ def project_train_to_screen_lane(
                     sx = p0[0] + local_t * sdx
                     sy = p0[1] + local_t * sdy
                     scr_brng = (math.degrees(math.atan2(sdx, -sdy)) + 360.0) % 360.0
-                    return sx, sy, _align_heading(scr_brng, best_heading)
+                    oriented = scr_brng if edge_dir >= 0 else (scr_brng + 180.0) % 360.0
+                    return sx, sy, oriented
                 acc += slen
 
     # Fallback: nearest point on the rendered offset screen polyline
@@ -949,10 +963,16 @@ def get_real_edge_miles(route_code: str, seg_idx: int, edge_idx: int) -> Optiona
 
 
 def is_one_way_loop_edge(route_code: str, a_id: str, b_id: str) -> bool:
-    """Return True if ``(a_id, b_id)`` is a one-way elevated Loop edge on ``route_code``."""
-    return route_code in _ONE_WAY_LOOP_ROUTES and (
-        a_id in LOOP_NODE_IDS or b_id in LOOP_NODE_IDS
-    )
+    """Return True if ``(a_id, b_id)`` is a one-way elevated Loop edge on ``route_code``.
+
+    Interior Loop edges (both endpoints in ``LOOP_NODE_IDS``) and dedicated Loop exit
+    legs (``a_id in LOOP_NODE_IDS`` leaving to a hub) are strictly one-way (``+1``).
+    Entry stems (``a_id not in LOOP_NODE_IDS``, e.g. Clinton -> Clark/Lake on Pink or
+    Merchandise Mart -> Washington/Wells on Brown) remain two-way so outbound trains
+    snapping to those shared street corridors still point outbound.
+    """
+    _ = b_id
+    return route_code in _ONE_WAY_LOOP_ROUTES and a_id in LOOP_NODE_IDS
 
 
 def infer_track_direction_sign(
@@ -962,15 +982,18 @@ def infer_track_direction_sign(
     heading_deg: float,
     tr_dr: str = "",
     next_station_id: str = "",
+    observed_heading_deg: Optional[float] = None,
 ) -> int:
     """Return authoritative travel direction (``+1`` or ``-1``) along ``LINE_TRACKS``.
 
     Priority:
-    1. One-way Loop edges (Brown CCW, Orange/Purple/Pink CW) are always ``+1``.
-    2. Official CTA ``tr_dr`` (``"1"`` vs ``"5"``) on all two-way segments —
-       immune to stale/zero headings or 90-degree track curves.
-    3. Unambiguous ``next_station_id`` ahead/behind ``edge_idx``.
-    4. Compass alignment of ``heading_deg`` against the edge's forward bearing.
+    1. One-way Loop interior/exit edges (Brown CCW, Orange/Purple/Pink CW) are ``+1``.
+    2. Observed GPS displacement direction (``observed_heading_deg``) when clearly
+       aligned with the track edge (``<= 60°``) — overrides stale/mislabeled API ``trDr``.
+    3. Official CTA ``tr_dr`` (``"1"`` vs ``"5"``), unless BOTH unambiguous
+       ``next_station_id`` AND a non-zero aligned ``heading_deg`` agree against it.
+    4. Unambiguous ``next_station_id`` ahead/behind ``edge_idx``.
+    5. Compass alignment of ``heading_deg`` against the edge's forward bearing.
     """
     segs = LINE_TRACKS.get(route_code)
     if segs and 0 <= seg_idx < len(segs):
@@ -979,12 +1002,17 @@ def infer_track_direction_sign(
             if is_one_way_loop_edge(route_code, seq[edge_idx], seq[edge_idx + 1]):
                 return 1
 
-    tr_dr_clean = (tr_dr or "").strip()
-    if tr_dr_clean:
-        dr_sign = _TRDR_TO_DIR_SIGN.get(route_code, {}).get(tr_dr_clean)
-        if dr_sign is not None:
-            return dr_sign
+    fwd_brng = get_real_edge_bearing(route_code, seg_idx, edge_idx)
 
+    # 2. Observed real GPS displacement along this track edge overrides stale API trDr.
+    if observed_heading_deg is not None and fwd_brng is not None:
+        obs_diff = abs(((fwd_brng - observed_heading_deg + 180.0) % 360.0) - 180.0)
+        if obs_diff <= 60.0:
+            return 1
+        if obs_diff >= 120.0:
+            return -1
+
+    next_sign: Optional[int] = None
     if next_station_id and segs and 0 <= seg_idx < len(segs):
         seq = segs[seg_idx]
         matches = [i for i, sid in enumerate(seq) if sid == next_station_id]
@@ -992,11 +1020,31 @@ def infer_track_direction_sign(
             all_fwd = all(i > edge_idx for i in matches)
             all_bwd = all(i <= edge_idx for i in matches)
             if all_fwd and not all_bwd:
-                return 1
-            if all_bwd and not all_fwd:
-                return -1
+                next_sign = 1
+            elif all_bwd and not all_fwd:
+                next_sign = -1
 
-    fwd_brng = get_real_edge_bearing(route_code, seg_idx, edge_idx)
+    hdg_sign: Optional[int] = None
+    if fwd_brng is not None and abs(heading_deg) > 1e-6:
+        hdg_diff = abs(((fwd_brng - heading_deg + 180.0) % 360.0) - 180.0)
+        if hdg_diff <= 55.0:
+            hdg_sign = 1
+        elif hdg_diff >= 125.0:
+            hdg_sign = -1
+
+    tr_dr_clean = (tr_dr or "").strip()
+    if tr_dr_clean:
+        dr_sign = _TRDR_TO_DIR_SIGN.get(route_code, {}).get(tr_dr_clean)
+        if dr_sign is not None:
+            # Cross-check against stale/inverted API trDr (common on Pink/Loop turnarounds):
+            # if both nextStaId and a non-zero aligned heading agree against trDr, trust them.
+            if next_sign is not None and hdg_sign is not None and next_sign == hdg_sign and next_sign != dr_sign:
+                return next_sign
+            return dr_sign
+
+    if next_sign is not None:
+        return next_sign
+
     if fwd_brng is None:
         return 1
     diff = abs(((fwd_brng - heading_deg + 180.0) % 360.0) - 180.0)

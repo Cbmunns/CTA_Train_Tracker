@@ -46,6 +46,7 @@ MAX_TOP_SPEED_MPH = cfg.MAX_TOP_SPEED_MPH
 MIN_CRUISE_MPH = cfg.MIN_CRUISE_MPH
 FAR_DELTA_THRESHOLD_MILES = cfg.FAR_DELTA_THRESHOLD_MILES
 FAR_BEHIND_SPEED_MULTIPLIER = cfg.FAR_BEHIND_SPEED_MULTIPLIER
+SMOOTH_WARP_STATIONS_GAP = cfg.SMOOTH_WARP_STATIONS_GAP
 LEAD_PASS_BUFFER_MILES = cfg.LEAD_PASS_BUFFER_MILES
 MOVE_WINDOW_SECONDS = cfg.MOVE_WINDOW_SECONDS
 HARD_RESET_GAP_MILES = cfg.HARD_RESET_GAP_MILES
@@ -92,6 +93,23 @@ class TrackSegmentGeometry:
         brng = self.edge_bearings[edge_idx]
         heading = brng if dir_sign >= 0 else (brng + 180.0) % 360.0
         return edge_idx, t, heading
+
+    def station_position(self, s_miles: float) -> float:
+        """Return continuous station-index coordinate (``edge_idx + t``) along this segment."""
+        n_edges = len(self.station_ids) - 1
+        if n_edges <= 0:
+            return 0.0
+        clamped = max(0.0, min(self.total_miles, s_miles))
+        edge_idx = min(n_edges - 1, max(0, bisect_right(self.station_s, clamped) - 1))
+        s0 = self.station_s[edge_idx]
+        s1 = self.station_s[edge_idx + 1]
+        span = s1 - s0
+        t = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (clamped - s0) / span))
+        return edge_idx + t
+
+    def stations_apart(self, s_a: float, s_b: float) -> float:
+        """Return station-span distance between two arc-length positions on this segment."""
+        return abs(self.station_position(s_a) - self.station_position(s_b))
 
     def find_forward_station_index(
         self,
@@ -195,6 +213,7 @@ def _infer_direction_sign(
     aligned_heading: float,
     next_station_id: str,
     tr_dr: str = "",
+    observed_heading_deg: Optional[float] = None,
 ) -> int:
     """Infer travel direction (+1 or -1) along ``geom`` using shared CTA rules."""
     return infer_track_direction_sign(
@@ -204,6 +223,7 @@ def _infer_direction_sign(
         heading_deg=aligned_heading,
         tr_dr=tr_dr,
         next_station_id=next_station_id,
+        observed_heading_deg=observed_heading_deg,
     )
 
 
@@ -330,6 +350,46 @@ class SmoothMotionController:
         """Return a shallow snapshot copy of the current frame results."""
         return dict(self._results)
 
+    @staticmethod
+    def _warp_state_to_verified(
+        state: SmoothTrainState,
+        verified_s: float,
+        gate_idx: int,
+        gate_s: float,
+        gate_sid: str,
+    ) -> None:
+        """Warp a train directly to its last true location and resync its station gate."""
+        state.s_miles = verified_s
+        state.verified_s_miles = verified_s
+        state.gate_idx = gate_idx
+        state.gate_s_miles = gate_s
+        state.gate_station_id = gate_sid
+        state.active_pushers.clear()
+        state.push_limit_s_miles = None
+
+        rem_to_gate = (gate_s - verified_s) * state.dir_sign
+        if rem_to_gate <= STATION_STOP_EPS_MILES:
+            if rem_to_gate >= -STATION_STOP_EPS_MILES:
+                state.s_miles = gate_s
+            state.speed_mps = 0.0
+            state.holding_at_station_id = gate_sid
+            state.phase = "Holding"
+            state.target_speed_mph = 0.0
+        else:
+            state.holding_at_station_id = None
+            if state.is_delayed or state.is_approaching:
+                state.speed_mps = 0.0
+                state.phase = "Accelerating"
+            else:
+                v_brake_cap = math.sqrt(2.0 * (MAX_ACCEL_MPS2 * _BRAKE_SAFETY_FACTOR) * rem_to_gate)
+                max_warp_mps = min(NORMAL_CRUISE_MPH * _MPH_TO_MPS, v_brake_cap)
+                if state.speed_mps <= 0.0:
+                    state.speed_mps = max_warp_mps * icfg.INIT_SPEED_FRACTION
+                else:
+                    state.speed_mps = min(state.speed_mps, max_warp_mps)
+                state.phase = "Cruising" if state.speed_mps > 0.0 else "Accelerating"
+            state.target_speed_mph = NORMAL_CRUISE_MPH
+
     def sync_trains(
         self,
         trains: Sequence[TrainPosition],
@@ -337,6 +397,7 @@ class SmoothMotionController:
         initialize_at_eta: bool = False,
         movement_timestamps: Optional[Dict[str, datetime]] = None,
         movement_now: Optional[datetime] = None,
+        observed_headings: Optional[Dict[str, float]] = None,
     ) -> None:
         """Ingest a fresh real-time poll (or initialize Smooth Mode).
 
@@ -361,19 +422,25 @@ class SmoothMotionController:
             s0 = geom.station_s[edge_idx]
             s1 = geom.station_s[edge_idx + 1]
             verified_s = s0 + edge_t * (s1 - s0)
+            obs_hdg = observed_headings.get(key) if observed_headings is not None else None
             dir_sign = _infer_direction_sign(
-                geom, edge_idx, aligned_hdg, tr.next_station_id, tr_dr=tr.tr_dr,
+                geom, edge_idx, aligned_hdg, tr.next_station_id,
+                tr_dr=tr.tr_dr, observed_heading_deg=obs_hdg,
             )
             gate_idx, gate_s, gate_sid = _resolve_gate_station(
                 geom, edge_idx, verified_s, dir_sign, tr.next_station_id
             )
 
             existing = self._states.get(key)
-            can_keep = (
+            same_track = (
                 existing is not None
                 and existing.route_code == tr.route_code
                 and existing.seg_idx == seg_idx
                 and existing.dir_sign == dir_sign
+            )
+            can_keep = (
+                same_track
+                and existing is not None
                 and abs(verified_s - existing.s_miles) <= HARD_RESET_GAP_MILES
             )
 
@@ -462,6 +529,11 @@ class SmoothMotionController:
                     if (verified_s - existing.verified_s_miles) * dir_sign > 0.0:
                         existing.verified_s_miles = verified_s
 
+                # Catch: if Smooth position is >= 2 stations away from last true location,
+                # warp the train straight to verified_s and resync its gate.
+                if geom.stations_apart(verified_s, existing.s_miles) >= SMOOTH_WARP_STATIONS_GAP - 1e-6:
+                    self._warp_state_to_verified(existing, verified_s, gate_idx, gate_s, gate_sid)
+                elif moved:
                     # Advance gate ONLY when last-moved location is strictly past the
                     # gate station's +/- AT_STATION_MILES (0.02 mi) zone.
                     verified_strictly_past = (verified_s - existing.gate_s_miles) * dir_sign > AT_STATION_MILES
@@ -695,6 +767,16 @@ class SmoothMotionController:
         for state in self._states.values():
             geom = TRACK_GEOMETRIES.get((state.route_code, state.seg_idx))
             if geom is None:
+                continue
+
+            # Catch: if Smooth position is >= 2 stations away from last true location, warp back.
+            if geom.stations_apart(state.s_miles, state.verified_s_miles) >= SMOOTH_WARP_STATIONS_GAP - 1e-6:
+                v_edge, _vt, _vh = geom.edge_and_t(state.verified_s_miles, state.dir_sign)
+                g_idx, g_s, g_sid = _resolve_gate_station(
+                    geom, v_edge, state.verified_s_miles, state.dir_sign, ""
+                )
+                self._warp_state_to_verified(state, state.verified_s_miles, g_idx, g_s, g_sid)
+                self._store_result(state, geom)
                 continue
 
             eff_gate_s, pusher_speed_mps = ceilings.get(state.key, (state.gate_s_miles, None))

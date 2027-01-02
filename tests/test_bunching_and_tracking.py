@@ -12,8 +12,10 @@ from engine.cta_bunching import (
     MovementTracker,
     age_color,
     classify_train_tag,
+    compute_station_next_trains,
     find_bunched_edges,
     format_edge_label,
+    format_station_arrivals_card,
     format_train_pair_label,
     is_train_due,
     train_sort_key,
@@ -55,9 +57,14 @@ class TestBunchingAndMovementPure(unittest.TestCase):
         tracker.update([tr2], t2)
         self.assertEqual(tracker.last_moved_ts("red:801"), ensure_chicago_tz(t2))
         self.assertIn("12:00:35", tracker.format_last_moved("red:801", t2 + timedelta(seconds=10)))
+        # Moving >= 0.03 mi south (~0.14 mi) records observed Southbearing (~180°)
+        obs_hdg = tracker.observed_heading("red:801")
+        self.assertIsNotNone(obs_hdg)
+        self.assertAlmostEqual(obs_hdg, 180.0, delta=5.0)
 
         tracker.clear()
         self.assertEqual(tracker.records, {})
+        self.assertIsNone(tracker.observed_heading("red:801"))
         self.assertEqual(tracker.format_last_moved("red:801", t2), "N/A")
 
     def test_classification_due_age_color_and_sort_keys(self) -> None:
@@ -168,3 +175,82 @@ class TestBunchingAndMovementPure(unittest.TestCase):
         tracker.reset_counts()
         self.assertEqual(tracker.edge_counts, {})
         self.assertIn(dir_edge, tracker.active_edges)
+
+    def test_station_next_trains_three_per_direction_exact_and_estimated(self) -> None:
+        now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=CHICAGO_TZ)
+        red_seq = LINE_TRACKS["red"][0]
+        sox_idx = red_seq.index("40190")  # Sox-35th
+
+        def seg_match(tr):
+            return match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
+
+        # Build 4 Southbound (trDr="5", north of Sox-35th moving south) + 4 Northbound (trDr="1", south of Sox-35th moving north)
+        trains = []
+        for offset, run in ((1, "801"), (2, "802"), (3, "803"), (4, "804")):
+            st = STATION_BY_ID[red_seq[sox_idx - offset]]
+            next_id = red_seq[sox_idx - offset + 1]
+            trains.append(
+                make_red_train(
+                    st.lat, st.lon, next_id, now, now + timedelta(seconds=25 * offset),
+                    heading=180.0, run_number=run, tr_dr="5", is_app=(offset == 1),
+                )
+            )
+        for offset, run in ((1, "811"), (2, "812"), (3, "813"), (4, "814")):
+            st = STATION_BY_ID[red_seq[sox_idx + offset]]
+            next_id = red_seq[sox_idx + offset - 1]
+            trains.append(
+                replace(
+                    make_red_train(
+                        st.lat, st.lon, next_id, now, now + timedelta(seconds=20 * offset),
+                        heading=0.0, run_number=run, tr_dr="1", is_app=(offset == 1),
+                    ),
+                    dest_name="Howard",
+                    direction_label="Northbound (Howard)",
+                )
+            )
+        # Train already past Sox-35th moving away northbound -> MUST be excluded
+        past_sta = STATION_BY_ID[red_seq[sox_idx - 2]]
+        trains.append(
+            replace(
+                make_red_train(
+                    past_sta.lat, past_sta.lon, red_seq[sox_idx - 3],
+                    now, now + timedelta(seconds=45), heading=0.0, run_number="899", tr_dr="1",
+                ),
+                dest_name="Howard",
+            )
+        )
+
+        arrivals = compute_station_next_trains("40190", trains, seg_match, now, per_direction=3)
+        self.assertEqual([e.train.run_number for e in arrivals["5"]], ["801", "802", "803"])
+        self.assertEqual([e.train.run_number for e in arrivals["1"]], ["811", "812", "813"])
+        self.assertEqual(len(arrivals["1"]) + len(arrivals["5"]), 6)
+
+        # Immediate next stop uses exact CTA arrT; upstream trains use estimates in ascending ETA order
+        self.assertTrue(arrivals["5"][0].is_exact_eta)
+        self.assertFalse(arrivals["5"][1].is_exact_eta)
+        self.assertLess(arrivals["5"][0].eta_seconds, arrivals["5"][1].eta_seconds)
+        self.assertLess(arrivals["5"][1].eta_seconds, arrivals["5"][2].eta_seconds)
+        self.assertTrue(arrivals["1"][0].is_exact_eta)
+        self.assertFalse(arrivals["1"][1].is_exact_eta)
+
+        card = format_station_arrivals_card("40190", arrivals)
+        self.assertIn("Sox-35th", card)
+        self.assertIn("#801", card)
+        self.assertIn("#803", card)
+        self.assertNotIn("#804", card)
+        self.assertIn("#811", card)
+        self.assertIn("#813", card)
+        self.assertNotIn("#814", card)
+        self.assertNotIn("#899", card)
+
+        # Green Line Cottage Grove branch merge at Garfield (40510)
+        king_dr = STATION_BY_ID["41140"]
+        g_nb = replace(
+            make_red_train(king_dr.lat, king_dr.lon, "40510", now, now + timedelta(seconds=60), heading=270.0, run_number="601", tr_dr="1"),
+            route_code="g",
+            line_name="Green Line",
+            dest_name="Harlem/Lake",
+            dest_station_id="40020",
+        )
+        g_arr = compute_station_next_trains("41120", [g_nb], seg_match, now, per_direction=3)  # 35th-Bronzeville-IIT
+        self.assertEqual([e.train.run_number for e in g_arr["1"]], ["601"])

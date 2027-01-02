@@ -20,6 +20,10 @@ from engine.cta_data import (
     compute_corridor_lanes,
     format_direction_label,
     get_display_latlon,
+    get_real_edge_bearing,
+    infer_track_direction_sign,
+    is_one_way_loop_edge,
+    match_train_to_real_segment,
     nearest_station,
     project_train_to_screen_lane,
     readable_label_color,
@@ -349,3 +353,97 @@ class TestGeometryAndLabels(unittest.TestCase):
             ]),
             {0, 1},
         )
+
+    def test_pink_loop_exit_corner_headings_api_trdr_crosscheck_and_sim_loop_direction(self) -> None:
+        import math
+        from engine.cta_geometry import _REAL_TO_DISPLAY_SLICE
+
+        # 1. Pink WB exiting Loop toward Clinton must point West (~270°), NOT East (~90°)
+        seg, edge, _t, hdg = match_train_to_real_segment(41.8857, -87.6375, "pink", 270.0)
+        ds = infer_track_direction_sign("pink", seg, edge, hdg, tr_dr="5", next_station_id="41160")
+        fb = get_real_edge_bearing("pink", seg, edge)
+        arrow_hdg = fb if ds >= 0 else (fb + 180.0) % 360.0
+        self.assertLess(abs(((arrow_hdg - 270.0 + 180.0) % 360.0) - 180.0), 15.0)
+
+        # Brown NB exiting Loop toward Merchandise Mart must point North (~0°), NOT South (~180°)
+        seg_b, edge_b, _tb, hdg_b = match_train_to_real_segment(41.8872, -87.6338, "brn", 0.0)
+        ds_b = infer_track_direction_sign("brn", seg_b, edge_b, hdg_b, tr_dr="1", next_station_id="40460")
+        fb_b = get_real_edge_bearing("brn", seg_b, edge_b)
+        arrow_b = fb_b if ds_b >= 0 else (fb_b + 180.0) % 360.0
+        self.assertLess(abs(((arrow_b - 0.0 + 180.0) % 360.0) - 180.0), 15.0)
+
+        # Pink exit leg (Washington/Wells 40730 -> Clinton 41160) stays one-way +1 even with trDr="5"
+        pink_seq = LINE_TRACKS["pink"][0]
+        exit_edge = len(pink_seq) - 2
+        self.assertTrue(is_one_way_loop_edge("pink", pink_seq[exit_edge], pink_seq[exit_edge + 1]))
+        self.assertEqual(
+            infer_track_direction_sign("pink", 0, exit_edge, 270.0, tr_dr="5", next_station_id="41160"),
+            1,
+        )
+
+        # 2. Stale/inverted API trDr on Pink Line is overridden by observed GPS motion OR (nextStaId + heading)
+        # Edge 4: Central Park (40780) -> Kedzie (41040), forward is East (~90°), Westbound is -1 (~270°)
+        self.assertEqual(
+            infer_track_direction_sign(
+                "pink", 0, 4, 270.0, tr_dr="1", next_station_id="40780", observed_heading_deg=None,
+            ),
+            -1,
+        )
+        self.assertEqual(
+            infer_track_direction_sign(
+                "pink", 0, 4, 0.0, tr_dr="1", next_station_id="", observed_heading_deg=268.0,
+            ),
+            -1,
+        )
+
+        # 3. Sharp schematic bends never flip arrows 180° backwards in project_train_to_screen_lane()
+        def test_proj(lat: float, lon: float) -> tuple[float, float]:
+            return (500.0 + (lon + 87.75) * 3000.0 * 0.745, 500.0 - (lat - 41.88) * 3000.0)
+
+        polys, _, _ = compute_corridor_lanes(ALL_ROUTE_CODES, test_proj, lane_gap_px=6.0, corner_radius_px=12.0)
+        for code, e_idx in (("blue", 16), ("brn", 26), ("g", 18), ("g", 21), ("org", 7), ("org", 15)):
+            dp = polys[code][0]
+            ni = dp.node_indices
+            ia, ib = _REAL_TO_DISPLAY_SLICE[(code, 0, e_idx)]
+            p_start, p_stop = ni[ia], ni[ib] + 1
+            fb_e = get_real_edge_bearing(code, 0, e_idx)
+            # Sample along the edge for both forward (+1) and reverse (-1) travel
+            for d_sign in (1, -1):
+                hdg_dir = fb_e if d_sign >= 0 else (fb_e + 180.0) % 360.0
+                for sample_t in (0.15, 0.5, 0.85):
+                    _sx, _sy, scr_hdg = project_train_to_screen_lane(
+                        0.0, 0.0, code, hdg_dir, polys, test_proj,
+                        cached_match=(0, e_idx, sample_t, hdg_dir),
+                    )
+                    # Find actual sub-segment tangent at sample_t
+                    sub_lens = [
+                        math.hypot(dp[k + 1][0] - dp[k][0], dp[k + 1][1] - dp[k][1])
+                        for k in range(p_start, p_stop - 1)
+                    ]
+                    target_d = sample_t * sum(sub_lens)
+                    acc = 0.0
+                    exp_brng = scr_hdg
+                    for k, sl in enumerate(sub_lens):
+                        if acc + sl >= target_d or k == len(sub_lens) - 1:
+                            p0, p1 = dp[p_start + k], dp[p_start + k + 1]
+                            raw_b = (math.degrees(math.atan2(p1[0] - p0[0], -(p1[1] - p0[1]))) + 360.0) % 360.0
+                            exp_brng = raw_b if d_sign >= 0 else (raw_b + 180.0) % 360.0
+                            break
+                        acc += sl
+                    self.assertLess(
+                        abs(((scr_hdg - exp_brng + 180.0) % 360.0) - 180.0),
+                        1.0,
+                        f"{code} e={e_idx} dir={d_sign} t={sample_t}: got {scr_hdg:.1f}, expected {exp_brng:.1f}",
+                    )
+
+        # 4. Simulator never spawns or reverses trains backwards inside the one-way Loop
+        sim = CTATrainSimulator(seed=42)
+        for _step in range(40):
+            for tr in sim._trains:
+                seq = LINE_TRACKS[tr.route_code][tr.segment_index]
+                if is_one_way_loop_edge(tr.route_code, seq[tr.station_idx], seq[tr.station_idx + 1]):
+                    self.assertEqual(
+                        tr.direction, 1,
+                        f"Sim train {tr.route_code} #{tr.run_number} moving backwards in Loop!",
+                    )
+            sim.advance(30.0)

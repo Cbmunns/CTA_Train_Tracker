@@ -17,7 +17,6 @@ from engine.cta_bunching import (
     classify_train_tag,
     format_edge_label,
     format_train_pair_label,
-    is_train_due,
     train_sort_key,
 )
 from engine.cta_data import CTA_LINES
@@ -26,7 +25,7 @@ from frontend.cta_widgets import build_sidebar_key_table
 
 
 class ActiveTrainsSidebar:
-    """Collapsible right-side panel with 8-column sortable Active Trains table and detail card."""
+    """Collapsible right-side panel with 7-column auto-sizing sortable Active Trains table and detail card."""
 
     def __init__(
         self,
@@ -35,11 +34,13 @@ class ActiveTrainsSidebar:
         on_search_changed: Callable[[], None],
         on_sort_changed: Callable[[], None],
         on_select_train: Callable[[str], None],
+        on_columns_resized: Optional[Callable[[], None]] = None,
     ) -> None:
         self.frame = tk.Frame(parent, bg=cfg.COLOR_UI_BG, width=cfg.SIDEBAR_DEFAULT_WIDTH)
         self.search_var = search_var
         self._on_sort_changed = on_sort_changed
         self._on_select_train = on_select_train
+        self._on_columns_resized = on_columns_resized
         self.visible: bool = True
         self.sort_column: str = "line"
         self.sort_reverse: bool = False
@@ -104,7 +105,7 @@ class ActiveTrainsSidebar:
                 col,
                 width=width,
                 minwidth=icfg.SIDEBAR_COL_MIN_WIDTH_PX,
-                anchor=tk.CENTER if col == "due" else tk.W,
+                anchor=tk.W,
                 stretch=False,
             )
         self.update_sort_headings()
@@ -147,7 +148,17 @@ class ActiveTrainsSidebar:
             wraplength=390,
         )
         self.detail_text.pack(fill=tk.X)
+        self.frame.bind("<Configure>", self._on_frame_configure, add="+")
         build_sidebar_key_table(self.frame)
+
+    def _on_frame_configure(self, event: tk.Event) -> None:
+        wrap = max(260, int(event.width) - 42)
+        if int(self.detail_text.cget("wraplength")) != wrap:
+            self.detail_text.configure(wraplength=wrap)
+
+    def required_width(self) -> int:
+        """Return total sidebar pixel width needed to display all columns without clipping."""
+        return sum(self._current_column_widths().values()) + icfg.SIDEBAR_CHROME_PAD_PX
 
     def _resolve_tree_fonts(self) -> Tuple[tkfont.Font, tkfont.Font]:
         style = ttk.Style(self.frame)
@@ -246,10 +257,14 @@ class ActiveTrainsSidebar:
                     if w > max_widths[i]:
                         max_widths[i] = w
 
+        changed = False
         for col, width in zip(cols, max_widths):
             if self._last_auto_widths.get(col) != width:
                 self.train_tree.column(col, width=width)
                 self._last_auto_widths[col] = width
+                changed = True
+        if changed and self._on_columns_resized is not None:
+            self._on_columns_resized()
 
     def _handle_tree_select(self, _event: tk.Event) -> None:
         sel = self.train_tree.selection()
@@ -320,7 +335,6 @@ class ActiveTrainsSidebar:
             seen.add(key)
             arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
             age_txt, age_sec = format_age_timer(last_moved_fn(key), now)
-            due_txt = "Due" if is_train_due(tr, now) else ""
             values = (
                 tr.run_number,
                 CTA_LINES[tr.route_code].short_name,
@@ -328,7 +342,6 @@ class ActiveTrainsSidebar:
                 tr.nearest_station_name,
                 tr.next_station_name,
                 arr_txt,
-                due_txt,
                 age_txt,
             )
             rendered_rows.append(values)
