@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Chicago CTA 'L' Active Train Map</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Full-bleed interactive SVG map canvas -->
+    <main id="map-stage">
+      <svg id="map-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid meet">
+        <defs>
+          <filter id="capsule-shadow" x="-40%" y="-40%" width="180%" height="180%">
+            <feDropShadow dx="0" dy="1.2" stdDeviation="1.4" flood-color="#0f172a" flood-opacity="0.22" />
+          </filter>
+          <filter id="bunch-glow" x="-30%" y="-30%" width="160%" height="160%">
+            <feGaussianBlur stdDeviation="2.2" result="blur" />
+            <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+          </filter>
+        </defs>
+        <g id="viewport">
+          <g id="layer-grid"></g>
+          <g id="layer-water"></g>
+          <g id="layer-geo-labels"></g>
+          <g id="layer-tracks"></g>
+          <g id="layer-bunching"></g>
+          <g id="layer-loop-arrows"></g>
+          <g id="layer-transfers"></g>
+          <g id="layer-station-rings"></g>
+          <g id="layer-stations"></g>
+          <g id="layer-labels"></g>
+          <g id="layer-trains"></g>
+          <g id="layer-bunching-arrows"></g>
+        </g>
+      </svg>
+
+      <!-- Floating glass callout (hover/click train or station 3+3 arrivals) -->
+      <div id="callout" class="glass callout hidden" role="dialog" aria-live="polite"></div>
+
+      <!-- Dock A: Top-Left Dark Frosted Feed & Data Pill -->
+      <header id="dock-feed" class="dock dock-dark" aria-label="Feed and API controls">
+        <div class="dock-row">
+          <div class="brand">
+            <span class="brand-title">CTA 'L'</span>
+            <span id="mode-badge" class="badge badge-sim">SIM</span>
+          </div>
+          <span class="divider-v dark"></span>
+          <button id="btn-mode" class="btn btn-dark-primary" title="Switch Live / Simulation">Live</button>
+          <button id="btn-refresh" class="btn btn-dark" title="Refresh Now">
+            <svg viewBox="0 0 16 16" class="ico"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Refresh
+          </button>
+          <button id="btn-pause" class="btn btn-dark" title="Pause / Resume polling">Pause</button>
+          <span class="divider-v dark"></span>
+          <label class="poll-wrap" title="Polling interval (2–10s, <= 30 tx/min)">
+            <span class="poll-lbl">Poll</span>
+            <input id="poll-slider" type="range" min="2" max="10" step="1" value="10" />
+            <span id="poll-value" class="mono poll-val">10s</span>
+          </label>
+        </div>
+        <div class="dock-row dock-telemetry">
+          <div class="gauge-track" aria-hidden="true">
+            <div id="rate-gauge" class="gauge-fill"></div>
+          </div>
+          <span id="telemetry-text" class="mono telemetry-txt">1m: 0/30 · Day: 0/50,000 · Next 10s</span>
+          <span id="status-dot" class="status-dot"></span>
+          <span id="status-text" class="status-txt">Initializing…</span>
+        </div>
+      </header>
+
+      <!-- Dock B: Left-Edge Vertical Frosted Rail (Lines & Overlays) -->
+      <aside id="dock-layers" class="dock glass dock-rail" aria-label="Line filters and overlays">
+        <div class="rail-title">Lines</div>
+        <div id="line-chips" class="line-chips"></div>
+        <div class="rail-mini-row">
+          <button id="btn-lines-all" class="btn-link">All</button>
+          <button id="btn-lines-none" class="btn-link">None</button>
+        </div>
+        <hr class="rail-sep" />
+        <div class="rail-title">Layers</div>
+        <button id="btn-smooth" class="rail-toggle" title="Toggle Smooth ETA-guided kinematics">Smooth: Off</button>
+        <button id="btn-bunching" class="rail-toggle active-bunch" title="Toggle neon-yellow bunching highlights">Bunch: On</button>
+        <button id="btn-log" class="rail-toggle" title="Open Bunching Event Log">Log <span id="log-count">(0)</span></button>
+        <div class="rail-field">
+          <label for="station-mode" class="rail-sub">Labels</label>
+          <select id="station-mode" class="rail-select">
+            <option value="Auto" selected>Auto</option>
+            <option value="All">All</option>
+            <option value="Off">Off</option>
+          </select>
+        </div>
+        <button id="btn-clear-pins" class="rail-toggle" disabled>Clear Pins</button>
+      </aside>
+
+      <!-- Dock C: Bottom-Left Floating Camera Pill + Map Key Pill -->
+      <div id="dock-bottom" class="dock-bottom">
+        <div class="dock glass camera-pill" aria-label="Map navigation">
+          <button id="btn-zoom-in" class="btn-icon" title="Zoom in">+</button>
+          <button id="btn-zoom-out" class="btn-icon" title="Zoom out">−</button>
+          <span class="divider-v"></span>
+          <button id="btn-loop" class="btn-cam">Loop</button>
+          <button id="btn-fit" class="btn-cam">Fit</button>
+        </div>
+        <div class="dock glass key-pill" aria-label="Map Key">
+          <span class="key-heading">KEY</span>
+          <span class="key-item"><svg viewBox="0 0 20 14" class="key-ico"><line x1="1" y1="7" x2="19" y2="7" stroke="#00A1DE" stroke-width="3"/><circle cx="10" cy="7" r="3.4" fill="#fff" stroke="#00A1DE" stroke-width="1.5"/></svg>Stop</span>
+          <span class="key-item"><svg viewBox="0 0 20 14" class="key-ico"><line x1="5" y1="7" x2="15" y2="7" stroke="#0f172a" stroke-width="8.5" stroke-linecap="round"/><line x1="5" y1="7" x2="15" y2="7" stroke="#fff" stroke-width="5.4" stroke-linecap="round"/></svg>Transfer</span>
+          <span class="key-sep"></span>
+          <span class="key-item"><svg viewBox="0 0 22 14" class="key-ico"><rect x="1.5" y="2.5" width="15" height="9" rx="4.5" fill="#C60C30" stroke="#fff" stroke-width="1.2"/><polygon points="21,7 15,3.4 15,10.6" fill="#15803D" stroke="#fff" stroke-width="0.8"/></svg>Railcar</span>
+          <span class="key-item"><svg viewBox="0 0 22 14" class="key-ico"><rect x="1" y="2" width="20" height="10" rx="5" fill="#009B3A" stroke="#fff" stroke-width="1.2"/><rect x="4.5" y="3.5" width="13" height="7" rx="3" fill="#0f172a"/><text x="11" y="9.4" font-size="6.4" font-weight="700" fill="#fff" text-anchor="middle" font-family="Inter,Segoe UI,sans-serif">14</text></svg>Age (s)</span>
+          <span class="key-sep"></span>
+          <span class="key-item"><svg viewBox="0 0 18 14" class="key-ico"><rect x="1.5" y="1.8" width="15" height="10.4" rx="5" fill="none" stroke="#7E22CE" stroke-width="2"/><rect x="4.5" y="4.2" width="9" height="5.6" rx="2.8" fill="#64748B"/></svg>Delayed</span>
+          <span class="key-item"><svg viewBox="0 0 18 14" class="key-ico"><rect x="1.5" y="1.8" width="15" height="10.4" rx="5" fill="none" stroke="#D97706" stroke-width="1.8" stroke-dasharray="3,2"/><rect x="4.5" y="4.2" width="9" height="5.6" rx="2.8" fill="#64748B"/></svg>Hold</span>
+          <span class="key-sep"></span>
+          <span class="key-item"><svg viewBox="0 0 20 14" class="key-ico"><line x1="1" y1="8.2" x2="19" y2="8.2" stroke="#0f172a" stroke-width="8.5" stroke-linecap="round"/><line x1="1" y1="8.2" x2="19" y2="8.2" stroke="#EFFF00" stroke-width="6.5" stroke-linecap="round"/><line x1="1" y1="8.2" x2="19" y2="8.2" stroke="#C60C30" stroke-width="2.4" stroke-linecap="round"/></svg>Bunch</span>
+        </div>
+      </div>
+
+      <!-- Collapse/Expand toggle tab anchored to drawer -->
+      <button id="btn-toggle-drawer" class="glass drawer-tab" title="Collapse/expand trains panel">›</button>
+    </main>
+
+    <!-- Right Floating Frosted-White Pro Analytics Drawer (Option 5) -->
+    <aside id="drawer" class="glass drawer" aria-label="Active Trains panel">
+      <div class="drawer-head">
+        <div class="drawer-title-wrap">
+          <h1 class="drawer-title">Active Trains</h1>
+          <span id="active-count-pill" class="count-pill">0</span>
+        </div>
+        <div class="search-wrap">
+          <svg viewBox="0 0 16 16" class="search-ico"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <input id="search-input" type="search" placeholder="Filter run, line, station…" />
+        </div>
+      </div>
+
+      <!-- 4-Tile KPI Summary Strip -->
+      <section class="kpi-strip" aria-label="Fleet KPIs">
+        <div class="kpi-card">
+          <div class="kpi-bar" style="background:#0F172A"></div>
+          <div class="kpi-num" id="kpi-active">0</div>
+          <div class="kpi-lbl">Active</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-bar" style="background:#15803D"></div>
+          <div class="kpi-num kpi-green" id="kpi-due">0</div>
+          <div class="kpi-lbl">Due ≤30s</div>
+        </div>
+        <div class="kpi-card" id="kpi-bunch-card">
+          <div class="kpi-bar" style="background:#EFFF00"></div>
+          <div class="kpi-num" id="kpi-bunch">0</div>
+          <div class="kpi-lbl">Bunching</div>
+        </div>
+        <div class="kpi-card" id="kpi-delay-card">
+          <div class="kpi-bar" style="background:#7E22CE"></div>
+          <div class="kpi-num kpi-purple" id="kpi-delay">0</div>
+          <div class="kpi-lbl">Delayed</div>
+        </div>
+      </section>
+
+      <!-- Clean Left-Accented Data Grid -->
+      <div class="table-wrap">
+        <table id="trains-table">
+          <thead>
+            <tr>
+              <th data-col="run">Run</th>
+              <th data-col="line" class="sorted-asc">Line</th>
+              <th data-col="dir">Direction</th>
+              <th data-col="nearest">Nearest</th>
+              <th data-col="next">Next</th>
+              <th data-col="eta">ETA</th>
+              <th data-col="age">Age</th>
+            </tr>
+          </thead>
+          <tbody id="trains-tbody"></tbody>
+        </table>
+      </div>
+
+      <!-- Selected Train Details Glass Sub-Card -->
+      <section class="detail-card" aria-label="Selected train details">
+        <div class="sub-card-title">Selected Train Details</div>
+        <div id="detail-body" class="detail-body">Click any railcar on the map or row above to inspect.</div>
+      </section>
+
+      <!-- Compact Inline Status Key -->
+      <footer class="drawer-legend">
+        <span class="leg-item"><i style="background:#15803D"></i>Fresh &lt;45s</span>
+        <span class="leg-item"><i style="background:#CA8A04"></i>Aging 45–89s</span>
+        <span class="leg-item"><i style="background:#DC2626"></i>Stale ≥90s</span>
+        <span class="leg-item"><i style="background:#7E22CE"></i>Delayed</span>
+      </footer>
+    </aside>
+  </div>
+
+  <!-- Bunching Log Modal -->
+  <div id="bunch-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Bunching Event Log">
+    <div class="glass modal-card">
+      <div class="modal-head">
+        <h2>Bunching Event Log <span class="muted">(Real GPS)</span></h2>
+        <div class="modal-actions">
+          <button id="btn-reset-bunch" class="btn btn-light">Reset Counts</button>
+          <button id="btn-close-bunch" class="btn-icon">×</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="modal-sec-title">Directed Edges</div>
+        <div id="bunch-edges-list" class="modal-list"></div>
+        <div class="modal-sec-title" style="margin-top:12px">Train Pairs (Forward ↔ Rear)</div>
+        <div id="bunch-pairs-list" class="modal-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
