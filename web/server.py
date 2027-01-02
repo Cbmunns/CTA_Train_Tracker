@@ -660,7 +660,7 @@ class CTAWebState:
                     self.smooth_results = self.motion_ctrl.advance_by(dt, now)
                 else:
                     self.last_anim_mono = now_mono
-                sleep_s = 0.06 if self.smooth_mode else 0.25
+                sleep_s = 0.016 if self.smooth_mode else 0.25
             if should_fetch:
                 self._trigger_fetch()
             self._stop_event.wait(sleep_s)

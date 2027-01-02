@@ -246,6 +246,7 @@
       SCENE = payload.scene;
       if (myStateSeq >= stateSeq && payload.state) {
         STATE = payload.state;
+        syncAnimTargets(true);
       }
       svg.setAttribute("viewBox", `0 0 ${SCENE.w} ${SCENE.h}`);
       renderScene();
@@ -593,7 +594,11 @@
       const isSel = tr.key === selectedTrainKey;
       const isHov = tr.key === hoveredTrainKey;
       const isOv = overlapSet.has(tr.key);
-      const rad = (tr.heading - 90) * Math.PI / 180;
+      const anim = (STATE.smooth_mode && _animMap.get(tr.key)) || null;
+      const bx = anim ? anim.x : tr.x;
+      const by = anim ? anim.y : tr.y;
+      const bhdg = anim ? anim.hdg : tr.heading;
+      const rad = (bhdg - 90) * Math.PI / 180;
       const cosR = Math.cos(rad), sinR = Math.sin(rad);
       const rightX = -sinR, rightY = cosR;
 
@@ -601,11 +606,12 @@
       const L = (isOv ? carLen * 0.86 : carLen) * scaleBoost;
       const W = (isOv ? carWid * 0.88 : carWid) * scaleBoost;
       const off = isOv ? (W * 0.50) : 0;
-      const cx = tr.x + rightX * off;
-      const cy = tr.y + rightY * off;
+      const ox = rightX * off, oy = rightY * off;
+      const cx = bx + ox;
+      const cy = by + oy;
 
-      const g = el("g", { class: "train-g", "data-key": tr.key }, gT);
-      const rotG = el("g", { transform: `translate(${cx.toFixed(2)} ${cy.toFixed(2)}) rotate(${(tr.heading - 90).toFixed(1)})` }, g);
+      const g = el("g", { class: "train-g", "data-key": tr.key, "data-ox": ox.toFixed(2), "data-oy": oy.toFixed(2) }, gT);
+      const rotG = el("g", { transform: `translate(${cx.toFixed(2)} ${cy.toFixed(2)}) rotate(${(bhdg - 90).toFixed(1)})` }, g);
 
       // Status outer ring (solid purple Delayed, dashed amber Holding, crisp Selected)
       if (isSel || isHov) {
@@ -638,6 +644,8 @@
         const label = tr.age_sec < 1000 ? `${tr.age_sec}s` : `${Math.floor(tr.age_sec / 60)}m`;
         const fs = 8.4 * scaleBoost;
         const bodyShift = -(winW + winPadRight) * 0.48;
+        g.setAttribute("data-tshift", bodyShift.toFixed(2));
+        g.setAttribute("data-tfs", fs.toFixed(1));
         const tt = el("text", {
           x: (cx + cosR * bodyShift).toFixed(2),
           y: (cy + sinR * bodyShift + fs * 0.34).toFixed(2),
@@ -680,7 +688,94 @@
     return degs.map((d) => [Math.cos((d * Math.PI) / 180), Math.sin((d * Math.PI) / 180)]);
   })();
   const _CALLOUT_GAPS = [20, 34, 52, 74, 98, 128, 164];
-  let _calloutState = null; // { sx, sy, routes, accent, box }
+  let _calloutState = null; // { targetId, sx, sy, routes, accent, box: [x0,y0,x1,y1] }
+  let _animMap = new Map(); // key -> { px, py, phdg, tx, ty, thdg, x, y, hdg, route, t0, dur, winShift }
+  let _rafId = null;
+  let _lastSmoothTick = 0;
+
+  function shortestAngleDelta(a, b) {
+    return ((b - a + 540) % 360) - 180;
+  }
+
+  function syncAnimTargets(snapNow = false) {
+    if (!STATE) return;
+    const now = performance.now();
+    const measured = _lastSmoothTick > 0 ? Math.max(38, Math.min(180, now - _lastSmoothTick)) : 60;
+    _lastSmoothTick = now;
+    const dur = (STATE.smooth_mode && !snapNow) ? measured * 1.15 : 1;
+    const nextKeys = new Set();
+    for (const tr of STATE.trains) {
+      nextKeys.add(tr.key);
+      const prev = _animMap.get(tr.key);
+      if (!prev || snapNow || !STATE.smooth_mode || Math.hypot(tr.x - prev.x, tr.y - prev.y) > 75) {
+        _animMap.set(tr.key, {
+          px: tr.x, py: tr.y, phdg: tr.heading,
+          tx: tr.x, ty: tr.y, thdg: tr.heading,
+          x: tr.x, y: tr.y, hdg: tr.heading,
+          t0: now, dur: 1, winShift: 0,
+        });
+      } else {
+        prev.px = prev.x; prev.py = prev.y; prev.phdg = prev.hdg;
+        prev.tx = tr.x; prev.ty = tr.y; prev.thdg = tr.heading;
+        prev.t0 = now; prev.dur = dur;
+      }
+    }
+    for (const k of _animMap.keys()) {
+      if (!nextKeys.has(k)) _animMap.delete(k);
+    }
+    ensureAnimLoop();
+  }
+
+  function applyAnimPositionsToDom() {
+    if (!STATE || !SCENE || !STATE.smooth_mode) return;
+    const now = performance.now();
+    const activeCalloutKey = hoveredTrainKey || selectedTrainKey;
+    const gT = $("layer-trains");
+    const groups = gT.children;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      const key = g.getAttribute("data-key");
+      const a = _animMap.get(key);
+      if (!a) continue;
+      const u = Math.min(1, (now - a.t0) / Math.max(1, a.dur));
+      const x = a.px + (a.tx - a.px) * u;
+      const y = a.py + (a.ty - a.py) * u;
+      const hdg = a.phdg + shortestAngleDelta(a.phdg, a.thdg) * u;
+      a.x = x; a.y = y; a.hdg = hdg;
+      const ox = Number(g.getAttribute("data-ox") || 0);
+      const oy = Number(g.getAttribute("data-oy") || 0);
+      const cx = x + ox, cy = y + oy;
+      const rotG = g.firstElementChild;
+      if (rotG) rotG.setAttribute("transform", `translate(${cx.toFixed(2)} ${cy.toFixed(2)}) rotate(${(hdg - 90).toFixed(1)})`);
+      const txt = g.lastElementChild;
+      if (txt && txt.tagName === "text") {
+        const shift = Number(g.getAttribute("data-tshift") || 0);
+        const fs = Number(g.getAttribute("data-tfs") || 8.4);
+        const rad = ((hdg - 90) * Math.PI) / 180;
+        txt.setAttribute("x", (cx + Math.cos(rad) * shift).toFixed(2));
+        txt.setAttribute("y", (cy + Math.sin(rad) * shift + fs * 0.34).toFixed(2));
+      }
+      if (key === activeCalloutKey && _calloutState && _calloutState.targetId === `train:${key}`) {
+        _calloutState.sx = cx;
+        _calloutState.sy = cy;
+        const [bx0, by0, bx1, by1] = _calloutState.box;
+        drawCalloutLeader(cx, cy, bx0, by0, bx1 - bx0, by1 - by0, _calloutState.accent);
+      }
+    }
+  }
+
+  function ensureAnimLoop() {
+    if (_rafId !== null) return;
+    const step = () => {
+      if (!STATE || !STATE.smooth_mode || drag) {
+        _rafId = null;
+        return;
+      }
+      applyAnimPositionsToDom();
+      _rafId = requestAnimationFrame(step);
+    };
+    _rafId = requestAnimationFrame(step);
+  }
 
   function segmentIntersectsRect(x1, y1, x2, y2, rx0, ry0, rx1, ry1, pad) {
     const ax0 = rx0 - pad, ay0 = ry0 - pad, ax1 = rx1 + pad, ay1 = ry1 + pad;
@@ -850,15 +945,67 @@
     el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: accent || "#64748b", "stroke-width": 1.4, "stroke-dasharray": "3,2.5", "stroke-linecap": "round" }, gL);
   }
 
-  function positionCallout(sx, sy, targetRoutes = [], accent = "#64748b") {
+  function isBoxStillValid(box, sx, sy, targetRoutes) {
+    const [bx0, by0, bx1, by1] = box;
+    const stage = $("map-stage").getBoundingClientRect();
+    const drawerEl = $("drawer");
+    const minX = 128;
+    const maxRight = drawerEl.classList.contains("collapsed") ? stage.width - 14 : (drawerEl.getBoundingClientRect().left - stage.left - 12);
+    if (bx0 < minX || bx1 > maxRight || by0 < 68 || by1 > stage.height - 60) return false;
+
+    // Keep box stationary while anchor stays within a comfortable leash (10..185px) and doesn't enter the box
+    const cx = Math.max(bx0, Math.min(bx1, sx));
+    const cy = Math.max(by0, Math.min(by1, sy));
+    const edgeDist = Math.hypot(cx - sx, cy - sy);
+    if (edgeDist < 10 || edgeDist > 185) return false;
+
+    const routeSet = new Set(targetRoutes || []);
+    if (STATE && SCENE) {
+      for (const t of STATE.trains) {
+        if (!visibleLines.has(t.route) || !routeSet.has(t.route)) continue;
+        if (t.x + 20 > bx0 && t.x - 20 < bx1 && t.y + 16 > by0 && t.y - 16 < by1) return false;
+      }
+      const trackPad = Math.max(5, SCENE.line_width * 0.8 + 3);
+      for (const code of routeSet) {
+        const polys = SCENE.tracks && SCENE.tracks[code];
+        if (!polys) continue;
+        for (const pts of polys) {
+          for (let i = 0; i < pts.length - 1; i++) {
+            const p0 = pts[i], p1 = pts[i + 1];
+            if (segmentIntersectsRect(p0[0], p0[1], p1[0], p1[1], bx0, by0, bx1, by1, trackPad)) return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  function positionCallout(sx, sy, targetRoutes = [], accent = "#64748b", targetId = "") {
     callout.classList.remove("hidden");
-    const cw = callout.offsetWidth || 240;
+    const cw = callout.offsetWidth || 256;
     const ch = callout.offsetHeight || 130;
-    const placed = chooseClearBox(sx, sy, cw, ch, targetRoutes, 26);
+
+    // Stickiness: keep the open box completely stationary while the train glides smoothly,
+    // only moving it if the target changed, went out of leash, or a same-color track/train entered it.
+    if (
+      _calloutState &&
+      targetId &&
+      _calloutState.targetId === targetId &&
+      isBoxStillValid(_calloutState.box, sx, sy, targetRoutes)
+    ) {
+      const [bx0, by0] = _calloutState.box;
+      _calloutState.sx = sx;
+      _calloutState.sy = sy;
+      _calloutState.box = [bx0, by0, bx0 + cw, by0 + ch];
+      drawCalloutLeader(sx, sy, bx0, by0, cw, ch, accent);
+      return;
+    }
+
+    const placed = chooseClearBox(sx, sy, cw, ch, targetRoutes, 22);
     callout.style.left = `${placed.x.toFixed(1)}px`;
     callout.style.top = `${placed.y.toFixed(1)}px`;
     drawCalloutLeader(sx, sy, placed.x, placed.y, cw, ch, accent);
-    _calloutState = { sx, sy, routes: targetRoutes, accent, box: [placed.x, placed.y, placed.x + cw, placed.y + ch] };
+    _calloutState = { targetId, sx, sy, routes: targetRoutes, accent, box: [placed.x, placed.y, placed.x + cw, placed.y + ch] };
   }
 
   function hideCallout() {
@@ -877,26 +1024,26 @@
         const moved = Math.hypot(st.x - sx, st.y - sy) > 2;
         sx = st.x; sy = st.y;
         if (moved) {
-          positionCallout(sx, sy, _calloutState.routes, _calloutState.accent);
+          positionCallout(sx, sy, _calloutState.routes, _calloutState.accent, `station:${selectedStationId}`);
           return;
         }
       }
     }
-    const routeSet = new Set(_calloutState.routes || []);
-    const [bx0, by0, bx1, by1] = _calloutState.box;
-    for (const t of STATE.trains) {
-      if (!visibleLines.has(t.route) || !routeSet.has(t.route)) continue;
-      if (t.x + 22 > bx0 && t.x - 22 < bx1 && t.y + 18 > by0 && t.y - 18 < by1) {
-        positionCallout(sx, sy, _calloutState.routes, _calloutState.accent);
-        return;
-      }
+    if (!isBoxStillValid(_calloutState.box, sx, sy, _calloutState.routes)) {
+      positionCallout(sx, sy, _calloutState.routes, _calloutState.accent, "");
     }
   }
 
   function showTrainCallout(tr) {
+    const anim = (STATE && STATE.smooth_mode && _animMap.get(tr.key)) || null;
+    const ax = anim ? anim.x : tr.x;
+    const ay = anim ? anim.y : tr.y;
     const etaTime = tr.eta_label.split(" (")[0];
+    const smText = tr.smooth
+      ? (tr.smooth.holding_name ? `Hold · ${tr.smooth.holding_name}` : `${tr.smooth.speed_mph.toFixed(1)} mph · ${tr.smooth.phase}`)
+      : "";
     const sm = tr.smooth
-      ? `<div class="muted" style="margin-top:4px;font-size:9.5px">Smooth: ${tr.smooth.holding_name ? `Holding at ${tr.smooth.holding_name}` : `${tr.smooth.speed_mph} mph · ${tr.smooth.phase}`} (${tr.smooth.offset})</div>`
+      ? `<div class="callout-meta muted">Smooth: ${smText} (${tr.smooth.offset})</div>`
       : "";
     callout.style.borderColor = tr.line_color;
     callout.innerHTML = `
@@ -905,14 +1052,14 @@
         <span>Train #${tr.run}</span>
         ${tr.is_delayed ? `<span class="eta-chip delayed">Delayed</span>` : ""}
       </div>
-      <div><b>Dir:</b> ${tr.dir_label}</div>
-      <div><b>Nearest:</b> ${tr.nearest_name} (${tr.nearest_mi} mi)</div>
-      <div><b>Next:</b> ${tr.next_name}</div>
-      <div><b>ETA:</b> <span class="mono">${compactEta(tr)}</span> <span class="muted">(${etaTime})</span></div>
-      <div class="muted" style="font-size:9.5px;margin-top:3px">Moved: ${tr.moved_label} · prdt ${tr.prdt_label}</div>
+      <div class="callout-line"><b>Dir:</b> ${tr.dir_label}</div>
+      <div class="callout-line"><b>Nearest:</b> ${tr.nearest_name} (${tr.nearest_mi.toFixed(2)} mi)</div>
+      <div class="callout-line"><b>Next:</b> ${tr.next_name}</div>
+      <div class="callout-line"><b>ETA:</b> <span class="mono">${compactEta(tr)}</span> <span class="muted">(${etaTime})</span></div>
+      <div class="callout-meta muted">Moved: ${tr.moved_label} · prdt ${tr.prdt_label}</div>
       ${sm}
     `;
-    positionCallout(tr.x, tr.y, [tr.route], tr.line_color);
+    positionCallout(ax, ay, [tr.route], tr.line_color, `train:${tr.key}`);
   }
 
   async function onStationClick(sid) {
@@ -946,7 +1093,7 @@
       return `<div class="callout-dir">▸ ${d.dir}</div>${rows}`;
     }).join("");
     callout.innerHTML = `<div class="callout-head">${data.name} ${badges}</div>${dirs}`;
-    positionCallout(s.x, s.y, data.lines.map((l) => l.code), primaryCol);
+    positionCallout(s.x, s.y, data.lines.map((l) => l.code), primaryCol, `station:${sid}`);
   }
 
   function renderDock() {
@@ -1197,6 +1344,7 @@
       const res = await fetch(`/api/state?${viewQueryString(false)}`, { cache: "no-store" });
       if (res.ok && mySeq === stateSeq && reqSceneSeq === sceneSeq && !drag) {
         STATE = await res.json();
+        syncAnimTargets(false);
         renderAll();
       }
     } catch (_) {
@@ -1210,7 +1358,7 @@
 
   function schedulePoll() {
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(fetchState, (STATE && STATE.smooth_mode) ? 120 : 800);
+    pollTimer = setTimeout(fetchState, (STATE && STATE.smooth_mode) ? 55 : 800);
   }
 
   function bindEvents() {
