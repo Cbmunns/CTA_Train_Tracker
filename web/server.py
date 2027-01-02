@@ -387,15 +387,16 @@ def _compute_screen_scene(
             "leader": item.displacement > cfg.LEADER_MIN_DISP_PX,
         })
 
-    # Lake Michigan extended seamlessly east/north/south so full-bleed right card sits over water
+    # Lake Michigan extended far beyond any zoom/pan edge so no clipped water seam ever appears
     lake_pts = [proj(lat, lon) for lat, lon in LAKE_MICHIGAN_POLYGON]
     max_lx = max(p[0] for p in lake_pts) if lake_pts else w
+    min_ly = min(p[1] for p in lake_pts) if lake_pts else 0
+    max_ly = max(p[1] for p in lake_pts) if lake_pts else h
     ext_lake = []
     for px, py in lake_pts:
-        if px >= max_lx - 1.0:
-            ext_lake.append([round(max(w + 600.0, px + 600.0), 2), round(py, 2)])
-        else:
-            ext_lake.append([round(px, 2), round(py, 2)])
+        nx = max(w + 4000.0, px + 4000.0) if px >= max_lx - 1.0 else px
+        ny = min(-4000.0, py - 4000.0) if py <= min_ly + 1.0 else (max(h + 4000.0, py + 4000.0) if py >= max_ly - 1.0 else py)
+        ext_lake.append([round(nx, 2), round(ny, 2)])
     river_lines = [[[round(proj(lat, lon)[0], 2), round(proj(lat, lon)[1], 2)] for lat, lon in seg] for seg in CHICAGO_RIVER_LINES]
     geo_labels = [
         {"text": t, "x": round(proj(la, lo)[0], 2), "y": round(proj(la, lo)[1], 2), "size": round(sz * 1.25, 1)}
@@ -509,6 +510,12 @@ def build_network_payload() -> Dict[str, Any]:
             "center_lon": round((MAP_LON_MIN + MAP_LON_MAX) * 0.5, 6),
             "loop_lat": cfg.LOOP_FOCUS_LAT, "loop_lon": cfg.LOOP_FOCUS_LON,
             "loop_x": round(loop_fx, 2), "loop_y": round(loop_fy, 2), "loop_zoom": cfg.LOOP_FOCUS_ZOOM,
+            "track_bounds": {
+                "lat_min": round(min(s.lat for s in STATIONS) - 0.032, 5),
+                "lat_max": round(max(s.lat for s in STATIONS) + 0.032, 5),
+                "lon_min": round(min(s.lon for s in STATIONS) - 0.036, 5),
+                "lon_max": round(max(s.lon for s in STATIONS) + 0.036, 5),
+            },
         },
         "route_order": list(ALL_ROUTE_CODES),
         "draw_order": list(icfg.TRACK_DRAW_ORDER),
@@ -786,11 +793,15 @@ class CTAWebState:
         zoom: float,
         visible_routes: Tuple[str, ...],
         sta_mode: str,
+        include_state: bool = False,
     ) -> Dict[str, Any]:
         scene, route_polys, proj = _compute_screen_scene(w, h, c_lat, c_lon, zoom, visible_routes, sta_mode)
         with self._lock:
             self._scene_geom_key = (w, h, round(c_lat, 5), round(c_lon, 5), round(zoom, 3), visible_routes)
             self._scene_geom = (route_polys, proj)
+        if include_state:
+            state = self.build_state_payload((w, h, c_lat, c_lon, zoom, visible_routes))
+            return {"scene": scene, "state": state}
         return scene
 
     def build_state_payload(
@@ -1020,7 +1031,7 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
                 vh = max(200, min(4000, int(float(qs["h"][0]))))
                 vlat = float(qs.get("lat", [str((MAP_LAT_MIN + MAP_LAT_MAX) * 0.5)])[0])
                 vlon = float(qs.get("lon", [str((MAP_LON_MIN + MAP_LON_MAX) * 0.5)])[0])
-                vzoom = max(cfg.ZOOM_MIN, min(cfg.ZOOM_MAX, float(qs.get("zoom", ["1.0"])[0])))
+                vzoom = max(0.9, min(12.0, float(qs.get("zoom", ["1.0"])[0])))
                 raw_r = qs.get("routes", [",".join(ALL_ROUTE_CODES)])[0]
                 vroutes = tuple(r for r in raw_r.split(",") if r in CTA_LINES)
                 return (vw, vh, vlat, vlon, vzoom, vroutes)
@@ -1051,7 +1062,8 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
                 sta_mode = qs.get("sta_mode", ["Auto"])[0]
                 if sta_mode not in ("Auto", "All", "Off"):
                     sta_mode = "Auto"
-                self._send_json(app_state.get_scene_payload(vw, vh, vlat, vlon, vzoom, vroutes, sta_mode))
+                inc_state = qs.get("include_state", ["0"])[0] == "1"
+                self._send_json(app_state.get_scene_payload(vw, vh, vlat, vlon, vzoom, vroutes, sta_mode, include_state=inc_state))
                 return
             if path == "/api/state":
                 self._send_json(app_state.build_state_payload(self._parse_view_params(qs)))

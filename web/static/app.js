@@ -30,8 +30,13 @@
   let pollTimer = null;
   let sceneTimer = null;
   let sceneSeq = 0;
+  let stateSeq = 0;
+  let activeWheelAt = 0;
 
-  // Exact MapViewport camera state (matching main branch)
+  const ZOOM_MIN = 0.95;
+  const ZOOM_MAX = 12.0;
+
+  // Exact MapViewport camera state (matching main branch), bounded to CTA track footprint
   let cam = { lat: 41.8965, lon: -87.755, zoom: 1.0 };
   let drag = null;
 
@@ -70,18 +75,61 @@
     return targetLon + dxPx / lonScale;
   }
 
+  function clampZoom(z) {
+    return Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z));
+  }
+
+  function openCanvasMetrics(w, h) {
+    const dr = $("drawer");
+    const leftEdge = 120;
+    const rightEdge = dr.classList.contains("collapsed") ? w - 16 : Math.max(leftEdge + 260, dr.getBoundingClientRect().left - $("map-stage").getBoundingClientRect().left);
+    const openW = Math.max(200, rightEdge - leftEdge);
+    const openH = Math.max(200, h - 116); // clear top pill & bottom camera/key pills
+    return { leftEdge, rightEdge, openW, openH, openCx: (leftEdge + rightEdge) * 0.5, openCy: (60 + (h - 56)) * 0.5 };
+  }
+
+  function clampCamera(c = cam) {
+    if (!NET || !NET.world.track_bounds) return c;
+    c.zoom = clampZoom(c.zoom);
+    const { w, h } = stageSize();
+    const { openW, openH, openCx, openCy } = openCanvasMetrics(w, h);
+    const { scale, lonScale } = viewportScaleFor(w, h, c.zoom);
+    const b = NET.world.track_bounds;
+
+    // Geographic point currently at center of open left canvas
+    const targetLon = c.lon + (openCx - w * 0.5) / lonScale;
+    const targetLat = c.lat - (openCy - h * 0.5) / scale;
+
+    // Shrink allowed center box by half the visible open canvas so edges never float off into empty space
+    const halfVisLon = Math.max(0, (openW * 0.48) / lonScale);
+    const halfVisLat = Math.max(0, (openH * 0.48) / scale);
+    const minLon = b.lon_min + halfVisLon;
+    const maxLon = b.lon_max - halfVisLon;
+    const minLat = b.lat_min + halfVisLat;
+    const maxLat = b.lat_max - halfVisLat;
+
+    const clLon = minLon <= maxLon ? Math.max(minLon, Math.min(maxLon, targetLon)) : (b.lon_min + b.lon_max) * 0.5;
+    const clLat = minLat <= maxLat ? Math.max(minLat, Math.min(maxLat, targetLat)) : (b.lat_min + b.lat_max) * 0.5;
+
+    c.lon = clLon - (openCx - w * 0.5) / lonScale;
+    c.lat = clLat + (openCy - h * 0.5) / scale;
+    return c;
+  }
+
   function setDefaultCam() {
     const { w, h } = stageSize();
     cam.zoom = 1.0;
     cam.lat = NET.world.center_lat;
     cam.lon = shiftedCenterLon(NET.world.center_lon, w, h, cam.zoom);
+    clampCamera();
   }
 
   function setLoopCam() {
     const { w, h } = stageSize();
-    cam.zoom = NET.world.loop_zoom;
+    cam.zoom = clampZoom(NET.world.loop_zoom);
     cam.lat = NET.world.loop_lat;
     cam.lon = shiftedCenterLon(NET.world.loop_lon, w, h, cam.zoom);
+    clampCamera();
   }
 
   function activeRoutesParam() {
@@ -112,9 +160,10 @@
 
   function applyInstantPreviewTransform() {
     if (!SCENE) return;
-    const tx = (SCENE.lon - cam.lon) * SCENE.scale_lon;
-    const ty = -(SCENE.lat - cam.lat) * SCENE.scale_lat;
     const sz = cam.zoom / SCENE.zoom;
+    // Scale pan delta by sz so screen points track cursor smoothly without rubber-band jumping
+    const tx = (SCENE.lon - cam.lon) * SCENE.scale_lon * sz;
+    const ty = -(SCENE.lat - cam.lat) * SCENE.scale_lat * sz;
     const cx = SCENE.w * 0.5, cy = SCENE.h * 0.5;
     if (Math.abs(sz - 1) < 1e-4) {
       vpGroup.setAttribute("transform", `translate(${tx.toFixed(2)} ${ty.toFixed(2)})`);
@@ -159,25 +208,25 @@
     clearTimeout(sceneTimer);
     const run = async () => {
       if (!NET) return;
+      clampCamera();
       const mySeq = ++sceneSeq;
-      const [sceneRes, stateRes] = await Promise.all([
-        fetch(`/api/scene?${viewQueryString(true)}`, { cache: "no-store" }),
-        fetch(`/api/state?${viewQueryString(false)}`, { cache: "no-store" }),
-      ]);
+      const myStateSeq = ++stateSeq;
+      const res = await fetch(`/api/scene?${viewQueryString(true)}&include_state=1`, { cache: "no-store" });
+      if (mySeq !== sceneSeq || !res.ok) return;
+      const payload = await res.json();
       if (mySeq !== sceneSeq) return;
-      if (sceneRes.ok) {
-        SCENE = await sceneRes.json();
-        svg.setAttribute("viewBox", `0 0 ${SCENE.w} ${SCENE.h}`);
-        vpGroup.setAttribute("transform", "");
-        renderScene();
+      // Atomically swap scene + trains + clear preview transform in one synchronous tick (no glitch/tear!)
+      SCENE = payload.scene;
+      if (myStateSeq >= stateSeq && payload.state) {
+        STATE = payload.state;
       }
-      if (stateRes.ok) {
-        STATE = await stateRes.json();
-        renderAll();
-      }
+      svg.setAttribute("viewBox", `0 0 ${SCENE.w} ${SCENE.h}`);
+      renderScene();
+      renderAll();
+      vpGroup.setAttribute("transform", "");
     };
     if (immediate) await run();
-    else sceneTimer = setTimeout(run, 70);
+    else sceneTimer = setTimeout(run, 110);
   }
 
   function renderScene() {
@@ -888,9 +937,19 @@
   }
 
   async function fetchState() {
+    // Pause background state swaps during active drag or rapid wheel zoom so old positions never flash
+    if (drag || (performance.now() - activeWheelAt) < 220) {
+      schedulePoll();
+      return;
+    }
+    const mySeq = ++stateSeq;
+    const reqSceneSeq = sceneSeq;
     try {
       const res = await fetch(`/api/state?${viewQueryString(false)}`, { cache: "no-store" });
-      if (res.ok) { STATE = await res.json(); renderAll(); }
+      if (res.ok && mySeq === stateSeq && reqSceneSeq === sceneSeq && !drag) {
+        STATE = await res.json();
+        renderAll();
+      }
     } catch (_) {
       $("status-dot").className = "status-dot err";
       const toast = $("status-toast");
@@ -926,12 +985,30 @@
     });
     $("btn-clear-pins").addEventListener("click", () => { pinnedStations.clear(); $("btn-clear-pins").disabled = true; refreshScene(true); });
     $("btn-zoom-in").addEventListener("click", () => {
-      cam.zoom = Math.min(24, cam.zoom * 1.25);
+      const { w, h } = stageSize();
+      const { openCx, openCy } = openCanvasMetrics(w, h);
+      const { scale, lonScale } = viewportScaleFor(w, h, cam.zoom);
+      const latB = cam.lat - (openCy - h * 0.5) / scale;
+      const lonB = cam.lon + (openCx - w * 0.5) / lonScale;
+      cam.zoom = clampZoom(cam.zoom * 1.28);
+      const ns = viewportScaleFor(w, h, cam.zoom);
+      cam.lat = latB + (openCy - h * 0.5) / ns.scale;
+      cam.lon = lonB - (openCx - w * 0.5) / ns.lonScale;
+      clampCamera();
       applyInstantPreviewTransform();
       refreshScene(false);
     });
     $("btn-zoom-out").addEventListener("click", () => {
-      cam.zoom = Math.max(0.75, cam.zoom / 1.25);
+      const { w, h } = stageSize();
+      const { openCx, openCy } = openCanvasMetrics(w, h);
+      const { scale, lonScale } = viewportScaleFor(w, h, cam.zoom);
+      const latB = cam.lat - (openCy - h * 0.5) / scale;
+      const lonB = cam.lon + (openCx - w * 0.5) / lonScale;
+      cam.zoom = clampZoom(cam.zoom / 1.28);
+      const ns = viewportScaleFor(w, h, cam.zoom);
+      cam.lat = latB + (openCy - h * 0.5) / ns.scale;
+      cam.lon = lonB - (openCx - w * 0.5) / ns.lonScale;
+      clampCamera();
       applyInstantPreviewTransform();
       refreshScene(false);
     });
@@ -984,6 +1061,7 @@
       if (Math.hypot(dx, dy) > 4) drag.moved = true;
       cam.lon = drag.lon - dx / SCENE.scale_lon;
       cam.lat = drag.lat + dy / SCENE.scale_lat;
+      clampCamera();
       applyInstantPreviewTransform();
     });
     svg.addEventListener("pointerup", () => {
@@ -1004,21 +1082,29 @@
     svg.addEventListener("wheel", (e) => {
       e.preventDefault();
       if (!SCENE) return;
+      activeWheelAt = performance.now();
       const rect = svg.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
-      const latB = cam.lat - (py - SCENE.h * 0.5) / SCENE.scale_lat;
-      const lonB = cam.lon + (px - SCENE.w * 0.5) / SCENE.scale_lon;
-      const f = e.deltaY < 0 ? 1.2 : 1 / 1.2;
-      const newZoom = Math.max(0.75, Math.min(24, cam.zoom * f));
+      const { scale: curScale, lonScale: curLonScale } = viewportScaleFor(SCENE.w, SCENE.h, cam.zoom);
+      const latB = cam.lat - (py - SCENE.h * 0.5) / curScale;
+      const lonB = cam.lon + (px - SCENE.w * 0.5) / curLonScale;
+
+      // Normalize wheel vs trackpad deltaY smoothly; cap per-event jump to ~±27%
+      const dy = e.deltaMode === 1 ? e.deltaY * 16 : (e.deltaMode === 2 ? e.deltaY * 320 : e.deltaY);
+      const step = Math.max(-0.24, Math.min(0.24, -dy * 0.0026));
+      const newZoom = clampZoom(cam.zoom * Math.exp(step));
+      if (Math.abs(newZoom - cam.zoom) < 1e-4) return;
+
       const { scale, lonScale } = viewportScaleFor(SCENE.w, SCENE.h, newZoom);
       cam.zoom = newZoom;
       cam.lat = latB + (py - SCENE.h * 0.5) / scale;
       cam.lon = lonB - (px - SCENE.w * 0.5) / lonScale;
+      clampCamera();
       applyInstantPreviewTransform();
       refreshScene(false);
     }, { passive: false });
-    window.addEventListener("resize", () => refreshScene(false));
+    window.addEventListener("resize", () => { clampCamera(); refreshScene(false); });
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         selectedTrainKey = selectedStationId = null;
