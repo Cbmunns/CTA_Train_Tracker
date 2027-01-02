@@ -48,8 +48,13 @@ class ActiveTrainsSidebar:
         self._dragging_separator: bool = False
         self._resize_drag_widths: Dict[str, int] = {}
         self._last_auto_widths: Dict[str, int] = {}
+        self._heading_widths: Dict[str, int] = {}
+        self._cell_measure_cache: Dict[str, int] = {}
         self._row_cache: Dict[str, Tuple[Tuple[str, ...], str]] = {}
+        self._last_count_text: Optional[str] = None
         self._last_detail_text: Optional[str] = None
+        self._suppress_select_key: Optional[str] = None
+        self._suppress_after_id: Optional[str] = None
 
         sb_header = tk.Frame(self.frame, bg=cfg.COLOR_UI_BG, padx=10, pady=8)
         sb_header.pack(fill=tk.X)
@@ -124,6 +129,7 @@ class ActiveTrainsSidebar:
         vsb.grid(row=0, column=1, sticky=tk.NS)
         hsb.grid(row=1, column=0, sticky=tk.EW)
         self.train_tree.bind("<<TreeviewSelect>>", self._handle_tree_select)
+        self.train_tree.bind("<Destroy>", self._on_tree_destroy, add="+")
         self.train_tree.bind("<ButtonPress-1>", self._on_tree_button_press, add="+")
         self.train_tree.bind("<B1-Motion>", self._on_tree_drag_motion, add="+")
         self.train_tree.bind("<ButtonRelease-1>", self._on_tree_button_release, add="+")
@@ -243,19 +249,29 @@ class ActiveTrainsSidebar:
             ]
 
         max_widths: List[int] = [
-            max(
-                icfg.SIDEBAR_COL_MIN_WIDTH_PX,
-                int(self._heading_font.measure(str(self.train_tree.heading(col, "text"))))
-                + icfg.SIDEBAR_COL_HEADER_PAD_PX,
+            self._heading_widths.get(
+                col,
+                max(
+                    icfg.SIDEBAR_COL_MIN_WIDTH_PX,
+                    int(self._heading_font.measure(str(self.train_tree.heading(col, "text"))))
+                    + icfg.SIDEBAR_COL_HEADER_PAD_PX,
+                ),
             )
             for col in cols
         ]
         measure_cell = self._cell_font.measure
+        cell_cache = self._cell_measure_cache
+        if len(cell_cache) > 2048:
+            cell_cache.clear()
         cell_pad = icfg.SIDEBAR_COL_CELL_PAD_PX
         for vals in rows_values:
             for i, text in enumerate(vals):
                 if i < len(max_widths) and text:
-                    w = int(measure_cell(text)) + cell_pad
+                    tw = cell_cache.get(text)
+                    if tw is None:
+                        tw = int(measure_cell(text))
+                        cell_cache[text] = tw
+                    w = tw + cell_pad
                     if w > max_widths[i]:
                         max_widths[i] = w
 
@@ -270,8 +286,13 @@ class ActiveTrainsSidebar:
 
     def _handle_tree_select(self, _event: tk.Event) -> None:
         sel = self.train_tree.selection()
-        if sel:
-            self._on_select_train(sel[0])
+        if not sel:
+            return
+        if self._suppress_select_key is not None and sel[0] == self._suppress_select_key:
+            self._suppress_select_key = None
+            return
+        self._suppress_select_key = None
+        self._on_select_train(sel[0])
 
     def sort_by_column(self, col: str) -> None:
         if self.sort_column == col:
@@ -285,7 +306,12 @@ class ActiveTrainsSidebar:
     def update_sort_headings(self) -> None:
         arrow = " \u25BC" if self.sort_reverse else " \u25B2"
         for col, (label, _width) in self.tree_headings.items():
-            self.train_tree.heading(col, text=f"{label}{arrow}" if col == self.sort_column else label)
+            hdr = f"{label}{arrow}" if col == self.sort_column else label
+            self.train_tree.heading(col, text=hdr)
+            self._heading_widths[col] = max(
+                icfg.SIDEBAR_COL_MIN_WIDTH_PX,
+                int(self._heading_font.measure(hdr)) + icfg.SIDEBAR_COL_HEADER_PAD_PX,
+            )
 
     def filtered_trains(
         self,
@@ -324,16 +350,29 @@ class ActiveTrainsSidebar:
             return
         visible = self.filtered_trains(trains, visible_route_set, last_moved_fn, now)
 
-        current_order = list(self.train_tree.get_children())
-        existing = set(current_order)
-        seen: Set[str] = set()
-        rendered_rows: List[Tuple[str, ...]] = []
-        row_idx = 0
+        # Deduplicate desired keys and delete stale rows BEFORE reordering to avoid O(N^2) shifts.
+        dedup_visible: List[Tuple[str, TrainPosition]] = []
+        desired_keys: Set[str] = set()
         for tr in visible:
             key = train_key(tr)
-            if key in seen:
-                continue
-            seen.add(key)
+            if key not in desired_keys:
+                desired_keys.add(key)
+                dedup_visible.append((key, tr))
+
+        raw_children = list(self.train_tree.get_children())
+        existing = set(raw_children)
+        stale_keys = existing - desired_keys
+        if stale_keys:
+            for old_key in stale_keys:
+                self.train_tree.delete(old_key)
+                self._row_cache.pop(old_key, None)
+            existing -= stale_keys
+            current_order = [k for k in raw_children if k not in stale_keys]
+        else:
+            current_order = raw_children
+
+        rendered_rows: List[Tuple[str, ...]] = []
+        for row_idx, (key, tr) in enumerate(dedup_visible):
             arr_txt = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
             age_txt, age_sec = format_age_timer(last_moved_fn(key), now)
             values = (
@@ -362,12 +401,11 @@ class ActiveTrainsSidebar:
                 self._row_cache[key] = row_state
                 existing.add(key)
                 current_order.insert(row_idx, key)
-            row_idx += 1
 
-        self.train_count_lbl.configure(text=f"Active Trains ({len(seen)})")
-        for old_key in existing - seen:
-            self.train_tree.delete(old_key)
-            self._row_cache.pop(old_key, None)
+        count_txt = f"Active Trains ({len(desired_keys)})"
+        if count_txt != self._last_count_text:
+            self.train_count_lbl.configure(text=count_txt)
+            self._last_count_text = count_txt
         if self.auto_size_columns:
             self.auto_fit_columns(rendered_rows)
 
@@ -426,8 +464,28 @@ class ActiveTrainsSidebar:
 
     def sync_selection(self, key: str) -> None:
         if self.train_tree.exists(key):
-            self.train_tree.selection_set(key)
+            if self.train_tree.selection() != (key,):
+                self._suppress_select_key = key
+                self.train_tree.selection_set(key)
+                if self._suppress_after_id is not None:
+                    try:
+                        self.train_tree.after_cancel(self._suppress_after_id)
+                    except tk.TclError:
+                        pass
+                self._suppress_after_id = self.train_tree.after_idle(self._clear_suppressed_select)
             self.train_tree.see(key)
+
+    def _clear_suppressed_select(self) -> None:
+        self._suppress_after_id = None
+        self._suppress_select_key = None
+
+    def _on_tree_destroy(self, _event: tk.Event) -> None:
+        if self._suppress_after_id is not None:
+            try:
+                self.train_tree.after_cancel(self._suppress_after_id)
+            except tk.TclError:
+                pass
+            self._suppress_after_id = None
 
 
 class BunchingLogWindow:

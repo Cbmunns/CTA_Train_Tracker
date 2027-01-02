@@ -183,6 +183,7 @@ class MovementTracker:
 def find_bunched_edge_details(
     matches: List[Tuple[str, str, int, int, float, float]],
     directions: Optional[Dict[str, Tuple[str, str]]] = None,
+    observed_headings: Optional[Dict[str, float]] = None,
 ) -> Dict[DirectedEdge, Tuple[DrawRef, Set[str]]]:
     """Return active bunched directed edges mapped to ``(draw_ref, train_keys)``.
 
@@ -216,9 +217,11 @@ def find_bunched_edge_details(
             continue
 
         tr_dr, next_sid = directions.get(t_key, ("", "")) if directions is not None else ("", "")
+        obs_hdg = observed_headings.get(t_key) if observed_headings is not None else None
         dir_sign = infer_track_direction_sign(
             code, seg_idx, edge_idx, aligned_hdg,
             tr_dr=tr_dr, next_station_id=next_sid,
+            observed_heading_deg=obs_hdg,
         )
 
         edge_miles = get_real_edge_miles(code, seg_idx, edge_idx)
@@ -351,6 +354,7 @@ class BunchingTracker:
         self,
         trains: Sequence[TrainPosition],
         seg_match_fn: Callable[[TrainPosition], SegMatch],
+        observed_headings: Optional[Dict[str, float]] = None,
     ) -> List[DirectedEdge]:
         """Evaluate bunching strictly from real last-location GPS coordinates.
 
@@ -363,10 +367,12 @@ class BunchingTracker:
             t_key = train_key(tr)
             trains_by_key[t_key] = tr
             train_dirs[t_key] = (tr.tr_dr, tr.next_station_id)
-            seg_idx, edge_idx, t, aligned_hdg = seg_match_fn(tr)
-            real_matches.append((t_key, tr.route_code, seg_idx, edge_idx, t, aligned_hdg))
+            seg_idx, edge_idx, t, _aligned_hdg = seg_match_fn(tr)
+            real_matches.append((t_key, tr.route_code, seg_idx, edge_idx, t, tr.heading))
 
-        details = find_bunched_edge_details(real_matches, directions=train_dirs)
+        details = find_bunched_edge_details(
+            real_matches, directions=train_dirs, observed_headings=observed_headings
+        )
         new_active: Dict[DirectedEdge, DrawRef] = {}
         newly_triggered: List[DirectedEdge] = []
         for dir_edge, (draw_ref, t_keys) in details.items():
@@ -500,6 +506,7 @@ def compute_station_next_trains(
     now: datetime,
     visible_route_set: Optional[Set[str]] = None,
     per_direction: int = 3,
+    observed_headings: Optional[Dict[str, float]] = None,
 ) -> Dict[str, List[StationArrivalEntry]]:
     """Return the next ``per_direction`` (default 3) approaching trains per direction (6 total).
 
@@ -522,14 +529,16 @@ def compute_station_next_trains(
         if not segs or not any(station_id in s for s in segs):
             continue
 
-        seg_idx, edge_idx, t, aligned_hdg = seg_match_fn(tr)
+        seg_idx, edge_idx, t, _aligned_hdg = seg_match_fn(tr)
+        obs_hdg = observed_headings.get(train_key(tr)) if observed_headings is not None else None
         dir_sign = infer_track_direction_sign(
             tr.route_code,
             seg_idx,
             edge_idx,
-            aligned_hdg,
+            tr.heading,
             tr_dr=tr.tr_dr,
             next_station_id=tr.next_station_id,
+            observed_heading_deg=obs_hdg,
         )
         dist_info = _distance_along_segment_to_station(
             tr.route_code,

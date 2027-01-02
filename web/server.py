@@ -1,14 +1,16 @@
-"""Zero-dependency local HTTP server bridging the existing Tk-free CTA engine to the Web UI.
+"""Zero-dependency local HTTP server bridging the Tk-free CTA engine to the Web UI.
 
 Strictly binds to 127.0.0.1 and reuses config/, backend/, and engine/ unchanged:
 - Hard rate limiter (<= 30 tx/min, <= 50k tx/day) stays enforced server-side.
 - SmoothMotionController advances smoothly in a lightweight background loop.
-- Static network geometry is served straight from engine.cta_network/cta_geometry.
+- Dynamic screen-space corridors, Loop arrows, transfer pills, and collision-free
+  station labels are computed from engine.cta_geometry + engine.cta_labels.
 """
 from __future__ import annotations
 
 import argparse
 from datetime import datetime
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -18,7 +20,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
@@ -48,19 +50,16 @@ from engine.cta_bunching import (
     classify_train_tag,
     compute_station_next_trains,
     format_edge_label,
-    format_train_label,
     format_train_pair_label,
     is_train_due,
 )
 from engine.cta_data import (
     ALL_ROUTE_CODES,
     CHICAGO_RIVER_LINES,
-    COMPACT_STATION_NAMES,
     CTA_LINES,
     DISPLAY_TRACK_SEQUENCES,
     GEO_LABELS,
     LAKE_MICHIGAN_POLYGON,
-    LOOP_LABEL_SIDE,
     LOOP_ONE_WAY_ARROWS,
     MAP_LAT_MAX,
     MAP_LAT_MIN,
@@ -90,32 +89,14 @@ _MIME_TYPES = {
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
+_MAX_CONTROL_BODY_BYTES = 65_536
 POLL_MIN = int(math.ceil(MIN_SAFE_POLL_INTERVAL_SECONDS))
 POLL_MAX = int(DEFAULT_POLL_INTERVAL_SECONDS)
+WEB_ZOOM_MIN = 0.9
+WEB_ZOOM_MAX = 12.0
 
-
-_MAP_W, _MAP_H = 1000.0, 1000.0
-_MAP_PAD_X, _MAP_PAD_Y = 70.0, 60.0
-_REF_SCALE = min(
-    (_MAP_W - _MAP_PAD_X * 2) / ((MAP_LON_MAX - MAP_LON_MIN) * icfg.CHICAGO_COS_LAT),
-    (_MAP_H - _MAP_PAD_Y * 2) / (MAP_LAT_MAX - MAP_LAT_MIN),
-)
-_REF_CX = (MAP_LON_MIN + MAP_LON_MAX) * 0.5
-_REF_CY = (MAP_LAT_MIN + MAP_LAT_MAX) * 0.5
-
-
-def _ref_proj(lat: float, lon: float) -> Tuple[float, float]:
-    """Project WGS84 lat/lon into canonical 1000x1000 SVG world space."""
-    return (
-        _MAP_W * 0.5 + (lon - _REF_CX) * icfg.CHICAGO_COS_LAT * _REF_SCALE,
-        _MAP_H * 0.5 - (lat - _REF_CY) * _REF_SCALE,
-    )
-
-
-# Precompute exact non-crossing rounded corridor lanes once using engine.cta_geometry.
-_WORLD_POLYS, _WORLD_STA_POS, _ = compute_corridor_lanes(
-    ALL_ROUTE_CODES, _ref_proj, lane_gap_px=7.2, corner_radius_px=18.0
-)
+ViewParams = Tuple[int, int, float, float, float, Tuple[str, ...]]
+ProjectorFn = Callable[[float, float], Tuple[float, float]]
 
 
 def _polyline_mid_and_normal(pts: List[Tuple[float, float]]) -> Optional[List[float]]:
@@ -130,17 +111,23 @@ def _polyline_mid_and_normal(pts: List[Tuple[float, float]]) -> Optional[List[fl
         if acc + sl >= half or i == len(lens) - 1:
             p0, p1 = pts[i], pts[i + 1]
             t = 0.0 if sl < 1e-6 else (half - acc) / sl
-            ux, uy = (p1[0] - p0[0]) / max(sl, 1e-6), (p1[1] - p0[1]) / max(sl, 1e-6)
+            inv_sl = 1.0 / max(sl, 1e-6)
+            ux, uy = (p1[0] - p0[0]) * inv_sl, (p1[1] - p0[1]) * inv_sl
             nx, ny = -uy, ux
             if ny > 0.25 or (abs(ny) <= 0.25 and nx < 0.0):
                 nx, ny = -nx, -ny
-            return [round(p0[0] + (p1[0] - p0[0]) * t, 2), round(p0[1] + (p1[1] - p0[1]) * t, 2), round(nx, 3), round(ny, 3)]
+            return [
+                round(p0[0] + (p1[0] - p0[0]) * t, 2),
+                round(p0[1] + (p1[1] - p0[1]) * t, 2),
+                round(nx, 3),
+                round(ny, 3),
+            ]
         acc += sl
     return None
 
 
 def _zoom_metrics(zoom: float) -> Tuple[int, float, float]:
-    """Return exact main-branch (line_width, lane_gap_px, corner_radius_px) for zoom."""
+    """Return exact main-branch ``(line_width, lane_gap_px, corner_radius_px)`` for ``zoom``."""
     line_width = max(
         icfg.LINE_WIDTH_MIN,
         min(
@@ -158,8 +145,10 @@ def _zoom_metrics(zoom: float) -> Tuple[int, float, float]:
     return line_width, lane_gap_px, corner_radius_px
 
 
-def _make_viewport_projector(w: float, h: float, c_lat: float, c_lon: float, zoom: float):
-    """Exact MapViewport projection closure matching frontend/cta_renderer.py."""
+def _make_viewport_projector(
+    w: float, h: float, c_lat: float, c_lon: float, zoom: float
+) -> Tuple[ProjectorFn, float, float]:
+    """Exact MapViewport projection closure matching ``frontend/cta_renderer.py``."""
     cw, ch = max(200.0, float(w)), max(200.0, float(h))
     lon_span = (MAP_LON_MAX - MAP_LON_MIN) * icfg.CHICAGO_COS_LAT
     lat_span = MAP_LAT_MAX - MAP_LAT_MIN
@@ -174,32 +163,43 @@ def _make_viewport_projector(w: float, h: float, c_lat: float, c_lon: float, zoo
     return _proj, scale, lon_scale
 
 
+@lru_cache(maxsize=1024)
 def _measure_label_text(text: str, size_pt: int, bold: bool) -> Tuple[float, float]:
-    """Fast font metric estimator matching browser Inter/Segoe UI at 96 dpi."""
+    """Cached font metric estimator matching browser Inter/Segoe UI at 96 dpi."""
     px = size_pt * 1.33
     avg = 0.59 if bold else 0.55
+    upper_w = px * (0.68 if bold else 0.64)
+    narrow_w = px * 0.30
+    wide_w = px * 0.86
+    reg_w = px * avg
     w = 0.0
     for ch in text:
         if ch in "ilIj.,:;|!' ":
-            w += px * 0.30
+            w += narrow_w
         elif ch in "mwMW—–":
-            w += px * 0.86
+            w += wide_w
         elif ch.isupper():
-            w += px * (0.68 if bold else 0.64)
+            w += upper_w
         else:
-            w += px * avg
+            w += reg_w
     return w + 2.0, px * 1.24
 
 
-def _station_capsule_endpoints(pts: List[Tuple[float, float]]) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
+def _station_capsule_endpoints(
+    pts: List[Tuple[float, float]],
+) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
     cx = sum(p[0] for p in pts) / len(pts)
     cy = sum(p[1] for p in pts) / len(pts)
     if len(pts) == 1:
         return pts[0], pts[0], pts[0]
     best_a, best_b, best_d2 = pts[0], pts[1], -1.0
-    for i in range(len(pts)):
-        for j in range(i + 1, len(pts)):
-            d2 = (pts[i][0] - pts[j][0]) ** 2 + (pts[i][1] - pts[j][1]) ** 2
+    n = len(pts)
+    for i in range(n):
+        xi, yi = pts[i]
+        for j in range(i + 1, n):
+            dx = xi - pts[j][0]
+            dy = yi - pts[j][1]
+            d2 = dx * dx + dy * dy
             if d2 > best_d2:
                 best_d2, best_a, best_b = d2, pts[i], pts[j]
     return best_a, best_b, (cx, cy)
@@ -213,7 +213,7 @@ def _compute_screen_scene(
     zoom: float,
     visible_routes: Tuple[str, ...],
     sta_mode: str,
-) -> Tuple[Dict[str, Any], Dict[str, List[List[Tuple[float, float]]]], Any]:
+) -> Tuple[Dict[str, Any], Dict[str, List[List[Tuple[float, float]]]], ProjectorFn]:
     """Compute exact main-branch screen-space tracks, transfers, Loop arrows, and labels."""
     proj, scale, lon_scale = _make_viewport_projector(w, h, c_lat, c_lon, zoom)
     line_width, lane_gap_px, corner_radius_px = _zoom_metrics(zoom)
@@ -241,6 +241,8 @@ def _compute_screen_scene(
     if zoom >= cfg.LOOP_ARROWS_MIN_ZOOM:
         chev_size = max(2.4, min(4.2, line_width * 0.62))
         stroke_w = max(1.3, chev_size * 0.36)
+        chev_r = round(chev_size, 2)
+        sw_r = round(stroke_w, 2)
         for code, pairs in LOOP_ONE_WAY_ARROWS.items():
             pls = route_polys.get(code)
             seqs = DISPLAY_TRACK_SEQUENCES.get(code)
@@ -258,16 +260,16 @@ def _compute_screen_scene(
                         sl = math.hypot(dx, dy)
                         if sl < icfg.LOOP_ARROW_MIN_SEG_LEN_PX:
                             break
-                        ang = math.degrees(math.atan2(dy, dx))
+                        ang = round(math.degrees(math.atan2(dy, dx)), 1)
                         fracs = (0.38, 0.62) if sl > icfg.LOOP_ARROW_DOUBLE_SEG_LEN_PX else (0.5,)
                         for t in fracs:
                             loop_arrows.append({
                                 "route": code,
                                 "x": round(x1 + dx * t, 2),
                                 "y": round(y1 + dy * t, 2),
-                                "angle": round(ang, 1),
-                                "size": round(chev_size, 2),
-                                "sw": round(stroke_w, 2),
+                                "angle": ang,
+                                "size": chev_r,
+                                "sw": sw_r,
                             })
                         break
 
@@ -287,9 +289,12 @@ def _compute_screen_scene(
         if wb and lr and math.hypot(lr[0] - wb[0], lr[1] - wb[1]) >= 12.0:
             cx_m, cy_m = (wb[0] + lr[0]) * 0.5, (wb[1] + lr[1]) * 0.5 - 6.0
             pts_q = [
-                [round((1 - t) ** 2 * wb[0] + 2 * (1 - t) * t * cx_m + t * t * lr[0], 2),
-                 round((1 - t) ** 2 * wb[1] + 2 * (1 - t) * t * cy_m + t * t * lr[1], 2)]
-                for k in range(7) for t in (k / 6.0,)
+                [
+                    round((1 - t) ** 2 * wb[0] + 2 * (1 - t) * t * cx_m + t * t * lr[0], 2),
+                    round((1 - t) ** 2 * wb[1] + 2 * (1 - t) * t * cy_m + t * t * lr[1], 2),
+                ]
+                for k in range(7)
+                for t in (k / 6.0,)
             ]
             transfer_links.append({
                 "kind": "dashed",
@@ -303,6 +308,7 @@ def _compute_screen_scene(
         min(icfg.STATION_NODE_RADIUS_MAX_PX, line_width * icfg.STATION_NODE_RADIUS_LW_MULT),
     )
     pill_outer = max(node_r * 2.15, line_width + 3.6)
+    pill_outer_r = round(pill_outer, 2)
     station_inputs: List[StationLabelInput] = []
     node_boxes: List[Tuple[float, float, float, float]] = []
     stations_out = []
@@ -317,13 +323,18 @@ def _compute_screen_scene(
             continue
         span = math.hypot(p_b[0] - p_a[0], p_b[1] - p_a[1])
         is_pill = len(lines_here) >= 2 and span >= 1.5
+        r_sta = node_r + (icfg.TERMINAL_NODE_RADIUS_BONUS_PX if sta.is_terminal else 0.0)
         if is_pill:
             half_pad = (pill_outer + 2.6) * 0.5
-            bbox = (min(p_a[0], p_b[0]) - half_pad, min(p_a[1], p_b[1]) - half_pad, max(p_a[0], p_b[0]) + half_pad, max(p_a[1], p_b[1]) + half_pad)
+            bbox = (
+                min(p_a[0], p_b[0]) - half_pad,
+                min(p_a[1], p_b[1]) - half_pad,
+                max(p_a[0], p_b[0]) + half_pad,
+                max(p_a[1], p_b[1]) + half_pad,
+            )
         else:
             tx_s, ty_s = pts[0]
-            r = node_r + (icfg.TERMINAL_NODE_RADIUS_BONUS_PX if sta.is_terminal else 0.0)
-            bbox = (tx_s - r - 1, ty_s - r - 1, tx_s + r + 1, ty_s + r + 1)
+            bbox = (tx_s - r_sta - 1, ty_s - r_sta - 1, tx_s + r_sta + 1, ty_s + r_sta + 1)
         node_boxes.append(bbox)
         station_inputs.append(
             StationLabelInput(
@@ -343,8 +354,8 @@ def _compute_screen_scene(
             "y": round(cy, 2),
             "pa": [round(p_a[0], 2), round(p_a[1], 2)],
             "pb": [round(p_b[0], 2), round(p_b[1], 2)],
-            "r": round(node_r + (icfg.TERMINAL_NODE_RADIUS_BONUS_PX if sta.is_terminal else 0.0), 2),
-            "pill_outer": round(pill_outer, 2),
+            "r": round(r_sta, 2),
+            "pill_outer": pill_outer_r,
         })
 
     # Exact main-branch collision-free station label solver (engine/cta_labels.py)
@@ -359,10 +370,8 @@ def _compute_screen_scene(
         viewport_h=h,
         measure_fn=_measure_label_text,
     )
-    labels_out = []
-    for item in layout.items:
-        bx0, by0, bx1, by1 = item.box
-        labels_out.append({
+    labels_out = [
+        {
             "rows": [
                 {
                     "text": row.text,
@@ -373,7 +382,7 @@ def _compute_screen_scene(
                 }
                 for row in item.rows
             ],
-            "box": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+            "box": [round(c, 2) for c in item.box],
             "ax": round(item.anchor_x, 2),
             "ay": round(item.anchor_y, 2),
             "anchor": item.tk_anchor,
@@ -385,7 +394,9 @@ def _compute_screen_scene(
             "sx": round(item.station_cx, 2),
             "sy": round(item.station_cy, 2),
             "leader": item.displacement > cfg.LEADER_MIN_DISP_PX,
-        })
+        }
+        for item in layout.items
+    ]
 
     # Lake Michigan extended far beyond any zoom/pan edge so no clipped water seam ever appears
     lake_pts = [proj(lat, lon) for lat, lon in LAKE_MICHIGAN_POLYGON]
@@ -395,12 +406,22 @@ def _compute_screen_scene(
     ext_lake = []
     for px, py in lake_pts:
         nx = max(w + 4000.0, px + 4000.0) if px >= max_lx - 1.0 else px
-        ny = min(-4000.0, py - 4000.0) if py <= min_ly + 1.0 else (max(h + 4000.0, py + 4000.0) if py >= max_ly - 1.0 else py)
+        if py <= min_ly + 1.0:
+            ny = min(-4000.0, py - 4000.0)
+        elif py >= max_ly - 1.0:
+            ny = max(h + 4000.0, py + 4000.0)
+        else:
+            ny = py
         ext_lake.append([round(nx, 2), round(ny, 2)])
-    river_lines = [[[round(proj(lat, lon)[0], 2), round(proj(lat, lon)[1], 2)] for lat, lon in seg] for seg in CHICAGO_RIVER_LINES]
+
+    river_lines = [
+        [[round(p[0], 2), round(p[1], 2)] for lat, lon in seg for p in (proj(lat, lon),)]
+        for seg in CHICAGO_RIVER_LINES
+    ]
     geo_labels = [
-        {"text": t, "x": round(proj(la, lo)[0], 2), "y": round(proj(la, lo)[1], 2), "size": round(sz * 1.25, 1)}
+        {"text": t, "x": round(p[0], 2), "y": round(p[1], 2), "size": round(sz * 1.25, 1)}
         for t, la, lo, sz in GEO_LABELS
+        for p in (proj(la, lo),)
     ]
 
     scene = {
@@ -420,96 +441,16 @@ def _compute_screen_scene(
     return scene, route_polys, proj
 
 
-def _build_loop_arrows() -> List[Dict[str, Any]]:
-    arrows = []
-    for code, pairs in LOOP_ONE_WAY_ARROWS.items():
-        pls = _WORLD_POLYS.get(code)
-        seqs = DISPLAY_TRACK_SEQUENCES.get(code)
-        if not pls or not seqs:
-            continue
-        seq = seqs[0]
-        rpts = getattr(pls[0], "raw_points", pls[0])
-        if len(rpts) != len(seq):
-            continue
-        for a, b in pairs:
-            for i in range(len(seq) - 1):
-                if seq[i] == a and seq[i + 1] == b:
-                    (x1, y1), (x2, y2) = rpts[i], rpts[i + 1]
-                    dx, dy = x2 - x1, y2 - y1
-                    sl = math.hypot(dx, dy)
-                    if sl < 4.0:
-                        break
-                    ang = math.degrees(math.atan2(dy, dx))
-                    for t in ((0.38, 0.62) if sl > 28.0 else (0.5,)):
-                        arrows.append({"route": code, "x": round(x1 + dx * t, 2), "y": round(y1 + dy * t, 2), "angle": round(ang, 1)})
-                    break
-    return arrows
-
-
 def build_network_payload() -> Dict[str, Any]:
-    """Export precomputed rounded SVG track geometry and static CTA data from engine/."""
-    loop_fx, loop_fy = _ref_proj(cfg.LOOP_FOCUS_LAT, cfg.LOOP_FOCUS_LON)
-    tracks_svg: Dict[str, List[List[List[float]]]] = {
-        code: [
-            [[round(px, 2), round(py, 2)] for px, py in (sp.drawable_points() if hasattr(sp, "drawable_points") else sp)]
-            for sp in _WORLD_POLYS[code]
-        ]
-        for code in ALL_ROUTE_CODES
-        if code in _WORLD_POLYS
-    }
-    transfer_links = []
-    jb = _WORLD_STA_POS.get("40070", {}).get("blue")
-    jr = _WORLD_STA_POS.get("40560", {}).get("red")
-    if jb and jr:
-        transfer_links.append({"kind": "solid", "points": [[round(jb[0], 2), round(jb[1], 2)], [round(jr[0], 2), round(jr[1], 2)]]})
-    wb = _WORLD_STA_POS.get("40370", {}).get("blue")
-    lr = _WORLD_STA_POS.get("41660", {}).get("red")
-    if wb and lr:
-        cx_m, cy_m = (wb[0] + lr[0]) * 0.5, (wb[1] + lr[1]) * 0.5 - 6.0
-        pts_q = [[round((1 - t) ** 2 * wb[0] + 2 * (1 - t) * t * cx_m + t * t * lr[0], 2),
-                  round((1 - t) ** 2 * wb[1] + 2 * (1 - t) * t * cy_m + t * t * lr[1], 2)]
-                 for k in range(9) for t in (k / 8.0,)]
-        transfer_links.append({"kind": "dashed", "points": pts_q})
-
-    stations_out = []
-    for s in STATIONS:
-        pl = _WORLD_STA_POS.get(s.station_id)
-        if not pl:
-            continue
-        pts = [[round(p[0], 2), round(p[1], 2)] for p in pl.values()]
-        cx = round(sum(p[0] for p in pts) / len(pts), 2)
-        cy = round(sum(p[1] for p in pts) / len(pts), 2)
-        ba, bb, bd2 = pts[0], pts[0], -1.0
-        for i in range(len(pts)):
-            for j in range(i + 1, len(pts)):
-                d2 = (pts[i][0] - pts[j][0]) ** 2 + (pts[i][1] - pts[j][1]) ** 2
-                if d2 > bd2:
-                    ba, bb, bd2 = pts[i], pts[j], d2
-        compact = COMPACT_STATION_NAMES.get(s.name) or s.name.split(" (")[0].strip() or s.name
-        stations_out.append({
-            "id": s.station_id,
-            "name": s.name,
-            "compact": compact,
-            "lines": list(s.lines),
-            "is_terminal": s.is_terminal,
-            "is_transfer": s.is_transfer,
-            "loop_side": LOOP_LABEL_SIDE.get(s.station_id),
-            "x": cx,
-            "y": cy,
-            "pa": ba,
-            "pb": bb,
-            "span": round(math.sqrt(max(0.0, bd2)), 2),
-        })
-
+    """Export lightweight static CTA metadata, bounds, thresholds, and palette."""
     return {
         "world": {
-            "w": _MAP_W, "h": _MAP_H,
             "lat_min": MAP_LAT_MIN, "lat_max": MAP_LAT_MAX,
             "lon_min": MAP_LON_MIN, "lon_max": MAP_LON_MAX,
             "center_lat": round((MAP_LAT_MIN + MAP_LAT_MAX) * 0.5, 6),
             "center_lon": round((MAP_LON_MIN + MAP_LON_MAX) * 0.5, 6),
             "loop_lat": cfg.LOOP_FOCUS_LAT, "loop_lon": cfg.LOOP_FOCUS_LON,
-            "loop_x": round(loop_fx, 2), "loop_y": round(loop_fy, 2), "loop_zoom": cfg.LOOP_FOCUS_ZOOM,
+            "loop_zoom": cfg.LOOP_FOCUS_ZOOM,
             "track_bounds": {
                 "lat_min": round(min(s.lat for s in STATIONS) - 0.032, 5),
                 "lat_max": round(max(s.lat for s in STATIONS) + 0.032, 5),
@@ -530,16 +471,6 @@ def build_network_payload() -> Dict[str, Any]:
             }
             for code, line in CTA_LINES.items()
         },
-        "tracks_svg": tracks_svg,
-        "transfer_links": transfer_links,
-        "loop_arrows": _build_loop_arrows(),
-        "stations": stations_out,
-        "lake_polygon": [[round(p[0], 2), round(p[1], 2)] for lat, lon in LAKE_MICHIGAN_POLYGON for p in (_ref_proj(lat, lon),)],
-        "river_lines": [[[round(p[0], 2), round(p[1], 2)] for lat, lon in seg for p in (_ref_proj(lat, lon),)] for seg in CHICAGO_RIVER_LINES],
-        "geo_labels": [
-            {"text": t, "x": round(_ref_proj(la, lo)[0], 2), "y": round(_ref_proj(la, lo)[1], 2), "size": sz}
-            for t, la, lo, sz in GEO_LABELS
-        ],
         "thresholds": {
             "due_sec": cfg.DUE_THRESHOLD_SECONDS,
             "aging_sec": cfg.AGE_AGING_SECONDS,
@@ -548,6 +479,8 @@ def build_network_payload() -> Dict[str, Any]:
             "loop_arrows_min_zoom": cfg.LOOP_ARROWS_MIN_ZOOM,
             "poll_min": POLL_MIN,
             "poll_max": POLL_MAX,
+            "zoom_min": WEB_ZOOM_MIN,
+            "zoom_max": WEB_ZOOM_MAX,
         },
         "colors": {
             "fresh": cfg.COLOR_FRESH,
@@ -597,7 +530,12 @@ class CTAWebState:
         self.trains: List[TrainPosition] = []
         self._seg_cache: Dict[Tuple, Tuple[int, int, float, float]] = {}
         self._scene_geom_key: Optional[Tuple] = None
-        self._scene_geom: Tuple[Any, Any] = (_WORLD_POLYS, _ref_proj)
+        self._scene_geom: Optional[Tuple[Dict[str, List[List[Tuple[float, float]]]], ProjectorFn]] = None
+        self._bunching_version: int = 0
+        self._bunching_log_cache: Dict[str, Any] = {"edges": [], "pairs": [], "edge_events": 0, "pair_events": 0}
+        self._bunched_edges_cache_key: Optional[Tuple] = None
+        self._bunched_edges_cache: List[Dict[str, Any]] = []
+
         self.movement_tracker = MovementTracker()
         self.bunching_tracker = BunchingTracker()
         self.motion_ctrl = SmoothMotionController()
@@ -628,13 +566,15 @@ class CTAWebState:
 
     def _get_cached_seg_match(self, tr: TrainPosition) -> Tuple[int, int, float, float]:
         obs_hdg = self.movement_tracker.observed_heading(train_key(tr))
-        ck = (tr.route_code, tr.lat, tr.lon, tr.heading, tr.tr_dr, tr.next_station_id,
-              None if obs_hdg is None else round(obs_hdg, 1))
+        ck = (
+            tr.route_code, tr.lat, tr.lon, tr.heading, tr.tr_dr, tr.next_station_id,
+            None if obs_hdg is None else round(obs_hdg, 1),
+        )
         match = self._seg_cache.get(ck)
         if match is None:
             si, ei, t, hdg = match_train_to_real_segment(tr.lat, tr.lon, tr.route_code, tr.heading)
             ds = infer_track_direction_sign(
-                tr.route_code, si, ei, hdg,
+                tr.route_code, si, ei, tr.heading,
                 tr_dr=tr.tr_dr, next_station_id=tr.next_station_id, observed_heading_deg=obs_hdg,
             )
             fwd = get_real_edge_bearing(tr.route_code, si, ei)
@@ -643,21 +583,55 @@ class CTAWebState:
             match = self._seg_cache[ck] = (si, ei, t, hdg)
         return match
 
+    def _rebuild_bunching_log_cache_locked(self) -> None:
+        """Cache sorted bunching logs on poll/reset so 18 Hz Smooth polls avoid repeated sorting."""
+        self._bunching_version += 1
+        self._bunched_edges_cache_key = None
+        active = self.bunching_tracker.active_edges
+        edge_log = [
+            {
+                "route": de[0], "from": de[1], "to": de[2],
+                "label": format_edge_label(de),
+                "active": de in active,
+                "count": cnt,
+            }
+            for de, cnt in sorted(
+                self.bunching_tracker.edge_counts.items(),
+                key=lambda kv: (0 if kv[0] in active else 1, -kv[1], kv[0]),
+            )
+        ]
+        pair_log = [
+            {
+                "fwd": pair[0], "rear": pair[1],
+                "label": format_train_pair_label(pair),
+                "count": cnt,
+                "last_edge": list(self.bunching_tracker.pair_last_edge[pair])
+                if pair in self.bunching_tracker.pair_last_edge
+                else None,
+            }
+            for pair, cnt in sorted(self.bunching_tracker.train_pair_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        self._bunching_log_cache = {
+            "edges": edge_log,
+            "pairs": pair_log,
+            "edge_events": sum(self.bunching_tracker.edge_counts.values()),
+            "pair_events": len(self.bunching_tracker.train_pair_counts),
+        }
+
     def _loop(self) -> None:
-        # Initial synchronous seed in simulation mode so first paint is instant
         if self.simulation_mode:
             self._trigger_fetch()
         while not self._stop_event.is_set():
             now_mono = time.monotonic()
-            now = chicago_now()
             should_fetch = False
             with self._lock:
                 if self.polling_active and not self._fetch_in_flight and now_mono >= self.next_poll_at:
                     should_fetch = True
-                if self.trains:
+                if self.smooth_mode and self.trains:
                     dt = max(0.0, now_mono - self.last_anim_mono)
                     self.last_anim_mono = now_mono
-                    self.smooth_results = self.motion_ctrl.advance_by(dt, now)
+                    if dt > 0.0:
+                        self.smooth_results = self.motion_ctrl.advance_by(dt, chicago_now())
                 else:
                     self.last_anim_mono = now_mono
                 sleep_s = 0.016 if self.smooth_mode else 0.25
@@ -694,11 +668,16 @@ class CTAWebState:
                     obs = res.response_timestamp or cur_now
                     self.last_response_ts = obs
                     self.movement_tracker.update(self.trains, obs)
-                    self.bunching_tracker.update(self.trains, self._get_cached_seg_match)
+                    obs_headings = self.movement_tracker.observed_headings()
+                    self.bunching_tracker.update(
+                        self.trains, self._get_cached_seg_match, observed_headings=obs_headings
+                    )
+                    self._rebuild_bunching_log_cache_locked()
                     self.motion_ctrl.sync_trains(
                         self.trains, cur_now, False,
                         movement_now=obs,
-                        observed_headings=self.movement_tracker.observed_headings(),
+                        observed_headings=obs_headings,
+                        seg_match_fn=self._get_cached_seg_match,
                     )
                     self.smooth_results = self.motion_ctrl.snapshot_results()
                     sched = f", skipped {res.skipped_scheduled_count} scheduled" if res.skipped_scheduled_count else ""
@@ -736,7 +715,12 @@ class CTAWebState:
 
         threading.Thread(target=_worker, daemon=True, name="cta-web-poll").start()
 
-    def apply_control(self, action: str, value: Any = None) -> Dict[str, Any]:
+    def apply_control(
+        self,
+        action: str,
+        value: Any = None,
+        view_params: Optional[ViewParams] = None,
+    ) -> Dict[str, Any]:
         fetch_now = False
         with self._lock:
             if action == "toggle_mode":
@@ -748,13 +732,16 @@ class CTAWebState:
                 self.last_response_ts = None
                 self.movement_tracker.clear()
                 self.bunching_tracker.reset_all()
+                self._rebuild_bunching_log_cache_locked()
                 self.motion_ctrl.reset()
                 self.smooth_results = {}
                 self.rate_limit_until_mono = 0.0
                 self.last_poll_started_mono = None
                 self.next_poll_at = time.monotonic()
                 self.status_is_error = False
-                self.status_message = "Switched to Simulation Mode." if self.simulation_mode else "Switched to Live CTA API Mode."
+                self.status_message = (
+                    "Switched to Simulation Mode." if self.simulation_mode else "Switched to Live CTA API Mode."
+                )
                 fetch_now = True
             elif action == "refresh":
                 fetch_now = True
@@ -776,13 +763,181 @@ class CTAWebState:
                 self.next_poll_at = max(target, self.rate_limit_until_mono)
             elif action == "toggle_smooth":
                 self.smooth_mode = not self.smooth_mode
+                if self.smooth_mode and self.trains:
+                    self.last_anim_mono = time.monotonic()
+                    self.smooth_results = self.motion_ctrl.snapshot_results()
             elif action == "toggle_bunching":
                 self.show_bunching = not self.show_bunching
             elif action == "reset_bunching_counts":
                 self.bunching_tracker.reset_counts()
+                self._rebuild_bunching_log_cache_locked()
         if fetch_now:
             self._trigger_fetch()
-        return self.build_state_payload()
+        return self.build_state_payload(view_params)
+
+    def _resolve_scene_geom_locked(
+        self, view_params: Optional[ViewParams]
+    ) -> Tuple[Dict[str, List[List[Tuple[float, float]]]], ProjectorFn, Optional[Tuple]]:
+        if view_params is not None:
+            vw, vh, vlat, vlon, vzoom, vroutes = view_params
+            gkey = (vw, vh, round(vlat, 5), round(vlon, 5), round(vzoom, 3), vroutes)
+            if gkey == self._scene_geom_key and self._scene_geom is not None:
+                return self._scene_geom[0], self._scene_geom[1], gkey
+            proj_use, _, _ = _make_viewport_projector(vw, vh, vlat, vlon, vzoom)
+            _, gap, rad = _zoom_metrics(vzoom)
+            polys_use, _, _ = compute_corridor_lanes(vroutes, proj_use, lane_gap_px=gap, corner_radius_px=rad)
+            self._scene_geom_key = gkey
+            self._scene_geom = (polys_use, proj_use)
+            self._bunched_edges_cache_key = None
+            return polys_use, proj_use, gkey
+        if self._scene_geom is not None:
+            return self._scene_geom[0], self._scene_geom[1], self._scene_geom_key
+        # Fallback viewport (1000x1000 fit) only if /api/state is called before /api/scene
+        c_lat = (MAP_LAT_MIN + MAP_LAT_MAX) * 0.5
+        c_lon = (MAP_LON_MIN + MAP_LON_MAX) * 0.5
+        proj_use, _, _ = _make_viewport_projector(1000, 1000, c_lat, c_lon, 1.0)
+        _, gap, rad = _zoom_metrics(1.0)
+        polys_use, _, _ = compute_corridor_lanes(ALL_ROUTE_CODES, proj_use, lane_gap_px=gap, corner_radius_px=rad)
+        gkey = (1000, 1000, round(c_lat, 5), round(c_lon, 5), 1.0, tuple(ALL_ROUTE_CODES))
+        self._scene_geom_key = gkey
+        self._scene_geom = (polys_use, proj_use)
+        self._bunched_edges_cache_key = None
+        return polys_use, proj_use, gkey
+
+    def _build_state_locked(
+        self,
+        now: datetime,
+        polys_use: Dict[str, List[List[Tuple[float, float]]]],
+        proj_use: ProjectorFn,
+        gkey: Optional[Tuple],
+    ) -> Dict[str, Any]:
+        limiter = self.sim_rate_limiter if self.simulation_mode else self.rate_limiter
+        snap = limiter.snapshot()
+        next_s = max(0, int(round(self.next_poll_at - time.monotonic())))
+        trains_out: List[Dict[str, Any]] = []
+        due_cnt = 0
+        delayed_cnt = 0
+
+        for tr in self.trains:
+            k = train_key(tr)
+            moved_ts = self.movement_tracker.last_moved_ts(k)
+            age_txt, age_sec = format_age_timer(moved_ts, now)
+            prdt_age_txt, _ = format_age_timer(tr.prediction_time, now)
+            eta_full = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
+            eta_sec = (
+                seconds_between(tr.arrival_time, now)
+                if tr.arrival_time is not None
+                else (0.0 if tr.is_approaching else 99999.0)
+            )
+            due_flag = is_train_due(tr, now)
+            if due_flag:
+                due_cnt += 1
+            if tr.is_delayed:
+                delayed_cnt += 1
+
+            sm = self.smooth_results.get(k) if self.smooth_mode else None
+            if sm is not None:
+                seg_idx, edge_idx, t, hdg = sm.seg_idx, sm.edge_idx, sm.t, sm.heading_deg
+                is_holding = sm.holding_station_id is not None
+                smooth_info = {
+                    "speed_mph": round(sm.speed_mph, 1),
+                    "phase": sm.phase,
+                    "holding_name": sm.holding_station_name,
+                    "offset": format_smooth_offset(sm.offset_from_true_miles),
+                }
+            else:
+                seg_idx, edge_idx, t, hdg = self._get_cached_seg_match(tr)
+                is_holding = False
+                smooth_info = None
+
+            wx, wy, lane_hdg = project_train_to_screen_lane(
+                tr.lat, tr.lon, tr.route_code, tr.heading,
+                polys_use, proj_use, cached_match=(seg_idx, edge_idx, t, hdg),
+            )
+            trains_out.append({
+                "key": k,
+                "run": tr.run_number,
+                "route": tr.route_code,
+                "line_name": tr.line_name,
+                "line_short": CTA_LINES[tr.route_code].short_name,
+                "line_color": tr.line_color,
+                "text_color": tr.text_color,
+                "dir_label": tr.direction_label,
+                "dest_name": tr.dest_name,
+                "nearest_id": tr.nearest_station_id,
+                "nearest_name": tr.nearest_station_name,
+                "nearest_mi": round(tr.nearest_station_miles, 2),
+                "next_id": tr.next_station_id,
+                "next_name": tr.next_station_name,
+                "eta_label": eta_full,
+                "eta_sec": round(eta_sec, 1),
+                "is_due": due_flag,
+                "is_approaching": tr.is_approaching,
+                "is_delayed": tr.is_delayed,
+                "is_holding": is_holding,
+                "age_label": age_txt,
+                "age_sec": age_sec,
+                "age_color": age_color(age_sec),
+                "tag": classify_train_tag(tr, now, age_sec),
+                "prdt_label": tr.prediction_time.strftime("%H:%M:%S") if tr.prediction_time else "N/A",
+                "prdt_age": prdt_age_txt,
+                "moved_label": self.movement_tracker.format_last_moved(k, now),
+                "heading_raw": int(round(tr.heading)),
+                "lat": round(tr.lat, 6),
+                "lon": round(tr.lon, 6),
+                "x": round(wx, 2),
+                "y": round(wy, 2),
+                "heading": round(lane_hdg, 1),
+                "smooth": smooth_info,
+            })
+
+        be_key = (gkey, self._bunching_version)
+        if self._bunched_edges_cache_key != be_key:
+            active_edges = []
+            for de, ref in self.bunching_tracker.active_edges.items():
+                if ref[0] not in polys_use:
+                    continue
+                epts = get_real_edge_display_points(ref[0], ref[1], ref[2], polys_use)
+                active_edges.append({
+                    "route": de[0], "from": de[1], "to": de[2],
+                    "label": format_edge_label(de),
+                    "points": [[round(p[0], 2), round(p[1], 2)] for p in epts],
+                    "mid": _polyline_mid_and_normal(epts),
+                })
+            self._bunched_edges_cache_key = be_key
+            self._bunched_edges_cache = active_edges
+        else:
+            active_edges = self._bunched_edges_cache
+
+        blog = self._bunching_log_cache
+        return {
+            "simulation_mode": self.simulation_mode,
+            "polling_active": self.polling_active,
+            "poll_interval": int(round(self.poll_interval)),
+            "smooth_mode": self.smooth_mode,
+            "show_bunching": self.show_bunching,
+            "status_message": self.status_message,
+            "status_is_error": self.status_is_error,
+            "api_ts": self.last_response_ts.strftime("%H:%M:%S") if self.last_response_ts else "N/A",
+            "rate_limit": {
+                "tx_1m": snap.tx_last_minute,
+                "max_1m": snap.max_per_minute,
+                "tx_day": snap.tx_today,
+                "max_day": snap.max_per_day,
+                "next_poll_s": next_s,
+            },
+            "kpis": {
+                "active": len(trains_out),
+                "due": due_cnt,
+                "bunching": len(active_edges),
+                "delayed": delayed_cnt,
+                "edge_events": blog["edge_events"],
+                "pair_events": blog["pair_events"],
+            },
+            "trains": trains_out,
+            "bunched_edges": active_edges,
+            "bunching_log": {"edges": blog["edges"], "pairs": blog["pairs"]},
+        }
 
     def get_scene_payload(
         self,
@@ -796,171 +951,21 @@ class CTAWebState:
         include_state: bool = False,
     ) -> Dict[str, Any]:
         scene, route_polys, proj = _compute_screen_scene(w, h, c_lat, c_lon, zoom, visible_routes, sta_mode)
+        gkey = (w, h, round(c_lat, 5), round(c_lon, 5), round(zoom, 3), visible_routes)
         with self._lock:
-            self._scene_geom_key = (w, h, round(c_lat, 5), round(c_lon, 5), round(zoom, 3), visible_routes)
+            self._scene_geom_key = gkey
             self._scene_geom = (route_polys, proj)
-        if include_state:
-            state = self.build_state_payload((w, h, c_lat, c_lon, zoom, visible_routes))
-            return {"scene": scene, "state": state}
+            self._bunched_edges_cache_key = None
+            if include_state:
+                state = self._build_state_locked(chicago_now(), route_polys, proj, gkey)
+                return {"scene": scene, "state": state}
         return scene
 
-    def build_state_payload(
-        self,
-        view_params: Optional[Tuple[int, int, float, float, float, Tuple[str, ...]]] = None,
-    ) -> Dict[str, Any]:
+    def build_state_payload(self, view_params: Optional[ViewParams] = None) -> Dict[str, Any]:
         now = chicago_now()
         with self._lock:
-            if view_params is not None:
-                vw, vh, vlat, vlon, vzoom, vroutes = view_params
-                gkey = (vw, vh, round(vlat, 5), round(vlon, 5), round(vzoom, 3), vroutes)
-                if gkey == self._scene_geom_key:
-                    polys_use, proj_use = self._scene_geom
-                else:
-                    proj_use, _, _ = _make_viewport_projector(vw, vh, vlat, vlon, vzoom)
-                    _, gap, rad = _zoom_metrics(vzoom)
-                    polys_use, _, _ = compute_corridor_lanes(vroutes, proj_use, lane_gap_px=gap, corner_radius_px=rad)
-                    self._scene_geom_key = gkey
-                    self._scene_geom = (polys_use, proj_use)
-            else:
-                polys_use, proj_use = _WORLD_POLYS, _ref_proj
-
-            limiter = self.sim_rate_limiter if self.simulation_mode else self.rate_limiter
-            snap = limiter.snapshot()
-            next_s = max(0, int(round(self.next_poll_at - time.monotonic())))
-            trains_out: List[Dict[str, Any]] = []
-            due_cnt = 0
-            delayed_cnt = 0
-
-            for tr in self.trains:
-                k = train_key(tr)
-                moved_ts = self.movement_tracker.last_moved_ts(k)
-                age_txt, age_sec = format_age_timer(moved_ts, now)
-                prdt_age_txt, _ = format_age_timer(tr.prediction_time, now)
-                eta_full = format_arrival_countdown(tr.arrival_time, now, tr.is_approaching, tr.is_delayed)
-                eta_sec = seconds_between(tr.arrival_time, now) if tr.arrival_time is not None else (0.0 if tr.is_approaching else 99999.0)
-                due_flag = is_train_due(tr, now)
-                if due_flag:
-                    due_cnt += 1
-                if tr.is_delayed:
-                    delayed_cnt += 1
-
-                sm = self.smooth_results.get(k) if self.smooth_mode else None
-                if sm is not None:
-                    seg_idx, edge_idx, t, hdg = sm.seg_idx, sm.edge_idx, sm.t, sm.heading_deg
-                    is_holding = sm.holding_station_id is not None
-                    smooth_info = {
-                        "speed_mph": round(sm.speed_mph, 1),
-                        "phase": sm.phase,
-                        "holding_name": sm.holding_station_name,
-                        "offset": format_smooth_offset(sm.offset_from_true_miles),
-                    }
-                else:
-                    seg_idx, edge_idx, t, hdg = self._get_cached_seg_match(tr)
-                    is_holding = False
-                    smooth_info = None
-
-                wx, wy, lane_hdg = project_train_to_screen_lane(
-                    tr.lat, tr.lon, tr.route_code, tr.heading,
-                    polys_use, proj_use, cached_match=(seg_idx, edge_idx, t, hdg),
-                )
-                trains_out.append({
-                    "key": k,
-                    "run": tr.run_number,
-                    "route": tr.route_code,
-                    "line_name": tr.line_name,
-                    "line_short": CTA_LINES[tr.route_code].short_name,
-                    "line_color": tr.line_color,
-                    "text_color": tr.text_color,
-                    "dir_label": tr.direction_label,
-                    "dest_name": tr.dest_name,
-                    "nearest_id": tr.nearest_station_id,
-                    "nearest_name": tr.nearest_station_name,
-                    "nearest_mi": round(tr.nearest_station_miles, 2),
-                    "next_id": tr.next_station_id,
-                    "next_name": tr.next_station_name,
-                    "eta_label": eta_full,
-                    "eta_sec": round(eta_sec, 1),
-                    "is_due": due_flag,
-                    "is_approaching": tr.is_approaching,
-                    "is_delayed": tr.is_delayed,
-                    "is_holding": is_holding,
-                    "age_label": age_txt,
-                    "age_sec": age_sec,
-                    "age_color": age_color(age_sec),
-                    "tag": classify_train_tag(tr, now, age_sec),
-                    "prdt_label": tr.prediction_time.strftime("%H:%M:%S") if tr.prediction_time else "N/A",
-                    "prdt_age": prdt_age_txt,
-                    "moved_label": self.movement_tracker.format_last_moved(k, now),
-                    "heading_raw": int(round(tr.heading)),
-                    "lat": round(tr.lat, 6),
-                    "lon": round(tr.lon, 6),
-                    "x": round(wx, 2),
-                    "y": round(wy, 2),
-                    "heading": round(lane_hdg, 1),
-                    "smooth": smooth_info,
-                })
-
-            active_edges = []
-            for de, ref in self.bunching_tracker.active_edges.items():
-                if ref[0] not in polys_use:
-                    continue
-                epts = get_real_edge_display_points(ref[0], ref[1], ref[2], polys_use)
-                active_edges.append({
-                    "route": de[0], "from": de[1], "to": de[2],
-                    "label": format_edge_label(de),
-                    "points": [[round(p[0], 2), round(p[1], 2)] for p in epts],
-                    "mid": _polyline_mid_and_normal(epts),
-                })
-            edge_log = [
-                {
-                    "route": de[0], "from": de[1], "to": de[2],
-                    "label": format_edge_label(de),
-                    "active": de in self.bunching_tracker.active_edges,
-                    "count": cnt,
-                }
-                for de, cnt in sorted(
-                    self.bunching_tracker.edge_counts.items(),
-                    key=lambda kv: (0 if kv[0] in self.bunching_tracker.active_edges else 1, -kv[1], kv[0]),
-                )
-            ]
-            pair_log = [
-                {
-                    "fwd": pair[0], "rear": pair[1],
-                    "label": format_train_pair_label(pair),
-                    "count": cnt,
-                    "last_edge": list(self.bunching_tracker.pair_last_edge[pair]) if pair in self.bunching_tracker.pair_last_edge else None,
-                }
-                for pair, cnt in sorted(self.bunching_tracker.train_pair_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            ]
-
-            return {
-                "simulation_mode": self.simulation_mode,
-                "polling_active": self.polling_active,
-                "poll_interval": int(round(self.poll_interval)),
-                "smooth_mode": self.smooth_mode,
-                "show_bunching": self.show_bunching,
-                "status_message": self.status_message,
-                "status_is_error": self.status_is_error,
-                "api_ts": self.last_response_ts.strftime("%H:%M:%S") if self.last_response_ts else "N/A",
-                "rate_limit": {
-                    "tx_1m": snap.tx_last_minute,
-                    "max_1m": snap.max_per_minute,
-                    "tx_day": snap.tx_today,
-                    "max_day": snap.max_per_day,
-                    "next_poll_s": next_s,
-                },
-                "kpis": {
-                    "active": len(trains_out),
-                    "due": due_cnt,
-                    "bunching": len(active_edges),
-                    "delayed": delayed_cnt,
-                    "edge_events": sum(self.bunching_tracker.edge_counts.values()),
-                    "pair_events": len(self.bunching_tracker.train_pair_counts),
-                },
-                "trains": trains_out,
-                "bunched_edges": active_edges,
-                "bunching_log": {"edges": edge_log, "pairs": pair_log},
-            }
+            polys_use, proj_use, gkey = self._resolve_scene_geom_locked(view_params)
+            return self._build_state_locked(now, polys_use, proj_use, gkey)
 
     def build_station_payload(self, station_id: str) -> Optional[Dict[str, Any]]:
         sta = STATION_BY_ID.get(station_id)
@@ -969,7 +974,12 @@ class CTAWebState:
         now = chicago_now()
         with self._lock:
             arrivals = compute_station_next_trains(
-                station_id, self.trains, self._get_cached_seg_match, now, per_direction=3
+                station_id,
+                self.trains,
+                self._get_cached_seg_match,
+                now,
+                per_direction=3,
+                observed_headings=self.movement_tracker.observed_headings(),
             )
         dirs_out = []
         for bk in ("1", "5"):
@@ -983,7 +993,14 @@ class CTAWebState:
                 tr = e.train
                 sec = max(0, int(round(e.eta_seconds)))
                 if e.is_exact_eta:
-                    eta_txt = "Due" if sec <= 0 else (f"Due ({sec}s)" if (tr.is_approaching or sec <= cfg.DUE_THRESHOLD_SECONDS) else (f"{sec}s" if sec < 60 else f"{sec // 60}m {sec % 60:02d}s"))
+                    if sec <= 0:
+                        eta_txt = "Due"
+                    elif tr.is_approaching or sec <= cfg.DUE_THRESHOLD_SECONDS:
+                        eta_txt = f"Due ({sec}s)"
+                    elif sec < 60:
+                        eta_txt = f"{sec}s"
+                    else:
+                        eta_txt = f"{sec // 60}m {sec % 60:02d}s"
                 else:
                     eta_txt = f"~{sec}s" if sec < 60 else f"~{max(1, int(round(sec / 60.0)))}m"
                 items.append({
@@ -1000,8 +1017,15 @@ class CTAWebState:
         return {
             "id": sta.station_id,
             "name": sta.name,
-            "lines": [{"code": r, "short": CTA_LINES[r].short_name, "color": CTA_LINES[r].color, "text_color": CTA_LINES[r].text_color}
-                      for r in sta.lines if r in CTA_LINES],
+            "lines": [
+                {
+                    "code": r,
+                    "short": CTA_LINES[r].short_name,
+                    "color": CTA_LINES[r].color,
+                    "text_color": CTA_LINES[r].text_color,
+                }
+                for r in sta.lines if r in CTA_LINES
+            ],
             "directions": dirs_out,
         }
 
@@ -1020,10 +1044,11 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
             self.wfile.write(data)
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
-            self._send_bytes(json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", status)
+            data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8", status)
 
         @staticmethod
-        def _parse_view_params(qs: Dict[str, List[str]]):
+        def _parse_view_params(qs: Dict[str, List[str]]) -> Optional[ViewParams]:
             if "w" not in qs or "h" not in qs:
                 return None
             try:
@@ -1031,7 +1056,7 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
                 vh = max(200, min(4000, int(float(qs["h"][0]))))
                 vlat = float(qs.get("lat", [str((MAP_LAT_MIN + MAP_LAT_MAX) * 0.5)])[0])
                 vlon = float(qs.get("lon", [str((MAP_LON_MIN + MAP_LON_MAX) * 0.5)])[0])
-                vzoom = max(0.9, min(12.0, float(qs.get("zoom", ["1.0"])[0])))
+                vzoom = max(WEB_ZOOM_MIN, min(WEB_ZOOM_MAX, float(qs.get("zoom", ["1.0"])[0])))
                 raw_r = qs.get("routes", [",".join(ALL_ROUTE_CODES)])[0]
                 vroutes = tuple(r for r in raw_r.split(",") if r in CTA_LINES)
                 return (vw, vh, vlat, vlon, vzoom, vroutes)
@@ -1063,7 +1088,9 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
                 if sta_mode not in ("Auto", "All", "Off"):
                     sta_mode = "Auto"
                 inc_state = qs.get("include_state", ["0"])[0] == "1"
-                self._send_json(app_state.get_scene_payload(vw, vh, vlat, vlon, vzoom, vroutes, sta_mode, include_state=inc_state))
+                self._send_json(
+                    app_state.get_scene_payload(vw, vh, vlat, vlon, vzoom, vroutes, sta_mode, include_state=inc_state)
+                )
                 return
             if path == "/api/state":
                 self._send_json(app_state.build_state_payload(self._parse_view_params(qs)))
@@ -1079,17 +1106,28 @@ def _make_handler(app_state: CTAWebState, network_json: bytes):
             self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path
-            if path != "/api/control":
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/control":
                 self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                self._send_json({"error": "invalid content-length"}, HTTPStatus.BAD_REQUEST)
+                return
+            if length < 0 or length > _MAX_CONTROL_BODY_BYTES:
+                self._send_json({"error": "payload too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
-            except ValueError:
+            except (ValueError, UnicodeDecodeError):
                 self._send_json({"error": "invalid json"}, HTTPStatus.BAD_REQUEST)
                 return
-            state = app_state.apply_control(str(body.get("action", "")), body.get("value"))
+            if not isinstance(body, dict):
+                self._send_json({"error": "invalid json object"}, HTTPStatus.BAD_REQUEST)
+                return
+            vp = self._parse_view_params(parse_qs(parsed.query))
+            state = app_state.apply_control(str(body.get("action", "")), body.get("value"), view_params=vp)
             self._send_json(state)
 
     return _Handler
@@ -1113,7 +1151,7 @@ def create_server(
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     port: int = 0,
 ) -> Tuple[ThreadingHTTPServer, CTAWebState]:
-    network_json = json.dumps(build_network_payload()).encode("utf-8")
+    network_json = json.dumps(build_network_payload(), separators=(",", ":")).encode("utf-8")
     state = CTAWebState(start_simulated=start_simulated, poll_interval_seconds=poll_interval_seconds)
     server = ThreadingHTTPServer(("127.0.0.1", port), _make_handler(state, network_json))
     return server, state

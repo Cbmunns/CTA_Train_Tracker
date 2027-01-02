@@ -364,6 +364,7 @@ class SmoothMotionController:
         movement_timestamps: Optional[Dict[str, datetime]] = None,
         movement_now: Optional[datetime] = None,
         observed_headings: Optional[Dict[str, float]] = None,
+        seg_match_fn=None,
     ) -> None:
         """Ingest a fresh real-time poll (or initialize Smooth Mode).
 
@@ -378,9 +379,12 @@ class SmoothMotionController:
             key = _train_key(tr)
             active_keys.add(key)
 
-            seg_idx, edge_idx, edge_t, aligned_hdg = match_train_to_real_segment(
-                tr.lat, tr.lon, tr.route_code, tr.heading
-            )
+            if seg_match_fn is not None:
+                seg_idx, edge_idx, edge_t, _aligned_hdg = seg_match_fn(tr)
+            else:
+                seg_idx, edge_idx, edge_t, _aligned_hdg = match_train_to_real_segment(
+                    tr.lat, tr.lon, tr.route_code, tr.heading
+                )
             geom = TRACK_GEOMETRIES.get((tr.route_code, seg_idx))
             if geom is None:
                 continue
@@ -390,7 +394,7 @@ class SmoothMotionController:
             verified_s = s0 + edge_t * (s1 - s0)
             obs_hdg = observed_headings.get(key) if observed_headings is not None else None
             dir_sign = _infer_direction_sign(
-                geom, edge_idx, aligned_hdg, tr.next_station_id,
+                geom, edge_idx, tr.heading, tr.next_station_id,
                 tr_dr=tr.tr_dr, observed_heading_deg=obs_hdg,
             )
             gate_idx, gate_s, gate_sid = _resolve_gate_station(
@@ -710,23 +714,27 @@ class SmoothMotionController:
         if total_dt <= 0.0 or not self._states:
             return self.snapshot_results()
         if total_dt <= MAX_DT_SECONDS:
-            return self.step_all(total_dt, now)
+            self._step_all_inplace(total_dt, now)
+            return self.snapshot_results()
 
         n_steps = max(1, int(math.ceil(total_dt / MAX_DT_SECONDS)))
         step_dt = total_dt / n_steps
         now_tz = ensure_chicago_tz(now)
         start_ts = now_tz - timedelta(seconds=total_dt)
-        results = self.snapshot_results()
         for i in range(1, n_steps + 1):
             step_now = start_ts + timedelta(seconds=step_dt * i)
-            results = self.step_all(step_dt, step_now)
-        return results
+            self._step_all_inplace(step_dt, step_now)
+        return self.snapshot_results()
 
     def step_all(self, dt_seconds: float, now: datetime) -> Dict[str, SmoothMotionResult]:
         """Advance every tracked train by ``dt_seconds`` with linear kinematics."""
+        self._step_all_inplace(dt_seconds, now)
+        return self.snapshot_results()
+
+    def _step_all_inplace(self, dt_seconds: float, now: datetime) -> None:
         dt = max(0.0, min(MAX_DT_SECONDS, dt_seconds))
         if dt <= 0.0:
-            return self.snapshot_results()
+            return
 
         ceilings = self._compute_anti_pass_ceilings(now)
         max_push_mps = max(
@@ -814,8 +822,6 @@ class SmoothMotionController:
                     state.phase = cruise_reason
 
             self._store_result(state, geom)
-
-        return self.snapshot_results()
 
     def _store_result(self, state: SmoothTrainState, geom: TrackSegmentGeometry) -> None:
         edge_idx, t, heading = geom.edge_and_t(state.s_miles, state.dir_sign)

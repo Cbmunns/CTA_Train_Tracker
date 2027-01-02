@@ -50,7 +50,6 @@ from engine.cta_data import (
     ALL_ROUTE_CODES,
     CTA_LINES,
     LINE_TRACKS,
-    MOVEMENT_EPS_DEG,
     STATION_BY_ID,
     get_display_latlon,
     get_real_edge_bearing,
@@ -147,7 +146,7 @@ class CTAMapApp(tk.Tk):
 
         # Domain trackers & train state
         self.trains: List[TrainPosition] = []
-        self._train_seg_cache: Dict[Tuple[str, float, float, float, str, str], Tuple[int, int, float, float]] = {}
+        self._train_seg_cache: Dict[Tuple[str, float, float, float, str, str, Optional[float]], Tuple[int, int, float, float]] = {}
         self.movement_tracker = MovementTracker()
         self.bunching_tracker = BunchingTracker()
         self.last_response_ts: Optional[datetime] = None
@@ -362,7 +361,7 @@ class CTAMapApp(tk.Tk):
                 tr.lat, tr.lon, tr.route_code, tr.heading
             )
             dir_sign = infer_track_direction_sign(
-                tr.route_code, seg_idx, edge_idx, aligned_hdg,
+                tr.route_code, seg_idx, edge_idx, tr.heading,
                 tr_dr=tr.tr_dr, next_station_id=tr.next_station_id,
                 observed_heading_deg=obs_hdg,
             )
@@ -779,7 +778,11 @@ class CTAMapApp(tk.Tk):
         self._redraw_map()
 
     def _update_bunching_state(self, trains: List[TrainPosition]) -> None:
-        self.bunching_tracker.update(trains, self._get_cached_seg_match)
+        self.bunching_tracker.update(
+            trains,
+            self._get_cached_seg_match,
+            observed_headings=self.movement_tracker.observed_headings(),
+        )
         self._refresh_bunching_log()
 
     def _reset_bunching_counts(self) -> None:
@@ -878,6 +881,8 @@ class CTAMapApp(tk.Tk):
                         initialize_at_eta=False,
                         movement_timestamps=self.movement_tracker.movement_timestamps(),
                         movement_now=self.last_response_ts or now,
+                        observed_headings=self.movement_tracker.observed_headings(),
+                        seg_match_fn=self._get_cached_seg_match,
                     )
                     self._smooth_results = self._motion_ctrl.snapshot_results()
                 else:
@@ -1013,12 +1018,11 @@ class CTAMapApp(tk.Tk):
         if self._drag_state is not None:
             return
         hit_train = self.renderer.find_train_at(event.x, event.y)
-        any_sta = self.renderer.find_station_at(event.x, event.y) if hit_train is None else None
-        hit_sta: Optional[str] = (
-            self.renderer.find_station_at(event.x, event.y, include_labels=False)
-            if (hit_train is None and self.station_label_mode.get() == "Off")
-            else None
+        node_sta = self.renderer.find_station_at(event.x, event.y, include_labels=False) if hit_train is None else None
+        any_sta = node_sta if node_sta is not None else (
+            self.renderer.find_station_at(event.x, event.y) if hit_train is None else None
         )
+        hit_sta: Optional[str] = node_sta if self.station_label_mode.get() == "Off" else None
 
         interactive = (hit_train is not None) or (any_sta is not None)
         desired_cursor = "hand2" if interactive else "fleur"
@@ -1042,13 +1046,7 @@ class CTAMapApp(tk.Tk):
         self.selected_station_id = None
         tr = self._find_train_by_key(key)
         if tr is not None:
-            d_lat, d_lon = (
-                get_display_latlon(tr.nearest_station_id)
-                if tr.nearest_station_id in STATION_BY_ID
-                else (tr.snapped_lat, tr.snapped_lon)
-            )
-            self.viewport.center_lat = (tr.snapped_lat + d_lat) * 0.5
-            self.viewport.center_lon = (tr.snapped_lon + d_lon) * 0.5
+            self.viewport.center_lat, self.viewport.center_lon = self._train_display_latlon(tr)
             if self.viewport.zoom < icfg.TREE_SELECT_MIN_ZOOM:
                 self.viewport.zoom = icfg.TREE_SELECT_TARGET_ZOOM
         self._redraw_map()
@@ -1192,6 +1190,7 @@ class CTAMapApp(tk.Tk):
                     initialize_at_eta=False,
                     movement_now=obs_ts,
                     observed_headings=self.movement_tracker.observed_headings(),
+                    seg_match_fn=self._get_cached_seg_match,
                 )
                 self._smooth_results = self._motion_ctrl.snapshot_results()
                 mode_word = "Simulated" if self.simulation_mode else "Live"
@@ -1206,7 +1205,7 @@ class CTAMapApp(tk.Tk):
                     f"across all 8 lines (1 API transaction{sched_note})."
                 )
                 self.status_is_error = False
-                if not self.smooth_mode:
+                if not self.smooth_mode and self._drag_state is None:
                     self._redraw_map(now=cur_now)
                     did_redraw = True
                 if self.sidebar_panel.visible:

@@ -240,6 +240,7 @@ class MapCanvasRenderer:
         self.last_line_width: int = icfg.LINE_WIDTH_MIN
         self._label_fonts: Dict[Tuple[int, bool], tkfont.Font] = {}
         self._counter_measure_cache: Dict[Tuple[str, int], Tuple[float, float]] = {}
+        self._station_card_cache: Optional[Tuple[Tuple[object, ...], str]] = None
 
     def get_label_font(self, size: int, bold: bool) -> tkfont.Font:
         key = (size, bold)
@@ -1047,12 +1048,9 @@ class MapCanvasRenderer:
             f"Last Moved: {moved_age_txt}{smooth_line}"
         )
 
-        same_color_train_boxes: List[Tuple[float, float, float, float]] = []
-        for idx_t, (tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
-            if tr_t.route_code != tr.route_code:
-                continue
-            pad_r = (pr_t * cfg.HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t) + icfg.CALLOUT_TRAIN_OBSTACLE_PAD_PX
-            same_color_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
+        same_color_train_boxes = self._build_train_obstacle_boxes(
+            positioned, overlapping_idxs, route_filter=tr.route_code
+        )
 
         self._draw_callout_card(
             c=c,
@@ -1120,30 +1118,32 @@ class MapCanvasRenderer:
             capstyle=tk.ROUND, tags=("dynamic", "station_callout_highlight"),
         )
 
-        arrivals = compute_station_next_trains(
-            station_id=station_id,
-            trains=trains,
-            seg_match_fn=seg_match_fn,
-            now=now,
-            visible_route_set=visible_route_set,
-            per_direction=3,
+        card_key: Tuple[object, ...] = (
+            station_id, int(now.timestamp()), id(trains), tuple(visible_sta_routes),
         )
-        card_txt = format_station_arrivals_card(
-            station_id=station_id,
-            arrivals=arrivals,
-            visible_route_set=visible_route_set,
-        )
+        if self._station_card_cache is not None and self._station_card_cache[0] == card_key:
+            card_txt = self._station_card_cache[1]
+        else:
+            arrivals = compute_station_next_trains(
+                station_id=station_id,
+                trains=trains,
+                seg_match_fn=seg_match_fn,
+                now=now,
+                visible_route_set=visible_route_set,
+                per_direction=3,
+            )
+            card_txt = format_station_arrivals_card(
+                station_id=station_id,
+                arrivals=arrivals,
+                visible_route_set=visible_route_set,
+            )
+            self._station_card_cache = (card_key, card_txt)
         if not card_txt:
             return
 
         # Avoid covering labels, nodes, ALL visible trains, and same-color track lines
         # (other-colored lines are intentionally excluded so the popup may cover them).
-        all_train_boxes: List[Tuple[float, float, float, float]] = []
-        for idx_t, (_tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
-            pad_r = (
-                pr_t * cfg.HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t
-            ) + icfg.CALLOUT_TRAIN_OBSTACLE_PAD_PX
-            all_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
+        all_train_boxes = self._build_train_obstacle_boxes(positioned, overlapping_idxs)
 
         same_color_tracks: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
         for r_code in visible_sta_routes:
@@ -1163,6 +1163,22 @@ class MapCanvasRenderer:
             box_tag="station_callout",
             text_tag="station_callout_text",
         )
+
+    @staticmethod
+    def _build_train_obstacle_boxes(
+        positioned: List[Tuple[TrainPosition, str, float, float, float, float, bool, bool, bool]],
+        overlapping_idxs: Set[int],
+        route_filter: Optional[str] = None,
+    ) -> List[Tuple[float, float, float, float]]:
+        boxes: List[Tuple[float, float, float, float]] = []
+        for idx_t, (tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
+            if route_filter is not None and tr_t.route_code != route_filter:
+                continue
+            pad_r = (
+                pr_t * cfg.HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t
+            ) + icfg.CALLOUT_TRAIN_OBSTACLE_PAD_PX
+            boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
+        return boxes
 
     @staticmethod
     def _polyline_midpoint_and_normal(

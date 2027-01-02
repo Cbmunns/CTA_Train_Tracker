@@ -1,16 +1,17 @@
 # Chicago CTA 'L' Active Train Map — Subsystem Flowcharts
 
-*Source-verified Mermaid diagrams (`main` `95e1f7e` + local refactoring).*
+*Source-verified Mermaid diagrams (`exp-visualwork` branch — desktop Tkinter UI + zero-dependency Web UI).*
 
 | # | Subsystem | Modules | Core Responsibility |
 |---|---|---|---|
-| 1 | Startup & Event Loop | `frontend/cta_map_app.py`, `backend/cta_time.py`, `backend/cta_logging.py` | CLI, `2–10s` Poll slider, Chicago tz, redacted logging, `_mode_generation` + single-flight locks, cached telemetry/status, resilient `16 ms`/`1000 ms` loop |
+| 1 | Startup & Event Loop | `frontend/cta_map_app.py`, `backend/cta_time.py`, `backend/cta_logging.py` | CLI, `2–10s` Poll slider, Chicago tz, redacted logging, `_mode_generation` + single-flight locks, drag-safe redraws, cached telemetry/status, resilient `16 ms`/`1000 ms` loop |
 | 2 | Hard Rate Limiter | `backend/cta_rate_limiter.py` | Monotonic `<= 30 tx/min`, atomic UTC `<= 50k tx/day` |
 | 3 | API Client & Simulator | `backend/cta_api.py`, `backend/cta_simulator.py` | Pre-quota checks, sanitized HTTP/sim transport, live-only/finite/dedup parser |
-| 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `_find_closest_real_edge()`, `infer_track_direction_sign()`, `RoundedPolyline._edge_arc_cache` projection |
-| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `_locate_edge_t()` lookup, `>=2` sta warp catch, `5.6 mph/s` accel/decel, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates |
+| 4 | Corridor Geometry | `engine/cta_geometry.py`, `engine/cta_network.py` | Parallel lanes, rounded corners, Y-merge trims, `_angular_diff_deg()`, `_find_closest_real_edge()`, `infer_track_direction_sign()` (raw heading), guarded `RoundedPolyline._edge_arc_cache` projection |
+| 5 | Smooth Kinematics | `engine/cta_motion.py` | Persistent background tracking, `seg_match_fn` reuse, `_step_all_inplace()`, `_locate_edge_t()`, `>=2` sta warp catch, `5.6 mph/s` accel/decel, `±0.25 mi` stop/`3×` speed, strict `> 0.02 mi` gates |
 | 6 | Labels & Callouts | `engine/cta_labels.py` | Progressive zoom tiers, 64 px collision & callout spatial grids, single-pass/targeted station axes, 45° E/W labels, same-color avoidance |
-| 7 | Rendering, Bunching & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer `RenderState` canvas + `_counter_measure_cache`, real-GPS `BunchingTracker`, `MovementTracker`, `compute_station_next_trains()` O(1) pre-filter, `BunchingLogWindow` scrollbars, diffed 7-col sidebar |
+| 7 | Desktop Rendering & UI | `frontend/cta_renderer.py`, `engine/cta_bunching.py`, `frontend/cta_sidebar.py`, `frontend/cta_widgets.py` | 2-layer `RenderState` canvas + memoized 3+3 station callouts + `_build_train_obstacle_boxes()`, `observed_headings`-aware real-GPS `BunchingTracker`, `MovementTracker`, `ActiveTrainsSidebar` (pre-reorder delete, cached widths, suppressed programmatic select) |
+| 8 | Zero-Dep Web UI | `web_app.py`, `web/server.py`, `web/static/index.html`, `web/static/app.css`, `web/static/app.js` | Localhost `ThreadingHTTPServer`, lightweight `/api/network`, atomic `/api/scene?include_state=1`, cached bunching logs/edges, Hybrid 3+5 glass chrome, Dark Mode, Type C railcars, 60fps `rAF` Smooth interpolation, bounded camera, stationary same-color-avoiding callouts |
 
 ---
 
@@ -22,7 +23,7 @@ flowchart TD
     B --> C["Schedule _fit_map_to_network() (150ms) & _tick_loop() (200ms)"]
     subgraph Loop["_tick_loop() — try/except/finally guarded by _closing"]
         C --> D["chicago_now() & _drain_results(): drop stale gen != _mode_generation"]
-        D -- "ok (FetchResult)" --> E["Update trains, MovementTracker(obs_ts), BunchingTracker, always sync SmoothMotionController(movement_now=obs_ts)"]
+        D -- "ok (FetchResult)" --> E["Update trains, MovementTracker(obs_ts), BunchingTracker(observed_headings), sync SmoothMotionController(seg_match_fn); redraw only if !smooth & !dragging"]
         D -- "ratelimit / err" --> F["Back off or log redacted error (with worker exc_info); update status"]
         E --> G{"polling_active & idle & due?"}
         F --> G
@@ -84,8 +85,8 @@ flowchart TD
     A["Import: build _REAL_TRACK_EDGES, _REAL_EDGE_BEARINGS/MILES, _REAL_TO_DISPLAY_SLICE, validate_map_data()"] --> B["Static redraw: compute_corridor_lanes()"]
     B --> C["Sort routes per edge (LOOP/GLOBAL order); fixed trunk offsets; forced East normal on (_SE_BEND,_ROOS_N)"]
     C --> D["Intersect offset lines, anti-foldback Y-merge clamps, round_polyline_corners() -> RoundedPolyline"]
-    D --> E["Train projection: _find_closest_real_edge() -> match_train_to_real_segment() + infer_track_direction_sign() (Loop > GPS > trDr > next_sid > heading)"]
-    E --> F["Lookup _REAL_TO_DISPLAY_SLICE -> bisect_left on RoundedPolyline._edge_arc_cache -> (sx, sy, lane_heading)"]
+    D --> E["Train projection: _find_closest_real_edge() -> match_train_to_real_segment() + infer_track_direction_sign(raw heading) (Loop > GPS > trDr > next_sid > heading)"]
+    E --> F["Guard best_seg bounds -> _REAL_TO_DISPLAY_SLICE -> bisect_left on RoundedPolyline._edge_arc_cache -> (sx, sy, lane_heading)"]
 ```
 
 ---
@@ -94,20 +95,20 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph Sync["sync_trains() (every poll, both Realtime & Smooth)"]
-        A1["Match GPS -> verified_s; infer_track_direction_sign(); symmetric +/-0.02 mi _resolve_gate_station()"] --> A2{"Same route/seg/dir within 3.5 mi?"}
+    subgraph Sync["sync_trains() (every poll, reuses seg_match_fn)"]
+        A1["Reuse cached match -> verified_s; infer_track_direction_sign(raw heading, obs_hdg); symmetric +/-0.02 mi _resolve_gate_station()"] --> A2{"Same route/seg/dir within 3.5 mi?"}
         A2 -- "No" --> A3["Init SmoothTrainState (seeded from movement_now / movement_timestamps)"]
         A2 -- "Yes" --> A4["Update ETA; if >=2 stations from verified_s: warp to verified_s; else if moved (>1e-5 deg) & strictly > gate+0.02 mi: advance gate"]
     end
 
-    subgraph Step["advance_by(dt, now) -> sub-steps <= 0.25s -> step_all()"]
+    subgraph Step["advance_by(dt, now) -> in-place sub-steps <= 0.25s (_step_all_inplace)"]
         B1["Sort each track group rear->front; compute Rule 2 +0.05 mi anti-pass ceilings"] --> B2{"At gate (<= 0.0002 mi & speed <= accel*dt)?"}
         B2 -- "Yes" --> B3["Hold at eff_gate (0 mph, 'Holding')"]
         B2 -- "No" --> B4["Target speed from delta = (s - verified_s)*dir_sign"]
         B4 -- "delta > +0.25 mi" --> B5["0.0 mph ('Stopped')"]
         B4 -- "delta < -0.25 mi" --> B6["3x cruise speed (96 mph, 'Catching up')"]
         B4 -- "Within +/-0.25 mi" --> B7["ETA baseline + bidirectional delta trim (12..55 mph; 0.75x past +0.12 mi)"]
-        B5 --> B8["Cap by braking envelope (0.88 safety); ramp <= 5.6 mph/s; trapezoidal ds; return snapshot_results()"]
+        B5 --> B8["Cap by braking envelope (0.88 safety); ramp <= 5.6 mph/s; trapezoidal ds; single snapshot_results() at end"]
         B6 --> B8
         B7 --> B8
     end
@@ -127,7 +128,7 @@ flowchart TD
 
 ---
 
-## 7. Two-Layer Rendering, Bunching & Sidebar (`cta_renderer.py`, `cta_bunching.py`, `cta_sidebar.py`)
+## 7. Desktop Rendering, Bunching & Sidebar (`cta_renderer.py`, `cta_bunching.py`, `cta_sidebar.py`)
 
 ```mermaid
 flowchart TD
@@ -135,14 +136,42 @@ flowchart TD
         A1["Zero-Tcl make_projector(); rebuild static layer only when viewport/filters/sta_mode change"] --> A2["Static: water/grid, track halos+strokes, Loop chevrons (zoom>=2.8), transfer links, station nodes, labels"]
         A2 --> A3["Dynamic: selected station rings, bunching highlights (below station_node) + pointer arrows (above)"]
         A3 --> A4["Project trains (smooth_results if smooth_mode else GPS); 1.25x dots or 1.5x half-circles + 1.5x G/Y/R arrows + _counter_measure_cache"]
-        A4 --> A5["Off-mode station pins; hovered/selected train -> _draw_train_callout() else clicked station -> compute_station_next_trains() O(1) route filter -> _draw_station_callout() (3+3)"]
+        A4 --> A5["Off-mode station pins; _build_train_obstacle_boxes(); hovered/selected train -> _draw_train_callout() else memoized 1 Hz _draw_station_callout() (3+3)"]
     end
 
-    subgraph Bunching["BunchingTracker.update() (real GPS only)"]
+    subgraph Bunching["BunchingTracker.update() (real GPS + observed_headings)"]
         K1["find_bunched_edge_details(): same line & authoritative dir, +/-0.02 mi adjacency, no reverse Loop/same-node double-count"] --> K2["Inactive->Active: increment edge_counts & fwd/rear train_pair_counts; refresh BunchingLogWindow (vertical scrollbars)"]
     end
 
     subgraph Sidebar["ActiveTrainsSidebar (skipped when collapsed)"]
-        S1["Filter by line + search, dedup train_key, sort 7 cols, diff via _row_cache & _last_detail_text, auto-size cols & launch sash, tag delayed>stale>aging>fresh"]
+        S1["Filter & dedup -> delete stale rows BEFORE reorder -> diff _row_cache & _last_detail_text -> cached heading/cell widths -> guard programmatic sync_selection"]
     end
+```
+
+---
+
+## 8. Zero-Dependency Web UI (`web_app.py`, `web/server.py`, `web/static/*`)
+
+```mermaid
+flowchart TD
+    subgraph Server["web/server.py (127.0.0.1 ThreadingHTTPServer)"]
+        W1["CTAWebState._loop(): background poll (2-10s) + 60 Hz Smooth advance_by() only when smooth_mode=True"] --> W2["Poll worker: CTATrainClient (hard 30/min & 50k/day caps) -> MovementTracker -> BunchingTracker + cached logs -> SmoothMotionController"]
+        W3["GET /api/network: lightweight <8KB static metadata, palette & track_bounds"]
+        W4["GET /api/scene?include_state=1: compute_corridor_lanes() + compute_station_label_layout() + single-lock projected state"]
+        W5["GET /api/state & POST /api/control (<=64KB): reuse cached _scene_geom & bunched_edges_cache; compact JSON"]
+        W6["GET /api/station/<id>: compute_station_next_trains(3+3, observed_headings)"]
+    end
+
+    subgraph Client["web/static/app.js + app.css + index.html"]
+        C1["init(): apply saved Dark/Light theme -> fetch /api/network -> setDefaultCam() (drawer starts minimized) -> refreshScene(true)"] --> C2["renderScene(): DocumentFragment tracks, Loop arrows, transfers, nodes, cta_labels; index stationById & sceneTrackSegs"]
+        C2 --> C3["55ms (Smooth) / 800ms (Realtime) fetchState() + 60fps requestAnimationFrame shortest-angle Type C railcar interpolation"]
+        C3 --> C4["Delegated hover/click on SVG layers, table & modal; memoized bunching/rings; skip table DOM when drawer collapsed"]
+        C4 --> C5["Stationary 256px tabular-nums callout: chooseClearBox() avoids same-color tracks/trains within 20-164px; leader line tracks at 60fps"]
+        C2 --> C6["Normalized wheel zoom (0.95x-12.0x) + clampCamera(track_bounds) + instant scaled preview transform -> atomic refreshScene()"]
+    end
+
+    C1 --> W3
+    C6 --> W4
+    C3 --> W5
+    C4 --> W6
 ```

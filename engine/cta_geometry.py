@@ -614,10 +614,14 @@ def _project_point_to_segment(
     return t, (px - qx) ** 2 + (py - qy) ** 2
 
 
+def _angular_diff_deg(a: float, b: float) -> float:
+    """Return smallest unsigned angular difference in degrees ``[0, 180]``."""
+    return abs(((a - b + 180.0) % 360.0) - 180.0)
+
+
 def _align_heading(segment_bearing: float, target_heading: float) -> float:
     """Flip ``segment_bearing`` by 180° if opposite to ``target_heading``."""
-    diff = abs(((segment_bearing - target_heading + 180.0) % 360.0) - 180.0)
-    return (segment_bearing + 180.0) % 360.0 if diff > 90.0 else segment_bearing
+    return (segment_bearing + 180.0) % 360.0 if _angular_diff_deg(segment_bearing, target_heading) > 90.0 else segment_bearing
 
 
 def _find_closest_real_edge(
@@ -710,10 +714,10 @@ def project_train_to_screen_lane(
         else match_train_to_real_segment(raw_lat, raw_lon, route_code, heading_deg)
     )
 
-    disp_poly = screen_polys[best_seg]
-    disp_span = _REAL_TO_DISPLAY_SLICE.get((route_code, best_seg, best_edge))
+    disp_poly = screen_polys[best_seg] if 0 <= best_seg < len(screen_polys) else None
+    disp_span = _REAL_TO_DISPLAY_SLICE.get((route_code, best_seg, best_edge)) if disp_poly is not None else None
 
-    if disp_span is not None:
+    if disp_poly is not None and disp_span is not None:
         # Determine travel sign along the display polyline from dir_sign (or best_heading vs real edge).
         # Using polyline orientation directly avoids 180-deg arrow flips on sharp schematic corners.
         if dir_sign is not None:
@@ -721,8 +725,7 @@ def project_train_to_screen_lane(
         else:
             real_fwd = get_real_edge_bearing(route_code, best_seg, best_edge)
             if real_fwd is not None:
-                diff = abs(((real_fwd - best_heading + 180.0) % 360.0) - 180.0)
-                edge_dir = 1 if diff <= 90.0 else -1
+                edge_dir = 1 if _angular_diff_deg(real_fwd, best_heading) <= 90.0 else -1
             else:
                 edge_dir = 1
 
@@ -1047,7 +1050,7 @@ def infer_track_direction_sign(
 
     # 2. Observed real GPS displacement along this track edge overrides stale API trDr.
     if observed_heading_deg is not None and fwd_brng is not None:
-        obs_diff = abs(((fwd_brng - observed_heading_deg + 180.0) % 360.0) - 180.0)
+        obs_diff = _angular_diff_deg(fwd_brng, observed_heading_deg)
         if obs_diff <= 60.0:
             return 1
         if obs_diff >= 120.0:
@@ -1067,7 +1070,7 @@ def infer_track_direction_sign(
 
     hdg_sign: Optional[int] = None
     if fwd_brng is not None and abs(heading_deg) > 1e-6:
-        hdg_diff = abs(((fwd_brng - heading_deg + 180.0) % 360.0) - 180.0)
+        hdg_diff = _angular_diff_deg(fwd_brng, heading_deg)
         if hdg_diff <= 55.0:
             hdg_sign = 1
         elif hdg_diff >= 125.0:
@@ -1088,8 +1091,7 @@ def infer_track_direction_sign(
 
     if fwd_brng is None:
         return 1
-    diff = abs(((fwd_brng - heading_deg + 180.0) % 360.0) - 180.0)
-    return 1 if diff <= 90.0 else -1
+    return 1 if _angular_diff_deg(fwd_brng, heading_deg) <= 90.0 else -1
 
 
 def get_real_edge_display_points(
