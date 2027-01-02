@@ -648,7 +648,7 @@
     const degs = [0, 180, -90, 90, -35, 35, -145, 145, -60, 60, -120, 120, -20, 20, -160, 160];
     return degs.map((d) => [Math.cos((d * Math.PI) / 180), Math.sin((d * Math.PI) / 180)]);
   })();
-  const _CALLOUT_GAPS = [24, 44, 70, 102, 138, 180, 228, 282, 344];
+  const _CALLOUT_GAPS = [20, 34, 52, 74, 98, 128, 164];
   let _calloutState = null; // { sx, sy, routes, accent, box }
 
   function segmentIntersectsRect(x1, y1, x2, y2, rx0, ry0, rx1, ry1, pad) {
@@ -670,11 +670,11 @@
   }
 
   /**
-   * Place a floating box (train info, station info, or pinned label) in the closest
-   * open pocket that does NOT cover trains, station nodes, labels, or tracks
-   * (especially tracks & trains matching `targetRoutes`).
+   * Place a floating box (train info, station info, or pinned label) CLOSE to its target,
+   * strictly avoiding ONLY same-color tracks & trains (plus the target node/train itself).
+   * Covering unrelated-color tracks/trains is allowed (only a mild tie-breaker).
    */
-  function chooseClearBox(anchorX, anchorY, boxW, boxH, targetRoutes = [], startGap = 24) {
+  function chooseClearBox(anchorX, anchorY, boxW, boxH, targetRoutes = [], startGap = 20) {
     const stage = $("map-stage").getBoundingClientRect();
     const drawerEl = $("drawer");
     const minX = 128;
@@ -685,83 +685,80 @@
     const maxY0 = Math.max(minY, maxBottom - boxH);
 
     const routeSet = new Set(targetRoutes || []);
-    const trainBoxes = [];
-    const nodeBoxes = [];
-    const labelBoxes = [];
+    const sameTrainBoxes = [];
+    const otherTrainBoxes = [];
+    const anchorBox = [anchorX - 16, anchorY - 16, anchorX + 16, anchorY + 16];
 
     if (STATE && SCENE) {
       const lw = SCENE.line_width || 4;
-      const trPadX = (SCENE.zoom >= NET.thresholds.counter_min_zoom ? Math.max(29, lw * 5.2) : Math.max(17, lw * 4.4)) * 0.55 + 7;
+      const trPadX = (SCENE.zoom >= NET.thresholds.counter_min_zoom ? Math.max(29, lw * 5.2) : Math.max(17, lw * 4.4)) * 0.52 + 5;
       const trPadY = trPadX * 0.85;
       for (const t of STATE.trains) {
         if (!visibleLines.has(t.route)) continue;
-        trainBoxes.push({ x0: t.x - trPadX, y0: t.y - trPadY, x1: t.x + trPadX, y1: t.y + trPadY, same: routeSet.has(t.route) });
-      }
-    }
-    if (SCENE) {
-      for (const s of SCENE.stations) {
-        const pad = s.is_pill ? s.pill_outer * 0.5 + 5 : s.r + 5;
-        nodeBoxes.push([Math.min(s.pa[0], s.pb[0]) - pad, Math.min(s.pa[1], s.pb[1]) - pad, Math.max(s.pa[0], s.pb[0]) + pad, Math.max(s.pa[1], s.pb[1]) + pad]);
-      }
-      for (const lb of SCENE.labels) {
-        if (lb.box) labelBoxes.push([lb.box[0] - 3, lb.box[1] - 3, lb.box[2] + 3, lb.box[3] + 3]);
+        const tb = [t.x - trPadX, t.y - trPadY, t.x + trPadX, t.y + trPadY];
+        if (routeSet.has(t.route)) sameTrainBoxes.push(tb);
+        else otherTrainBoxes.push(tb);
       }
     }
 
-    const trackSegs = [];
+    const sameTrackSegs = [];
+    const otherTrackSegs = [];
     if (SCENE && SCENE.tracks) {
       for (const [code, polys] of Object.entries(SCENE.tracks)) {
-        const same = routeSet.has(code);
+        const dst = routeSet.has(code) ? sameTrackSegs : otherTrackSegs;
         for (const pts of polys) {
           for (let i = 0; i < pts.length - 1; i++) {
             const p0 = pts[i], p1 = pts[i + 1];
             const minSx = Math.min(p0[0], p1[0]), maxSx = Math.max(p0[0], p1[0]);
             const minSy = Math.min(p0[1], p1[1]), maxSy = Math.max(p0[1], p1[1]);
             if (maxSx < minX - 20 || minSx > maxRight + 20 || maxSy < minY - 20 || minSy > maxBottom + 20) continue;
-            trackSegs.push([p0[0], p0[1], p1[0], p1[1], minSx, minSy, maxSx, maxSy, same]);
+            dst.push([p0[0], p0[1], p1[0], p1[1], minSx, minSy, maxSx, maxSy]);
           }
         }
       }
     }
 
-    const trackPad = SCENE ? Math.max(6, SCENE.line_width * 0.85 + 4) : 7;
+    const trackPad = SCENE ? Math.max(5, SCENE.line_width * 0.8 + 3) : 6;
 
     const scoreBox = (bx0, by0) => {
       const bx1 = bx0 + boxW, by1 = by0 + boxH;
       let pen = 0;
-      let clear = true;
+      let clearSame = true;
 
-      for (let i = 0; i < trainBoxes.length; i++) {
-        const tb = trainBoxes[i];
-        if (bx0 < tb.x1 && bx1 > tb.x0 && by0 < tb.y1 && by1 > tb.y0) {
-          const area = (Math.min(bx1, tb.x1) - Math.max(bx0, tb.x0)) * (Math.min(by1, tb.y1) - Math.max(by0, tb.y0));
-          pen += area * 2.5 + (tb.same ? 4200 : 1800);
-          clear = false;
+      // Never cover the clicked/hovered anchor itself
+      if (bx0 < anchorBox[2] && bx1 > anchorBox[0] && by0 < anchorBox[3] && by1 > anchorBox[1]) {
+        pen += 5000;
+        clearSame = false;
+      }
+      // Strictly avoid SAME-color trains
+      for (let i = 0; i < sameTrainBoxes.length; i++) {
+        const tb = sameTrainBoxes[i];
+        if (bx0 < tb[2] && bx1 > tb[0] && by0 < tb[3] && by1 > tb[1]) {
+          const area = (Math.min(bx1, tb[2]) - Math.max(bx0, tb[0])) * (Math.min(by1, tb[3]) - Math.max(by0, tb[1]));
+          pen += area * 2.5 + 3200;
+          clearSame = false;
         }
       }
-      for (let i = 0; i < trackSegs.length; i++) {
-        const sg = trackSegs[i];
+      // Strictly avoid SAME-color tracks
+      for (let i = 0; i < sameTrackSegs.length; i++) {
+        const sg = sameTrackSegs[i];
         if (bx1 < sg[4] - trackPad || bx0 > sg[6] + trackPad || by1 < sg[5] - trackPad || by0 > sg[7] + trackPad) continue;
         if (segmentIntersectsRect(sg[0], sg[1], sg[2], sg[3], bx0, by0, bx1, by1, trackPad)) {
-          pen += sg[8] ? 1800 : 520;
-          clear = false;
+          pen += 1400;
+          clearSame = false;
         }
       }
-      for (let i = 0; i < nodeBoxes.length; i++) {
-        const nb = nodeBoxes[i];
-        if (bx0 < nb[2] && bx1 > nb[0] && by0 < nb[3] && by1 > nb[1]) {
-          pen += (Math.min(bx1, nb[2]) - Math.max(bx0, nb[0])) * (Math.min(by1, nb[3]) - Math.max(by0, nb[1])) + 280;
-          clear = false;
-        }
+      // Mild tie-breaker only for OTHER-color trains & tracks (allowed to cover!)
+      for (let i = 0; i < otherTrainBoxes.length; i++) {
+        const tb = otherTrainBoxes[i];
+        if (bx0 < tb[2] && bx1 > tb[0] && by0 < tb[3] && by1 > tb[1]) pen += 28;
       }
-      for (let i = 0; i < labelBoxes.length; i++) {
-        const lb = labelBoxes[i];
-        if (bx0 < lb[2] && bx1 > lb[0] && by0 < lb[3] && by1 > lb[1]) {
-          pen += (Math.min(bx1, lb[2]) - Math.max(bx0, lb[0])) * (Math.min(by1, lb[3]) - Math.max(by0, lb[1])) * 0.7;
-          clear = false;
-        }
+      for (let i = 0; i < otherTrackSegs.length; i++) {
+        const sg = otherTrackSegs[i];
+        if (bx1 < sg[4] - 2 || bx0 > sg[6] + 2 || by1 < sg[5] - 2 || by0 > sg[7] + 2) continue;
+        if (segmentIntersectsRect(sg[0], sg[1], sg[2], sg[3], bx0, by0, bx1, by1, 2)) pen += 6;
       }
-      return { pen, clear };
+      return { pen, clear: clearSame };
     };
 
     const seen = new Set();
@@ -780,32 +777,33 @@
         seen.add(key);
 
         const { pen, clear } = scoreBox(bx0, by0);
-        if (clear) return { x: bx0, y: by0, score: 0, clear: true };
-        const dist = Math.hypot((bx0 + boxW * 0.5) - anchorX, (by0 + boxH * 0.5) - anchorY);
-        const total = pen + dist * 0.12;
-        if (total < best.score) best = { x: bx0, y: by0, score: total, clear: false };
+        const cx = Math.max(bx0, Math.min(bx0 + boxW, anchorX));
+        const cy = Math.max(by0, Math.min(by0 + boxH, anchorY));
+        const edgeDist = Math.hypot(cx - anchorX, cy - anchorY);
+        const total = pen + edgeDist * 2.2;
+        if (total < best.score) best = { x: bx0, y: by0, score: total, clear };
       }
+      // Once a close ring already holds a same-color-clear pocket, stop searching farther away!
+      if (best.clear && gap >= 74) return best;
     }
 
-    // Coarse pocket scan sorted nearest-first for tight Loop viewports
-    const stepX = Math.max(20, Math.min(34, (maxX0 - minX) / 14 || 26));
-    const stepY = Math.max(20, Math.min(34, (maxY0 - minY) / 16 || 26));
-    const cands = [];
-    for (let x = minX; x <= maxX0; x += stepX) {
-      for (let y = minY; y <= maxY0; y += stepY) {
+    // Tight fallback scan within ~200px if all radial rings hit same-color tracks (e.g., dense 5-line Loop hub)
+    const rMinX = Math.max(minX, anchorX - boxW - 180);
+    const rMaxX = Math.min(maxX0, anchorX + 180);
+    const rMinY = Math.max(minY, anchorY - boxH - 180);
+    const rMaxY = Math.min(maxY0, anchorY + 180);
+    for (let x = rMinX; x <= rMaxX; x += 22) {
+      for (let y = rMinY; y <= rMaxY; y += 22) {
         const key = `${Math.round(x * 0.5)}_${Math.round(y * 0.5)}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        cands.push([Math.hypot((x + boxW * 0.5) - anchorX, (y + boxH * 0.5) - anchorY), x, y]);
+        const { pen, clear } = scoreBox(x, y);
+        const cx = Math.max(x, Math.min(x + boxW, anchorX));
+        const cy = Math.max(y, Math.min(y + boxH, anchorY));
+        const edgeDist = Math.hypot(cx - anchorX, cy - anchorY);
+        const total = pen + edgeDist * 2.2;
+        if (total < best.score) best = { x, y, score: total, clear };
       }
-    }
-    cands.sort((a, b) => a[0] - b[0]);
-    for (let i = 0; i < cands.length; i++) {
-      const [dist, x, y] = cands[i];
-      const { pen, clear } = scoreBox(x, y);
-      if (clear) return { x, y, score: 0, clear: true };
-      const total = pen + dist * 0.12;
-      if (total < best.score) best = { x, y, score: total, clear: false };
     }
     return best;
   }
@@ -853,9 +851,10 @@
         }
       }
     }
+    const routeSet = new Set(_calloutState.routes || []);
     const [bx0, by0, bx1, by1] = _calloutState.box;
     for (const t of STATE.trains) {
-      if (!visibleLines.has(t.route)) continue;
+      if (!visibleLines.has(t.route) || !routeSet.has(t.route)) continue;
       if (t.x + 22 > bx0 && t.x - 22 < bx1 && t.y + 18 > by0 && t.y - 18 < by1) {
         positionCallout(sx, sy, _calloutState.routes, _calloutState.accent);
         return;
