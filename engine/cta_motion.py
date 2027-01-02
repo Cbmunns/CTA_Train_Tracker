@@ -729,6 +729,10 @@ class SmoothMotionController:
             return self.snapshot_results()
 
         ceilings = self._compute_anti_pass_ceilings(now)
+        max_push_mps = max(
+            MAX_TOP_SPEED_MPH,
+            NORMAL_CRUISE_MPH * cfg.FAR_BEHIND_SPEED_MULTIPLIER,
+        ) * _MPH_TO_MPS
 
         for state in self._states.values():
             geom = TRACK_GEOMETRIES.get((state.route_code, state.seg_idx))
@@ -763,10 +767,6 @@ class SmoothMotionController:
             state.holding_at_station_id = None
             cruise_mps, cruise_reason = self._compute_target_cruise_mps(state, now, effective_gate_s=eff_gate_s)
             if pusher_speed_mps is not None:
-                max_push_mps = max(
-                    MAX_TOP_SPEED_MPH,
-                    NORMAL_CRUISE_MPH * cfg.FAR_BEHIND_SPEED_MULTIPLIER,
-                ) * _MPH_TO_MPS
                 cruise_mps = min(max_push_mps, max(cruise_mps, pusher_speed_mps))
             state.target_speed_mph = cruise_mps / _MPH_TO_MPS
 

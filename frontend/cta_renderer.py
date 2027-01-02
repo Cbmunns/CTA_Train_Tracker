@@ -952,6 +952,61 @@ class MapCanvasRenderer:
                     )
         return dynamic_label_boxes
 
+    def _draw_callout_card(
+        self,
+        c: tk.Canvas,
+        w: int,
+        h: int,
+        anchor_x: float,
+        anchor_y: float,
+        card_txt: str,
+        border_color: str,
+        obstacles: Sequence[Tuple[float, float, float, float]],
+        track_segments: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+        line_width: int,
+        box_tag: str,
+        text_tag: str,
+    ) -> None:
+        """Measure, position, and draw a floating obstacle-free callout card with optional leader."""
+        card_fnt = self.get_label_font(8, True)
+        lines = card_txt.split("\n")
+        box_w = max(float(card_fnt.measure(ln)) for ln in lines) + 18.0
+        box_h = float(card_fnt.metrics("linespace")) * len(lines) + 14.0
+
+        bx0, by0, bx1, by1 = choose_callout_box(
+            anchor_x=anchor_x,
+            anchor_y=anchor_y,
+            box_w=box_w,
+            box_h=box_h,
+            viewport_w=w,
+            viewport_h=h,
+            obstacle_boxes=obstacles,
+            track_segments=track_segments,
+            track_pad=max(
+                icfg.TRACK_CLEARANCE_MIN_PX,
+                line_width * icfg.TRACK_CLEARANCE_LW_MULT + icfg.TRACK_CLEARANCE_OFFSET_PX,
+            ),
+        )[0]
+
+        lx = max(bx0, min(bx1, anchor_x))
+        ly = max(by0, min(by1, anchor_y))
+        if math.hypot(lx - anchor_x, ly - anchor_y) > icfg.CALLOUT_LEADER_MIN_DIST_PX:
+            c.create_line(
+                anchor_x, anchor_y, lx, ly,
+                fill=border_color, width=1.4, dash=(3, 2), tags="dynamic",
+            )
+
+        c.create_rectangle(
+            bx0, by0, bx1, by1,
+            fill=cfg.COLOR_MAP_BG, outline=border_color, width=2.5,
+            tags=("dynamic", box_tag),
+        )
+        c.create_text(
+            bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
+            fill=cfg.COLOR_TEXT_PRIMARY, font=(cfg.UI_FONT_FAMILY, 8, "bold"),
+            tags=("dynamic", text_tag),
+        )
+
     def _draw_train_callout(
         self,
         c: tk.Canvas,
@@ -991,12 +1046,6 @@ class MapCanvasRenderer:
             f"Prediction Time: {prdt_txt} ({age_txt})\n"
             f"Last Moved: {moved_age_txt}{smooth_line}"
         )
-        card_fnt = self.get_label_font(8, True)
-        lines = card_txt.split("\n")
-        text_w = max(float(card_fnt.measure(ln)) for ln in lines)
-        text_h = float(card_fnt.metrics("linespace")) * len(lines)
-        box_w = text_w + 18.0
-        box_h = text_h + 14.0
 
         same_color_train_boxes: List[Tuple[float, float, float, float]] = []
         for idx_t, (tr_t, _k_t, ptx, pty, _hdg_t, pr_t, _sel_t, _hov_t, _hold_t) in enumerate(positioned):
@@ -1005,39 +1054,19 @@ class MapCanvasRenderer:
             pad_r = (pr_t * cfg.HALF_CIRCLE_SIZE_SCALE if idx_t in overlapping_idxs else pr_t) + icfg.CALLOUT_TRAIN_OBSTACLE_PAD_PX
             same_color_train_boxes.append((ptx - pad_r, pty - pad_r, ptx + pad_r, pty + pad_r))
 
-        obstacles = self.static_visual_boxes + dynamic_label_boxes + same_color_train_boxes
-        bx0, by0, bx1, by1 = choose_callout_box(
+        self._draw_callout_card(
+            c=c,
+            w=w,
+            h=h,
             anchor_x=tx,
             anchor_y=ty,
-            box_w=box_w,
-            box_h=box_h,
-            viewport_w=w,
-            viewport_h=h,
-            obstacle_boxes=obstacles,
+            card_txt=card_txt,
+            border_color=tr.line_color,
+            obstacles=self.static_visual_boxes + dynamic_label_boxes + same_color_train_boxes,
             track_segments=self.static_track_segs_by_route.get(tr.route_code, ()),
-            track_pad=max(
-                icfg.TRACK_CLEARANCE_MIN_PX,
-                line_width * icfg.TRACK_CLEARANCE_LW_MULT + icfg.TRACK_CLEARANCE_OFFSET_PX,
-            ),
-        )[0]
-
-        lx = max(bx0, min(bx1, tx))
-        ly = max(by0, min(by1, ty))
-        if math.hypot(lx - tx, ly - ty) > icfg.CALLOUT_LEADER_MIN_DIST_PX:
-            c.create_line(
-                tx, ty, lx, ly,
-                fill=tr.line_color, width=1.4, dash=(3, 2), tags="dynamic",
-            )
-
-        c.create_rectangle(
-            bx0, by0, bx1, by1,
-            fill=cfg.COLOR_MAP_BG, outline=tr.line_color, width=2.5,
-            tags=("dynamic", "train_callout"),
-        )
-        c.create_text(
-            bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
-            fill=cfg.COLOR_TEXT_PRIMARY, font=(cfg.UI_FONT_FAMILY, 8, "bold"),
-            tags=("dynamic", "train_callout_text"),
+            line_width=line_width,
+            box_tag="train_callout",
+            text_tag="train_callout_text",
         )
 
     def _draw_station_callout(
@@ -1107,13 +1136,6 @@ class MapCanvasRenderer:
         if not card_txt:
             return
 
-        card_fnt = self.get_label_font(8, True)
-        lines = card_txt.split("\n")
-        text_w = max(float(card_fnt.measure(ln)) for ln in lines)
-        text_h = float(card_fnt.metrics("linespace")) * len(lines)
-        box_w = text_w + 18.0
-        box_h = text_h + 14.0
-
         # Avoid covering labels, nodes, ALL visible trains, and same-color track lines
         # (other-colored lines are intentionally excluded so the popup may cover them).
         all_train_boxes: List[Tuple[float, float, float, float]] = []
@@ -1127,39 +1149,19 @@ class MapCanvasRenderer:
         for r_code in visible_sta_routes:
             same_color_tracks.extend(self.static_track_segs_by_route.get(r_code, ()))
 
-        obstacles = self.static_visual_boxes + dynamic_label_boxes + all_train_boxes
-        bx0, by0, bx1, by1 = choose_callout_box(
+        self._draw_callout_card(
+            c=c,
+            w=w,
+            h=h,
             anchor_x=scx,
             anchor_y=scy,
-            box_w=box_w,
-            box_h=box_h,
-            viewport_w=w,
-            viewport_h=h,
-            obstacle_boxes=obstacles,
+            card_txt=card_txt,
+            border_color=border_color,
+            obstacles=self.static_visual_boxes + dynamic_label_boxes + all_train_boxes,
             track_segments=same_color_tracks,
-            track_pad=max(
-                icfg.TRACK_CLEARANCE_MIN_PX,
-                line_width * icfg.TRACK_CLEARANCE_LW_MULT + icfg.TRACK_CLEARANCE_OFFSET_PX,
-            ),
-        )[0]
-
-        lx = max(bx0, min(bx1, scx))
-        ly = max(by0, min(by1, scy))
-        if math.hypot(lx - scx, ly - scy) > icfg.CALLOUT_LEADER_MIN_DIST_PX:
-            c.create_line(
-                scx, scy, lx, ly,
-                fill=border_color, width=1.4, dash=(3, 2), tags="dynamic",
-            )
-
-        c.create_rectangle(
-            bx0, by0, bx1, by1,
-            fill=cfg.COLOR_MAP_BG, outline=border_color, width=2.5,
-            tags=("dynamic", "station_callout"),
-        )
-        c.create_text(
-            bx0 + 9.0, by0 + 7.0, text=card_txt, anchor=tk.NW,
-            fill=cfg.COLOR_TEXT_PRIMARY, font=(cfg.UI_FONT_FAMILY, 8, "bold"),
-            tags=("dynamic", "station_callout_text"),
+            line_width=line_width,
+            box_tag="station_callout",
+            text_tag="station_callout_text",
         )
 
     @staticmethod
