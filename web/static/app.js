@@ -47,7 +47,34 @@
   const lineShortBadge = {
     red: "R", blue: "B", brn: "Br", g: "G", org: "O", p: "P", pink: "Pk", y: "Y",
   };
-  const lineTextInk = (code, hex) => (code === "y" ? "#a16207" : hex);
+  const DARK_LINE_INK = {
+    red: "#ff6b81", blue: "#4cc9ff", brn: "#d99262", g: "#4ade80",
+    org: "#ff8666", p: "#b893ff", pink: "#f49fc2", y: "#fde047",
+  };
+  let isDark = (() => {
+    try { return localStorage.getItem("cta-theme") === "dark"; } catch (_) { return false; }
+  })();
+  const lineTextInk = (code, hex) => (isDark ? (DARK_LINE_INK[code] || hex) : (code === "y" ? "#a16207" : hex));
+
+  function applyTheme(dark, rerender = true) {
+    isDark = !!dark;
+    document.documentElement.dataset.theme = isDark ? "dark" : "light";
+    try { localStorage.setItem("cta-theme", isDark ? "dark" : "light"); } catch (_) {}
+    const dot = $("land-dot-circle");
+    if (dot) dot.setAttribute("fill", isDark ? "#334155" : "#cbd5e1");
+    const ico = $("theme-ico");
+    if (ico) {
+      ico.innerHTML = isDark
+        ? `<circle cx="8" cy="8" r="3.1" fill="none" stroke="currentColor" stroke-width="1.45"/><path d="M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>`
+        : `<path d="M12.6 9.8A5 5 0 0 1 6.2 3.4a5.2 5.2 0 1 0 6.4 6.4Z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>`;
+    }
+    const btn = $("btn-theme");
+    if (btn) btn.title = isDark ? "Switch to Light mode" : "Switch to Dark mode";
+    if (rerender && SCENE) {
+      renderScene();
+      renderAll();
+    }
+  }
 
   function stageSize() {
     const r = $("map-stage").getBoundingClientRect();
@@ -244,12 +271,13 @@
     if (SCENE.lake_polygon.length >= 3) {
       el("polygon", {
         points: ptsAttr(SCENE.lake_polygon),
-        fill: "#e8f3fa", stroke: "#c2dcef", "stroke-width": 1.3,
+        fill: isDark ? "#0d2238" : "#e8f3fa",
+        stroke: isDark ? "#1e4468" : "#c2dcef", "stroke-width": 1.3,
       }, gWater);
     }
     for (const seg of SCENE.river_lines) {
       el("polyline", {
-        points: ptsAttr(seg), fill: "none", stroke: "#d4e8f5",
+        points: ptsAttr(seg), fill: "none", stroke: isDark ? "#153454" : "#d4e8f5",
         "stroke-width": SCENE.river_w, "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gWater);
     }
@@ -275,16 +303,17 @@
       if (!segs || !segs.length) continue;
       const col = NET.lines[code].color;
       // Halo pass first so crossings separate cleanly just like main
+      const haloCol = isDark ? "#0b1220" : "#f8fafc";
       for (const pts of segs) {
         el("polyline", {
-          points: ptsAttr(pts), fill: "none", stroke: "#f8fafc", "stroke-width": lw + 2,
+          points: ptsAttr(pts), fill: "none", stroke: haloCol, "stroke-width": lw + 2,
           "stroke-linecap": "round", "stroke-linejoin": "round",
         }, gTracks);
       }
       for (const pts of segs) {
         if (code === "y") {
           el("polyline", {
-            points: ptsAttr(pts), fill: "none", stroke: "#9a7b00", "stroke-width": lw,
+            points: ptsAttr(pts), fill: "none", stroke: isDark ? "#ca8a04" : "#9a7b00", "stroke-width": lw,
             "stroke-linecap": "round", "stroke-linejoin": "round",
           }, gTracks);
           el("polyline", {
@@ -319,7 +348,7 @@
     for (const lk of SCENE.transfer_links) {
       el("polyline", {
         points: ptsAttr(lk.points), fill: "none",
-        stroke: lk.kind === "solid" ? "#0f172a" : "#64748b",
+        stroke: lk.kind === "solid" ? (isDark ? "#e2e8f0" : "#0f172a") : (isDark ? "#94a3b8" : "#64748b"),
         "stroke-width": lk.sw,
         "stroke-dasharray": lk.kind === "dashed" ? "3,3" : "",
         "stroke-linecap": "round",
@@ -329,21 +358,23 @@
     // Exact main-branch station nodes & transfer pills
     const gSta = $("layer-stations");
     gSta.innerHTML = "";
+    const staFill = isDark ? "#0f172a" : "#ffffff";
+    const staInk = isDark ? "#e2e8f0" : "#0f172a";
     for (const s of SCENE.stations) {
       const nodeG = el("g", { class: "sta-node", "data-sid": s.id }, gSta);
       if (s.is_pill) {
         el("line", {
           x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-          stroke: "#0f172a", "stroke-width": s.pill_outer + 2.6, "stroke-linecap": "round",
+          stroke: staInk, "stroke-width": s.pill_outer + 2.6, "stroke-linecap": "round",
         }, nodeG);
         el("line", {
           x1: s.pa[0], y1: s.pa[1], x2: s.pb[0], y2: s.pb[1],
-          stroke: "#ffffff", "stroke-width": Math.max(1.5, s.pill_outer - 0.6), "stroke-linecap": "round",
+          stroke: staFill, "stroke-width": Math.max(1.5, s.pill_outer - 0.6), "stroke-linecap": "round",
         }, nodeG);
       } else {
-        const col = (s.is_terminal || s.is_transfer) ? "#0f172a" : NET.lines[s.lines[0]].color;
+        const col = (s.is_terminal || s.is_transfer) ? staInk : NET.lines[s.lines[0]].color;
         el("circle", {
-          cx: s.x, cy: s.y, r: s.r, fill: "#ffffff", stroke: col,
+          cx: s.x, cy: s.y, r: s.r, fill: staFill, stroke: col,
           "stroke-width": (s.is_terminal || s.is_transfer) ? 2.0 : 1.5,
         }, nodeG);
       }
@@ -378,7 +409,7 @@
           "dominant-baseline": "middle",
           "font-size": item.font_px,
           "font-weight": row.bold ? 700 : 600,
-          fill: row.color,
+          fill: isDark ? (item.is_multi ? lineTextInk(row.line, row.color) : "#e2e8f0") : row.color,
           class: "sta-text-rot",
         }, gLbl);
         t.textContent = row.text;
@@ -391,8 +422,8 @@
         el("rect", {
           x: bx0, y: by0, width: Math.max(1, bx1 - bx0), height: Math.max(1, by1 - by0),
           rx: item.is_multi ? 3.5 : 2.5,
-          fill: item.is_multi ? "rgba(255,255,255,0.96)" : "rgba(248,250,252,0.88)",
-          stroke: item.is_multi ? "#cbd5e1" : "none",
+          fill: isDark ? (item.is_multi ? "rgba(15,23,42,0.95)" : "rgba(11,18,32,0.88)") : (item.is_multi ? "rgba(255,255,255,0.96)" : "rgba(248,250,252,0.88)"),
+          stroke: item.is_multi ? (isDark ? "#475569" : "#cbd5e1") : "none",
           "stroke-width": item.is_multi ? 1 : 0,
         }, gLbl);
         for (let rIdx = 0; rIdx < item.rows.length; rIdx++) {
@@ -413,7 +444,7 @@
             x: tx, y: rowCy, "dominant-baseline": "central",
             "font-size": item.font_px,
             "font-weight": row.bold ? 700 : 600,
-            fill: row.color,
+            fill: isDark ? (item.is_multi ? lineTextInk(row.line, row.color) : "#e2e8f0") : row.color,
             class: "sta-text",
           }, gLbl);
           t.textContent = row.text;
@@ -443,10 +474,10 @@
             stroke: "#94a3b8", "stroke-width": 1, "stroke-dasharray": "2,2",
           }, gLbl);
         }
-        el("rect", { x: bx, y: by, width: estW, height: estH, rx: 3, fill: "rgba(248,250,252,0.92)", stroke: "#cbd5e1", "stroke-width": 0.8 }, gLbl);
+        el("rect", { x: bx, y: by, width: estW, height: estH, rx: 3, fill: isDark ? "rgba(15,23,42,0.92)" : "rgba(248,250,252,0.92)", stroke: isDark ? "#475569" : "#cbd5e1", "stroke-width": 0.8 }, gLbl);
         const t = el("text", {
           x: bx + 4, y: by + estH * 0.5 + 0.5, "dominant-baseline": "central",
-          "font-size": 10.5, "font-weight": 700, fill: "#0f172a", class: "sta-text",
+          "font-size": 10.5, "font-weight": 700, fill: isDark ? "#f1f5f9" : "#0f172a", class: "sta-text",
         }, gLbl);
         t.textContent = txt;
       }
@@ -472,7 +503,7 @@
         "stroke-linecap": "round", "stroke-linejoin": "round", filter: "url(#bunch-glow)",
       }, gB);
       el("polyline", {
-        points: pa, fill: "none", stroke: "#ffffff", "stroke-width": lw + 2,
+        points: pa, fill: "none", stroke: isDark ? "#0b1220" : "#ffffff", "stroke-width": lw + 2,
         "stroke-linecap": "round", "stroke-linejoin": "round",
       }, gB);
       el("polyline", {
@@ -576,13 +607,13 @@
       const g = el("g", { class: "train-g", "data-key": tr.key }, gT);
       const rotG = el("g", { transform: `translate(${cx.toFixed(2)} ${cy.toFixed(2)}) rotate(${(tr.heading - 90).toFixed(1)})` }, g);
 
-      // Status outer ring (solid purple Delayed, dashed amber Holding, dark Selected)
+      // Status outer ring (solid purple Delayed, dashed amber Holding, crisp Selected)
       if (isSel || isHov) {
-        el("path", { d: railcarPath(L, W, 2.8), fill: "none", stroke: "#0f172a", "stroke-width": 2.2 }, rotG);
+        el("path", { d: railcarPath(L, W, 2.8), fill: "none", stroke: isDark ? "#f8fafc" : "#0f172a", "stroke-width": 2.2 }, rotG);
       } else if (tr.is_holding) {
-        el("path", { d: railcarPath(L, W, 3.0), fill: "none", stroke: "#d97706", "stroke-width": 2.0, "stroke-dasharray": "3.2,2.1", "stroke-linecap": "round" }, rotG);
+        el("path", { d: railcarPath(L, W, 3.0), fill: "none", stroke: isDark ? "#fbbf24" : "#d97706", "stroke-width": 2.0, "stroke-dasharray": "3.2,2.1", "stroke-linecap": "round" }, rotG);
       } else if (tr.is_delayed) {
-        el("path", { d: railcarPath(L, W, 2.8), fill: "#ffffff", stroke: "#7e22ce", "stroke-width": 2.3 }, rotG);
+        el("path", { d: railcarPath(L, W, 2.8), fill: isDark ? "#0f172a" : "#ffffff", stroke: isDark ? "#c084fc" : "#7e22ce", "stroke-width": 2.3 }, rotG);
       }
 
       // Solid brand-color Mini Railcar Capsule + white halo
@@ -815,7 +846,7 @@
     const ty = Math.max(by, Math.min(by + bh, sy));
     const d = Math.hypot(tx - sx, ty - sy);
     if (d < 12) return;
-    el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: "#ffffff", "stroke-width": 3.0, "stroke-linecap": "round", opacity: 0.9 }, gL);
+    el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: isDark ? "#0b1220" : "#ffffff", "stroke-width": 3.0, "stroke-linecap": "round", opacity: 0.9 }, gL);
     el("line", { x1: sx, y1: sy, x2: tx, y2: ty, stroke: accent || "#64748b", "stroke-width": 1.4, "stroke-dasharray": "3,2.5", "stroke-linecap": "round" }, gL);
   }
 
@@ -1186,6 +1217,7 @@
     $("btn-live").addEventListener("click", () => { if (STATE && STATE.simulation_mode) postControl("toggle_mode"); });
     $("btn-sim").addEventListener("click", () => { if (STATE && !STATE.simulation_mode) postControl("toggle_mode"); });
     $("btn-refresh").addEventListener("click", () => postControl("refresh"));
+    $("btn-theme").addEventListener("click", () => applyTheme(!isDark));
     $("btn-pause").addEventListener("click", () => postControl("toggle_polling"));
     $("poll-slider").addEventListener("input", (e) => { $("poll-value").textContent = `${e.target.value}s`; });
     $("poll-slider").addEventListener("change", (e) => postControl("set_poll_interval", Number(e.target.value)));
@@ -1344,6 +1376,7 @@
   }
 
   async function init() {
+    applyTheme(isDark, false);
     const res = await fetch("/api/network");
     NET = await res.json();
     buildLineChips();

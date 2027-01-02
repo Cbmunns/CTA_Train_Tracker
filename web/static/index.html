@@ -20,7 +20,7 @@
             <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
           </filter>
           <pattern id="land-dots" width="12" height="12" patternUnits="userSpaceOnUse">
-            <circle cx="2" cy="2" r="0.65" fill="#cbd5e1" opacity="0.45" />
+            <circle id="land-dot-circle" cx="2" cy="2" r="0.65" fill="#cbd5e1" opacity="0.45" />
           </pattern>
         </defs>
         <g id="viewport">
@@ -74,6 +74,9 @@
           </svg>
           <span id="telemetry-text" class="mono telemetry-txt">0/30 · 0/50k</span>
         </div>
+        <button id="btn-theme" class="icon-btn-dark" title="Toggle Dark / Light mode" aria-label="Toggle Dark / Light mode">
+          <svg id="theme-ico" viewBox="0 0 16 16" class="ico"><path d="M12.6 9.8A5 5 0 0 1 6.2 3.4a5.2 5.2 0 1 0 6.4 6.4Z" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+        </button>
       </header>
 
       <!-- Subtle floating status toast (shows errors or fresh update text on hover/error) -->
